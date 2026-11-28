@@ -304,6 +304,147 @@ impl ConfirmationStore {
     }
 }
 
+/// User decision on a pending spend approval prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SpendApprovalChoice {
+    ApproveBump { usd: f64 },
+    RunCheap,
+    RunLocal,
+    Deny,
+}
+
+/// A pending spend approval awaiting user decision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingSpendApproval {
+    pub id: String,
+    pub scope: String,
+    pub reason: String,
+    pub estimated_usd: f64,
+    pub requested_tier: String,
+    pub choices: Vec<String>,
+    pub created_at_utc: String,
+}
+
+#[derive(Debug, Clone)]
+struct SpendApprovalEntry {
+    approval: PendingSpendApproval,
+    created_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct SpendApprovalStoreInner {
+    entries: VecDeque<SpendApprovalEntry>,
+}
+
+/// Bounded, TTL-enforcing, single-use store for pending spend approvals.
+///
+/// Completely separate from `ConfirmationStore` so spend approval IDs and
+/// shell/code confirmation IDs never collide or cross-resolve.
+#[derive(Clone)]
+pub struct SpendApprovalStore {
+    inner: Arc<Mutex<SpendApprovalStoreInner>>,
+    max_total: usize,
+    ttl: Duration,
+}
+
+impl Default for SpendApprovalStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpendApprovalStore {
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_PENDING_CONFIRMATIONS, DEFAULT_CONFIRMATION_TTL)
+    }
+
+    pub fn with_limits(max_total: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SpendApprovalStoreInner::default())),
+            max_total: max_total.max(1),
+            ttl,
+        }
+    }
+
+    pub async fn insert(
+        &self,
+        scope: &str,
+        reason: &str,
+        estimated_usd: f64,
+        requested_tier: &str,
+        choices: Vec<String>,
+    ) -> PendingSpendApproval {
+        let mut inner = self.inner.lock().await;
+        let now = Instant::now();
+        inner
+            .entries
+            .retain(|entry| now.duration_since(entry.created_at) < self.ttl);
+
+        while inner.entries.len() >= self.max_total {
+            inner.entries.pop_front();
+        }
+
+        let approval = PendingSpendApproval {
+            id: Uuid::new_v4().to_string(),
+            scope: scope.to_string(),
+            reason: reason.to_string(),
+            estimated_usd,
+            requested_tier: requested_tier.to_string(),
+            choices,
+            created_at_utc: chrono::Utc::now().to_rfc3339(),
+        };
+        inner.entries.push_back(SpendApprovalEntry {
+            approval: approval.clone(),
+            created_at: now,
+        });
+        approval
+    }
+
+    pub async fn resolve(
+        &self,
+        id: &str,
+        choice: SpendApprovalChoice,
+    ) -> Result<(PendingSpendApproval, SpendApprovalChoice), ConfirmationLookupError> {
+        let mut inner = self.inner.lock().await;
+        let Some(pos) = inner.entries.iter().position(|e| e.approval.id == id) else {
+            return Err(ConfirmationLookupError::NotFound);
+        };
+
+        if inner.entries[pos].created_at.elapsed() >= self.ttl {
+            inner.entries.remove(pos);
+            return Err(ConfirmationLookupError::Expired);
+        }
+
+        let entry = inner
+            .entries
+            .remove(pos)
+            .ok_or(ConfirmationLookupError::NotFound)?;
+        Ok((entry.approval, choice))
+    }
+
+    pub async fn list_pending(&self) -> Vec<PendingSpendApproval> {
+        let mut inner = self.inner.lock().await;
+        let now = Instant::now();
+        inner
+            .entries
+            .retain(|entry| now.duration_since(entry.created_at) < self.ttl);
+        inner
+            .entries
+            .iter()
+            .map(|entry| entry.approval.clone())
+            .collect()
+    }
+
+    pub async fn len(&self) -> usize {
+        self.inner.lock().await.entries.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.lock().await.entries.is_empty()
+    }
+}
+
 /// Result of policy evaluation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ActionPolicy {
@@ -845,5 +986,84 @@ mod tests {
             ConfirmationLookupError::NotFound
         );
         assert!(store.take_for_session(&s2_a.id, "sess-2").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn spend_approval_store_is_isolated_from_confirmation_store() {
+        let conf_store = ConfirmationStore::new();
+        let spend_store = SpendApprovalStore::new();
+
+        let conf = conf_store
+            .insert("sess-1", "delete", "rm -rf /tmp/x", "dangerous")
+            .await;
+        let spend = spend_store
+            .insert(
+                "sess-1",
+                "soft_target_exceeded",
+                1.25,
+                "frontier",
+                vec!["approve_bump".to_string(), "run_cheap".to_string()],
+            )
+            .await;
+
+        assert_eq!(spend_store.len().await, 1);
+        assert_eq!(spend_store.list_pending().await.len(), 1);
+
+        // ConfirmationStore ID cannot be resolved in SpendApprovalStore, and vice versa.
+        assert_eq!(
+            spend_store
+                .resolve(&conf.id, SpendApprovalChoice::RunCheap)
+                .await
+                .unwrap_err(),
+            ConfirmationLookupError::NotFound
+        );
+        assert_eq!(
+            conf_store
+                .take_for_session(&spend.id, "sess-1")
+                .await
+                .unwrap_err(),
+            ConfirmationLookupError::NotFound
+        );
+
+        // Resolving spend approval is single-use.
+        let (resolved, choice) = spend_store
+            .resolve(&spend.id, SpendApprovalChoice::ApproveBump { usd: 2.0 })
+            .await
+            .unwrap();
+        assert_eq!(resolved.id, spend.id);
+        assert_eq!(choice, SpendApprovalChoice::ApproveBump { usd: 2.0 });
+        assert!(spend_store.is_empty().await);
+        assert_eq!(
+            spend_store
+                .resolve(&spend.id, SpendApprovalChoice::Deny)
+                .await
+                .unwrap_err(),
+            ConfirmationLookupError::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn spend_approval_store_ttl_expiry() {
+        let store = SpendApprovalStore::with_limits(8, Duration::from_millis(20));
+        let entry = store
+            .insert(
+                "sess-1",
+                "single_call_threshold",
+                0.90,
+                "frontier",
+                vec!["deny".to_string()],
+            )
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        assert_eq!(
+            store
+                .resolve(&entry.id, SpendApprovalChoice::RunLocal)
+                .await
+                .unwrap_err(),
+            ConfirmationLookupError::Expired
+        );
+        assert!(store.is_empty().await);
     }
 }

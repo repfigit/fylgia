@@ -51,6 +51,20 @@ pub enum SystemEvent {
         peers_connected: usize,
         state: String,
     },
+    /// Fired when a cloud LLM call requires user spend approval
+    SpendApprovalRequired {
+        id: String,
+        scope: String,
+        reason: String,
+        estimated_usd: f64,
+        choices: Vec<String>,
+    },
+    /// Fired when the budget pacing state transitions
+    BudgetPacingChanged {
+        state: String,
+        spent_today_usd: f64,
+        target_usd: f64,
+    },
 }
 
 impl SystemEvent {
@@ -64,6 +78,8 @@ impl SystemEvent {
             SystemEvent::ConfirmationRequired { .. } => "ConfirmationRequired",
             SystemEvent::ProviderHealthChanged { .. } => "ProviderHealthChanged",
             SystemEvent::SyncStateChanged { .. } => "SyncStateChanged",
+            SystemEvent::SpendApprovalRequired { .. } => "SpendApprovalRequired",
+            SystemEvent::BudgetPacingChanged { .. } => "BudgetPacingChanged",
         }
     }
 }
@@ -149,6 +165,26 @@ mod tests {
             .kind(),
             "SyncStateChanged"
         );
+        assert_eq!(
+            SystemEvent::SpendApprovalRequired {
+                id: "sp-1".to_string(),
+                scope: "sess-1".to_string(),
+                reason: "soft_target".to_string(),
+                estimated_usd: 0.95,
+                choices: vec!["approve_bump".to_string(), "run_cheap".to_string()],
+            }
+            .kind(),
+            "SpendApprovalRequired"
+        );
+        assert_eq!(
+            SystemEvent::BudgetPacingChanged {
+                state: "conserve".to_string(),
+                spent_today_usd: 3.80,
+                target_usd: 5.0,
+            }
+            .kind(),
+            "BudgetPacingChanged"
+        );
     }
 
     #[test]
@@ -168,6 +204,18 @@ mod tests {
             SystemEvent::SyncStateChanged {
                 peers_connected: 3,
                 state: "syncing".to_string(),
+            },
+            SystemEvent::SpendApprovalRequired {
+                id: "sp-123".to_string(),
+                scope: "default".to_string(),
+                reason: "single_call_threshold".to_string(),
+                estimated_usd: 1.25,
+                choices: vec!["approve_bump".to_string(), "deny".to_string()],
+            },
+            SystemEvent::BudgetPacingChanged {
+                state: "over_target".to_string(),
+                spent_today_usd: 5.10,
+                target_usd: 5.0,
             },
         ];
 

@@ -446,6 +446,10 @@ pub struct MycelConfig {
     /// `[logging]` section
     #[serde(default)]
     pub logging: LoggingConfig,
+
+    /// `[proxy]` section (loopback OpenAI-compatible AI governance proxy)
+    #[serde(default)]
+    pub proxy: crate::proxy::ProxyConfig,
 }
 
 /// Raw deserialization target for `MycelConfig` with `deny_unknown_fields`
@@ -521,6 +525,8 @@ struct MycelConfigRaw {
     ui: UiConfig,
     #[serde(default)]
     logging: LoggingConfig,
+    #[serde(default)]
+    proxy: crate::proxy::ProxyConfig,
 }
 
 impl From<MycelConfigRaw> for MycelConfig {
@@ -556,6 +562,7 @@ impl From<MycelConfigRaw> for MycelConfig {
             ai: raw.ai,
             ui: raw.ui,
             logging: raw.logging,
+            proxy: raw.proxy,
         };
         cfg.sync_ai_section();
         cfg
@@ -974,6 +981,7 @@ impl Default for MycelConfig {
             ai: AiConfig::default(),
             ui: UiConfig::default(),
             logging: LoggingConfig::default(),
+            proxy: crate::proxy::ProxyConfig::default(),
         }
     }
 }
@@ -1350,6 +1358,23 @@ timeout_secs = 120
         assert!(!parsed.wine.enabled);
         assert_eq!(parsed.local_model, "qwen3:8b");
         assert_eq!(parsed.ollama_url, "http://localhost:11434");
+
+        // [router] spend-governance defaults
+        assert!((parsed.router.soft_target_daily_usd - 5.0).abs() < f64::EPSILON);
+        assert_eq!(parsed.router.conserve_threshold_pct, 75);
+        assert!((parsed.router.single_call_confirm_usd - 0.75).abs() < f64::EPSILON);
+        assert!((parsed.router.runaway_velocity_usd_5m - 2.50).abs() < f64::EPSILON);
+        assert_eq!(parsed.router.runaway_max_repeat_failures, 4);
+        assert!(parsed.router.cheap_provider.is_empty());
+        assert!(parsed.router.cheap_model.is_empty());
+        assert!(parsed.router.frontier_provider.is_empty());
+        assert!(parsed.router.frontier_model.is_empty());
+
+        // [proxy] defaults
+        assert!(!parsed.proxy.enabled);
+        assert_eq!(parsed.proxy.listen_addr, "127.0.0.1:11435");
+        assert!(!parsed.proxy.allow_non_loopback);
+        assert!(parsed.proxy.clients.is_empty());
 
         // Unknown keys must be rejected rather than silently dropped.
         let bad = "unknown_top_level_key = true\n";

@@ -1215,6 +1215,28 @@ async fn process_request_with_ownership(
         IpcRequest::RunWindowsApp { .. } => IpcResponse::Error {
             message: "Wine feature is not enabled in this build (compile with --features wine)".to_string(),
         },
+        IpcRequest::SpendReport => {
+            let report = runtime.ai_router.spend_report();
+            let pending_approvals = runtime.ai_router.spend_approvals().list_pending().await;
+            IpcResponse::SpendReport {
+                report,
+                pending_approvals,
+            }
+        }
+        IpcRequest::ApproveSpend { id, choice } => {
+            match runtime.ai_router.approve_spend(id, choice.clone()).await {
+                Ok((pending, applied)) => IpcResponse::Ok {
+                    message: format!("Spend approval {} resolved ({:?})", pending.id, applied),
+                },
+                Err(crate::policy::ConfirmationLookupError::NotFound)
+                | Err(crate::policy::ConfirmationLookupError::WrongSession) => IpcResponse::Error {
+                    message: "Spend approval not found".to_string(),
+                },
+                Err(crate::policy::ConfirmationLookupError::Expired) => IpcResponse::Error {
+                    message: "Spend approval expired".to_string(),
+                },
+            }
+        }
         IpcRequest::Ping => IpcResponse::Pong,
     }
 }
@@ -1334,6 +1356,13 @@ pub enum IpcRequest {
         #[serde(default)]
         args: Vec<String>,
     },
+    /// Get structured spend report and pending spend approvals
+    SpendReport,
+    /// Resolve a pending spend approval by ID
+    ApproveSpend {
+        id: String,
+        choice: crate::policy::SpendApprovalChoice,
+    },
     /// Ping for health check (allowed without auth)
     Ping,
 }
@@ -1412,6 +1441,11 @@ pub enum IpcResponse {
         active_provider: Option<String>,
         active_model: Option<String>,
         providers: Vec<crate::ai::providers::ProviderSummary>,
+    },
+    /// Structured spend governance report and pending approvals
+    SpendReport {
+        report: crate::ai::spend::SpendReportData,
+        pending_approvals: Vec<crate::policy::PendingSpendApproval>,
     },
     /// Collective network status
     CollectiveStatus {
@@ -3113,6 +3147,104 @@ mod tests {
         assert_eq!(guard_b.session_id, "shared-sess");
 
         drop(guard_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_typed_grant_isolation_spend_vs_confirmation() {
+        let dir =
+            std::env::temp_dir().join(format!("mycel-ipc-typed-grant-{}", uuid::Uuid::new_v4()));
+        let runtime = build_test_runtime(&dir).await;
+
+        // 1. Create a code-execution confirmation in ConfirmationStore
+        let code_conf = runtime
+            .confirmations
+            .insert("sess-1", "execute_code", "rm -rf /tmp/nonexistent", "test")
+            .await;
+
+        // 2. Create a spend approval in SpendApprovalStore
+        let spend_app = runtime
+            .ai_router
+            .spend_approvals()
+            .insert(
+                "opencode",
+                "approval_required",
+                1.25,
+                "frontier",
+                vec!["approve_bump".to_string(), "deny".to_string()],
+            )
+            .await;
+
+        // ApproveSpend CANNOT approve a ConfirmationStore ID
+        let mut session = "sess-1".to_string();
+        let resp1 = process_request_with_ownership(
+            &IpcRequest::ApproveSpend {
+                id: code_conf.id.clone(),
+                choice: crate::policy::SpendApprovalChoice::ApproveBump { usd: 5.0 },
+            },
+            &runtime,
+            &mut session,
+            None,
+            1,
+        )
+        .await;
+        match resp1 {
+            IpcResponse::Error { message } => assert!(message.contains("not found")),
+            other => panic!("ApproveSpend must reject ConfirmationStore ID, got {other:?}"),
+        }
+
+        // ConfirmAction CANNOT approve a SpendApprovalStore ID
+        let resp2 = process_request_with_ownership(
+            &IpcRequest::ConfirmAction {
+                id: spend_app.id.clone(),
+                approved: true,
+            },
+            &runtime,
+            &mut session,
+            None,
+            1,
+        )
+        .await;
+        match resp2 {
+            IpcResponse::Error { message } => assert!(message.contains("not found")),
+            other => panic!("ConfirmAction must reject SpendApprovalStore ID, got {other:?}"),
+        }
+
+        // SpendReport returns the pending spend approval, and ApproveSpend resolves it cleanly
+        let resp3 = process_request_with_ownership(
+            &IpcRequest::SpendReport,
+            &runtime,
+            &mut session,
+            None,
+            1,
+        )
+        .await;
+        match resp3 {
+            IpcResponse::SpendReport {
+                pending_approvals, ..
+            } => {
+                assert_eq!(pending_approvals.len(), 1);
+                assert_eq!(pending_approvals[0].id, spend_app.id);
+            }
+            other => panic!("expected SpendReport, got {other:?}"),
+        }
+
+        let resp4 = process_request_with_ownership(
+            &IpcRequest::ApproveSpend {
+                id: spend_app.id.clone(),
+                choice: crate::policy::SpendApprovalChoice::ApproveBump { usd: 5.0 },
+            },
+            &runtime,
+            &mut session,
+            None,
+            1,
+        )
+        .await;
+        match resp4 {
+            IpcResponse::Ok { .. } => {}
+            other => panic!("expected Ok resolving SpendApprovalStore ID, got {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

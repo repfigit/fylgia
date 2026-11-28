@@ -1593,7 +1593,9 @@ impl SyncService {
                     | SystemEvent::RecoveryDecided { .. }
                     | SystemEvent::ConfirmationRequired { .. }
                     | SystemEvent::ProviderHealthChanged { .. }
-                    | SystemEvent::SyncStateChanged { .. } => {}
+                    | SystemEvent::SyncStateChanged { .. }
+                    | SystemEvent::SpendApprovalRequired { .. }
+                    | SystemEvent::BudgetPacingChanged { .. } => {}
                 }
             }
         });

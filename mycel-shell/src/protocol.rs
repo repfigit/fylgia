@@ -94,7 +94,7 @@ pub struct PeerInfo {
 /// System events pushed by `mycel-runtime` in `Subscribe` mode.
 ///
 /// Uses serde's default external enum tagging to match `mycel-runtime/src/events/mod.rs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SystemEvent {
     /// Fired when the AI creates a new tool locally.
     CapabilityCreated {
@@ -145,6 +145,20 @@ pub enum SystemEvent {
         peers_connected: usize,
         state: String,
     },
+    /// Fired when a spend governance approval is required.
+    SpendApprovalRequired {
+        id: String,
+        scope: String,
+        reason: String,
+        estimated_usd: f64,
+        choices: Vec<String>,
+    },
+    /// Fired when budget pacing state changes.
+    BudgetPacingChanged {
+        state: String,
+        spent_today_usd: f64,
+        target_usd: f64,
+    },
 }
 
 impl SystemEvent {
@@ -159,6 +173,8 @@ impl SystemEvent {
             SystemEvent::ConfirmationRequired { .. } => "ConfirmationRequired",
             SystemEvent::ProviderHealthChanged { .. } => "ProviderHealthChanged",
             SystemEvent::SyncStateChanged { .. } => "SyncStateChanged",
+            SystemEvent::SpendApprovalRequired { .. } => "SpendApprovalRequired",
+            SystemEvent::BudgetPacingChanged { .. } => "BudgetPacingChanged",
         }
     }
 }
@@ -691,6 +707,40 @@ mod tests {
                 event_log_len: 3,
                 peers: vec![],
             }
+        );
+    }
+
+    #[test]
+    fn test_spend_system_events_round_trip() {
+        let approval = SystemEvent::SpendApprovalRequired {
+            id: "apr-123".to_string(),
+            scope: "frontier".to_string(),
+            reason: "Daily soft target exceeded".to_string(),
+            estimated_usd: 1.25,
+            choices: vec![
+                "approve_bump".to_string(),
+                "run_cheap".to_string(),
+                "run_local".to_string(),
+                "deny".to_string(),
+            ],
+        };
+        assert_eq!(approval.kind(), "SpendApprovalRequired");
+        let approval_json = serde_json::to_string(&approval).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SystemEvent>(&approval_json).unwrap(),
+            approval
+        );
+
+        let pacing = SystemEvent::BudgetPacingChanged {
+            state: "throttled".to_string(),
+            spent_today_usd: 4.5,
+            target_usd: 5.0,
+        };
+        assert_eq!(pacing.kind(), "BudgetPacingChanged");
+        let pacing_json = serde_json::to_string(&pacing).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SystemEvent>(&pacing_json).unwrap(),
+            pacing
         );
     }
 }

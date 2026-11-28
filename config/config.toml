@@ -53,10 +53,32 @@ escalate_threshold = 0.7  # Confidence below this triggers cloud
 local_ctx_safe_tokens = 3000
 # Daily cloud budget in USD. 0.0 = unlimited. Over budget => local only.
 cloud_budget_daily_usd = 0.0
+# Soft daily target in USD for pacing (0.0 = disabled)
+soft_target_daily_usd = 5.0
+# Percentage of soft target at which Conserve pacing begins
+conserve_threshold_pct = 75
+# Single-call estimated cost threshold requiring confirmation (USD)
+single_call_confirm_usd = 0.75
+# 5-minute spend velocity threshold that trips runaway protection (USD)
+runaway_velocity_usd_5m = 2.50
+# Consecutive identical failures that trip runaway protection
+runaway_max_repeat_failures = 4
+# Optional tier overrides (empty = auto-select active provider)
+cheap_provider = ""
+cheap_model = ""
+frontier_provider = ""
+frontier_model = ""
 # true = favor fast local answers over cloud quality
 prefer_fast = false
 # Escalate to cloud when a local answer looks inadequate
 escalate_on_low_confidence = true
+
+[proxy]
+# Loopback OpenAI-compatible AI governance proxy (opt-in, off by default)
+enabled = false
+listen_addr = "127.0.0.1:11435"
+allow_non_loopback = false
+clients = []
 
 [selfdev]
 # Self-development loop: the OS files GitHub issues about its own
