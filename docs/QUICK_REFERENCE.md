@@ -1,252 +1,154 @@
-# Mycel OS Quick Reference
+# Mycel Quick Reference
 
-## Boot Up (TL;DR)
+## Run the Sidecar (TL;DR)
 
 ```bash
-# 1. Install Ollama + model
-curl -fsSL https://ollama.com/install.sh | sh
-ollama serve &
-ollama pull qwen3:8b
+# 1. Build (from mycel-runtime/)
+cd mycel-runtime && cargo build --release && cd ..
 
-# 2. Set up MCP system tools (optional)
-./scripts/setup-mcp-servers.sh
+# 2. Run in dev daemon mode (auto-creates /tmp/mycel-dev.sock + 0600 /tmp/mycel-dev.token)
+./mycel-runtime/target/release/mycel-runtime --dev --daemon --config config/config.toml
 
-# 3. Build + run, drops into mycel> prompt
-./scripts/dev-run.sh
-```
-
-Daemon mode (for the CLI client / production-style):
-```bash
-./scripts/dev-run.sh --daemon          # note the IPC auth token in the log
-export MYCEL_AUTH_TOKEN="<token>"
+# 3. Talk to it via CLI (token is auto-discovered)
+python3 tools/mycel-cli.py status
+python3 tools/mycel-cli.py providers
+python3 tools/mycel-cli.py report
 python3 tools/mycel-cli.py chat
 ```
 
-## Manual Setup
+---
 
-```bash
-# Install Rust
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# Install Ollama + model
-curl -fsSL https://ollama.com/install.sh | sh
-ollama serve &
-ollama pull qwen3:8b
-
-# Build + run
-cd mycel-runtime
-cargo build --release
-./target/release/mycel-runtime --dev --verbose   # interactive mycel>
-```
-
-## Runtime Flags
+## Runtime CLI Flags (`mycel-runtime`)
 
 | Flag | Effect |
 |------|--------|
-| `--dev` | No root needed, local paths, socket at /tmp/mycel-dev.sock |
-| `--daemon` | Background mode, no interactive CLI |
-| `--verbose` | Debug logging |
-| `--no-local-llm` | Cloud-only (needs OPENROUTER_API_KEY) |
-| `--no-collective` | Skip collective network |
-
-## Connection Reference
-
-| Service | Location | Credentials |
-|---------|----------|-------------|
-| IPC socket (dev) | /tmp/mycel-dev.sock | token in daemon log |
-| IPC socket (prod) | /run/mycel/runtime.sock | /etc/mycel/token |
-| Ollama API | localhost:11434 | - |
+| `--config <path>` | Config TOML path (default: `/etc/mycel/config.toml`) |
+| `--dev` | Unprivileged dev paths, socket at `/tmp/mycel-dev.sock` |
+| `--daemon` | Background daemon mode (no interactive stdin prompt) |
+| `--verbose` | Enable debug logging (`tracing`) |
+| `--no-local-llm` | Skip local LLM probe (cloud-only mode) |
+| `--no-collective` | Disable collective subsystem even if compiled with `--features collective` |
 
 ---
 
-## Common Commands
+## Sockets, Endpoints & Auth
 
-### Building (from mycel-runtime/)
+| Surface | Default Location | Authentication |
+|---------|------------------|----------------|
+| IPC socket (dev) | `/tmp/mycel-dev.sock` | Auto-read from `/tmp/mycel-dev.token` (`0600`) |
+| IPC socket (user service) | `$XDG_RUNTIME_DIR/mycel/runtime.sock` | Auto-read from `$XDG_RUNTIME_DIR/mycel/runtime.token` (`0600`) |
+| IPC socket (system/ISO) | `/run/mycel/runtime.sock` | Auto-read from `/run/mycel/runtime.token` (`0600`) |
+| Loopback LLM Proxy | `http://127.0.0.1:11435/v1` | `Authorization: Bearer <client-key>` (`[[proxy.clients]]`) |
+| Local `llama-server` | `http://127.0.0.1:8080/v1` | Localhost only |
+| Local Ollama | `http://localhost:11434` | Localhost only |
 
+---
+
+## `tools/mycel-cli.py` Commands
+
+### Core & Chat
 ```bash
-cargo build              # debug
-cargo build --release    # release
-cargo test               # 60 tests
-cargo clippy             # lint (should be 0 warnings)
-RUST_LOG=debug cargo run -- --dev   # run with logging
+python3 tools/mycel-cli.py chat                        # interactive chat (streaming)
+python3 tools/mycel-cli.py run "list files in /tmp"    # single query
+python3 tools/mycel-cli.py run "@local hello"          # force local tier
+python3 tools/mycel-cli.py run "@cloud summarize this" # force cloud tier
+python3 tools/mycel-cli.py status                      # runtime status, model, spend
 ```
 
-### Running
-
+### Providers & Models
 ```bash
-# Interactive CLI (recommended entry point)
-./scripts/dev-run.sh
-
-# Daemon + socket
-./scripts/dev-run.sh --daemon
-
-# Or directly (from mycel-runtime/)
-./target/release/mycel-runtime --dev --verbose
-./target/release/mycel-runtime --dev --daemon
-
-# Cloud-only mode (no local LLM)
-OPENROUTER_API_KEY=sk-or-... ./target/release/mycel-runtime --dev --no-local-llm
+python3 tools/mycel-cli.py providers                        # list all 45+ providers & config state
+python3 tools/mycel-cli.py provider venice llama-3.3-70b    # switch active cloud provider/model
+python3 tools/mycel-cli.py provider anthropic claude-sonnet-4-6
 ```
 
-### CLI Client (daemon mode)
-
+### Spend Governance & Harness Proxy Setup
 ```bash
-export MYCEL_AUTH_TOKEN="<token from daemon log>"
-python3 tools/mycel-cli.py chat      # interactive
-python3 tools/mycel-cli.py status    # one-shot status
+python3 tools/mycel-cli.py report                                      # daily spend, tier breakdown, savings, pending approvals
+python3 tools/mycel-cli.py approve-spend <id> bump --usd 5.0           # grant session-scoped +$5 allowance
+python3 tools/mycel-cli.py approve-spend <id> cheap                    # run on cheap tier
+python3 tools/mycel-cli.py approve-spend <id> local                    # run locally
+python3 tools/mycel-cli.py approve-spend <id> deny                     # deny pending spend request
+python3 tools/mycel-cli.py init --harness opencode                     # print proxy setup (opencode|hermes|pi|openclaw|cline|goose)
 ```
 
-### Ollama
-
+### Personal Mesh Sync
 ```bash
-# List models
-ollama list
-
-# Pull a model
-ollama pull qwen3:8b
-ollama pull mistral:7b
-ollama pull llama3.2:3b
-
-# Run model directly
-ollama run qwen3:8b "Hello!"
-
-# Check API
-curl http://localhost:11434/api/tags
+python3 tools/mycel-cli.py mesh status       # device ID, transport, peers, public endpoint, relay state
+python3 tools/mycel-cli.py mesh add-device   # generate mycel-pair-v1:... pairing code
+python3 tools/mycel-cli.py mesh join         # pair using a pairing code
+python3 tools/mycel-cli.py mesh pair <id>    # add a trusted peer directly
+python3 tools/mycel-cli.py mesh sync         # trigger catch-up sync
 ```
 
-### Wine (GUI Environment)
-
+### Optional Features (`--all-features`)
 ```bash
-# Test Wine
-wine notepad
-
-# Install common dependencies
-winetricks corefonts vcrun2019
-
-# Run Windows app
-wine /path/to/app.exe
-
-# Configure Wine
-winecfg
+python3 tools/mycel-cli.py collective status|patterns|share
+python3 tools/mycel-cli.py wine status
+python3 tools/mycel-cli.py wine run <app> <path/to/app.exe> [args...]
 ```
 
 ---
 
-## Project Structure
+## Loopback Proxy HTTP Reference (`127.0.0.1:11435`)
 
-```
-mycel-os/
-├── mycel-runtime/         # Core Rust daemon
-│   └── src/
-│       ├── main.rs        # Entry point
-│       ├── ai/            # LLM integration
-│       ├── collective/    # NEAR + Bittensor
-│       ├── context/       # Session management
-│       ├── executor/      # Code sandbox
-│       ├── intent/        # Intent parsing
-│       ├── ipc/           # IPC server
-│       └── ui/            # Surface generation
-├── config/                # Configuration files
-├── docker/                # Docker environment
-├── docs/                  # Documentation
-├── scripts/               # Build & run scripts
-└── tools/                 # CLI utilities
-```
+- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions` (JSON and SSE `stream: true`)
+- **Virtual model aliases:** `auto` / `mycel/auto`, `mycel/local`, `mycel/cheap`, `mycel/frontier`
+- **Response headers:**
+  - `X-Mycel-Tier`: `local` | `cheap` | `frontier`
+  - `X-Mycel-Budget-State`: `normal` | `conserve` | `over_target`
+  - `X-Mycel-Spend-Today-Usd`: settled + in-flight USD today
+  - `X-Mycel-Downshifted`: `true` | `false`
+- **Governance status codes (fail-fast, never `429`):**
+  - `401` — missing/invalid proxy client bearer key
+  - `402` — `approval_required`, `runaway_paused`, or `budget_exceeded` (includes `approval_id` and `mycel approve-spend <id>`)
 
 ---
 
-## Configuration
+## Key Environment Variables
 
-### Environment Variables
-
-```bash
-# Required for cloud AI
-export OPENROUTER_API_KEY="sk-or-..."
-
-# Optional
-export OLLAMA_URL="http://localhost:11434"
-export MYCEL_LOCAL_MODEL="qwen3:8b"
-export RUST_LOG="info"  # debug, info, warn, error
-```
-
-### Config File Locations
-
-- Development: `./config/config.toml`
-- Production: `/etc/mycel/config.toml`
-- Data (dev): `./mycel-data/`; (prod): `/var/lib/mycel/`
+| Variable | Purpose |
+|----------|---------|
+| `MYCEL_SOCKET` | Override IPC Unix socket path |
+| `MYCEL_TOKEN_FILE` | Override IPC token file path (default: `<socket_stem>.token`) |
+| `MYCEL_AUTH_TOKEN` | Explicit IPC bearer token override |
+| `MYCEL_LOCAL_BACKEND` | `auto`, `ollama`, or `llama-cpp` |
+| `MYCEL_LOCAL_MODEL` | Override local model name |
+| `OLLAMA_URL` / `MYCEL_LLAMA_CPP_URL` | Override local server URLs |
+| `MYCEL_CLOUD_PROVIDER` / `MYCEL_CLOUD_MODEL` | Pin active cloud provider & model |
+| `MYCEL_PREFER_CLOUD` | Set to `1` to prefer cloud when enabled |
+| `MYCEL_PROXY_API_KEY` | Bearer token for `[[proxy.clients]]` (`key_env`) |
+| `VENICE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, ... | Provider credentials (45+ built-in providers) |
 
 ---
 
-## Collective Intelligence
-
-### NEAR (Testnet)
+## Build, Lint & Test Commands
 
 ```bash
-# Create testnet account
-near create-account yourname.testnet --useFaucet
+# mycel-runtime (slim sidecar + full features)
+cd mycel-runtime
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-features --all-targets -- -D warnings
+cargo test                    # 261 tests (default slim build)
+cargo test --all-features     # 286 tests (includes wine + collective)
 
-# Check balance
-near state yourname.testnet
+# mycel-shell (standalone GUI client)
+cd ../mycel-shell
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test
 
-# View patterns
-near view patterns.mycel.testnet find_patterns '{"domain": "coding"}'
+# mycel-compositor (Smithay 0.7 kiosk compositor)
+cd ../mycel-compositor
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo clippy --features drm --all-targets -- -D warnings && cargo test
 ```
 
-### Bittensor
+## Optional ISO & QEMU Verification Scripts
 
 ```bash
-# Check wallet
-btcli wallet overview
-
-# View subnet
-btcli subnet list
-
-# Check rewards
-btcli stake show
+./scripts/build-iso.sh smoke                # headless Void x86_64-musl ISO + static llama-server
+./scripts/build-iso.sh desktop              # adds mycel-compositor (drm) + mycel-shell
+python3 scripts/smoke-test-iso.py           # QEMU+KVM smoke test
+python3 scripts/test-offline-llm-iso.py     # QEMU+KVM offline (-nic none) llama-cpp test
+python3 scripts/smoke-test-desktop-iso.py   # QEMU+KVM graphical desktop + screenshot test
+python3 scripts/test-mesh-vms.py            # 2-VM live kernel WireGuard (mycel0) sync test
 ```
-
----
-
-## Troubleshooting
-
-### Ollama won't start
-```bash
-pgrep ollama          # already running?
-ollama serve          # start manually, watch output
-```
-
-### First request very slow (~30-60s)
-One-time model load. A background warmup hides this; slow-every-request
-means Ollama is unloading the model between calls.
-
-### void-tools MCP server failed
-```bash
-./scripts/setup-mcp-servers.sh   # create per-server Python venvs
-```
-Check the daemon log for the underlying stderr.
-
-### Out of memory
-```bash
-ollama pull qwen3:4b
-sed -i 's/qwen3:8b/qwen3:4b/' config/config.toml
-```
-
-### Build errors
-```bash
-cargo clean && cargo build   # clean rebuild
-cargo update                 # update deps
-# Note: rustls is used for TLS - no OpenSSL/pkg-config needed
-```
-
----
-
-## Getting Help
-
-- Documentation: `/docs/` folder
-- Architecture: `docs/ARCHITECTURE.md`
-- Dev Plan: `docs/DEVELOPMENT_PLAN.md`
-- GUI Design: `docs/EVOLVING_GUI.md`
-
----
-
-*Last updated: January 2026*

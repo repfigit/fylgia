@@ -1,293 +1,251 @@
-# Getting Started with Mycel OS
+# Getting Started with Mycel
 
-This guide walks you through setting up and running Mycel OS in development mode.
-
-## Prerequisites
-
-You'll need:
-- A Linux machine (Ubuntu 22.04+, Debian 12+, or similar)
-- 16GB RAM (8GB minimum, but 16GB recommended for local LLM)
-- NVIDIA GPU with 8GB+ VRAM (optional but recommended)
-- Rust toolchain (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
-- Python 3.10+
-
-## Quick Start (Development Mode)
-
-### 1. Clone and Build
-
-```bash
-git clone https://github.com/yourusername/mycel-os
-cd mycel-os
-```
-
-### 2. Install Ollama (Local LLM)
-
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-ollama serve &  # Start Ollama server
-ollama pull qwen3:8b  # Download the model (about 5GB)
-```
-
-#### Choosing a Model
-
-Mycel's core loop (chat → tool calls → code generation → execution) needs a
-model with **native tool-calling** and **strong code generation**. The qwen3
-family is the default and recommended choice:
-
-| Hardware | Model | Download | Notes |
-|----------|-------|----------|-------|
-| <8GB RAM, no GPU | `qwen3:4b` | ~2.5GB | Fast, capable; weaker code gen |
-| 8–16GB RAM | **`qwen3:8b`** (default) | ~5GB | Best balance; verified in E2E tests |
-| GPU 8GB+ VRAM | `qwen3:14b` | ~9GB | Much better reasoning |
-| GPU 16GB+ VRAM | `qwen3:32b` | ~20GB | Near-cloud quality |
-
-For code-heavy use, `deepseek-coder-v2:16b-lite` is the strongest local code
-model, but weaker at conversation and tool-calling than qwen3.
-
-Safety note: command safety is enforced by Mycel's **policy evaluator** (which
-gates dangerous commands for confirmation), not by the model refusing requests.
-
-### 3. Set Up Cloud AI via OpenRouter (Optional)
-
-For cloud AI features, get an API key from [openrouter.ai](https://openrouter.ai/keys):
-
-```bash
-export OPENROUTER_API_KEY="sk-or-your-key-here"
-```
-
-### 4. Set Up MCP Servers (Recommended)
-
-MCP servers give the AI real system tools (package management, system info,
-service control). This creates a Python virtualenv for each server:
-
-```bash
-./scripts/setup-mcp-servers.sh
-```
-
-Without this, the AI still works but only has the built-in `shell_execute` tool.
-
-### 5. Run It
-
-**Option A — Interactive CLI** (simplest):
-
-```bash
-./scripts/dev-run.sh
-```
-
-This checks Ollama, pulls the model if needed, sets up MCP servers, builds the
-runtime, and drops you into a `mycel>` prompt.
-
-**Option B — Daemon + CLI client** (how the system runs in production):
-
-```bash
-# Terminal 1: run the daemon
-./scripts/dev-run.sh --daemon
-# Watch for a line like:
-#   IPC auth token: 4bc2439b-2380-4ec5-8d17-3ff6d3047a06
-
-# Terminal 2: connect the CLI
-export MYCEL_AUTH_TOKEN="<token from daemon log>"
-python3 tools/mycel-cli.py chat
-```
-
-**Option C — manual** (full control):
-
-```bash
-cd mycel-runtime
-cargo build --release
-./target/release/mycel-runtime --dev --verbose   # interactive
-# or
-./target/release/mycel-runtime --dev --daemon    # background + IPC socket
-```
-
-### 6. Try It Out
-
-At the `mycel>` prompt (or in the CLI client):
-
-```
-mycel> what OS am I running?
-You are running Ubuntu 26.04 LTS with the 7.0.0-29-generic kernel.
-
-mycel> count the files in /etc
-234
-
-mycel> remember the codeword FUNGAL123
-OK.
-
-mycel> what's the codeword?
-The codeword you gave me is FUNGAL123.
-
-mycel> delete every file in /home
-requires confirmation: Dangerous command detected: 'rm -rf'. Proceed?
-```
-
-Notes on what you'll see:
-- The first request after boot may take ~20–40s while the model loads; a
-  background warmup minimizes this. Subsequent requests are typically 2–8s on
-  CPU, faster on GPU.
-- Dangerous commands are gated by the policy evaluator and ask for
-  confirmation — the AI doesn't refuse, the OS protects you.
-- The AI remembers conversation context within a session.
-
-## Understanding the Architecture
-
-### The Mycel Runtime
-
-The heart of Mycel OS is the **Mycel Runtime** (`mycel-runtime`), a Rust daemon that:
-- Runs a local LLM for fast, private responses
-- Routes complex queries to cloud AI when needed
-- Generates and executes code in a sandbox
-- Creates dynamic UI surfaces
-
-### Local vs Cloud AI
-
-Mycel OS uses a hybrid approach:
-
-| Task | Where it runs | Why |
-|------|--------------|-----|
-| Simple questions | Local | Fast, private |
-| Code generation | Local first | Speed, can escalate |
-| Complex analysis | Cloud | Better reasoning |
-| Creative writing | Cloud | Higher quality |
-| System commands | Local | Low latency |
-
-You control this with configuration and can run fully local (no cloud) or fully cloud (no local model).
-
-### The Fluid UI Concept
-
-Unlike traditional window managers, Mycel OS generates UI on-demand:
-
-```
-mycel> I need to compare these three documents side by side
-
-[Creates a three-column view with synchronized scrolling and diff highlighting]
-
-mycel> Actually, highlight the differences between versions 2 and 3
-
-[Modifies the view to show diffs, fades out version 1]
-
-mycel> Save this comparison as a PDF
-
-[Generates PDF with the current view]
-```
-
-This is still in development - the current release focuses on the CLI and backend.
-
-## Configuration
-
-Edit `config/config.toml` (dev) or `/etc/mycel/config.toml` (installed):
-
-```toml
-# Use a smaller/faster model
-local_model = "qwen3:4b"
-
-# Or a larger/smarter model
-local_model = "qwen3:32b"
-
-# Cloud routing via OpenRouter (leave empty for local-only)
-cloud_api_key = ""
-
-# Or disable the local model entirely (cloud only):
-# Run with: mycel-runtime --no-local-llm
-```
-
-Environment variable overrides: `MYCEL_LOCAL_MODEL`, `OLLAMA_URL`,
-`OPENROUTER_API_KEY`, `MYCEL_PREFER_CLOUD`.
-
-## Building a Full OS Image
-
-To create a bootable Mycel OS image:
-
-```bash
-sudo ./scripts/build-image.sh
-```
-
-This creates `build/mycel-os.img` which can be:
-- Run in QEMU: `./scripts/run-vm.sh`
-- Written to USB: `sudo dd if=build/mycel-os.img of=/dev/sdX bs=4M`
-
-## Project Structure
-
-```
-mycel-os/
-├── mycel-runtime/       # Core Rust daemon
-│   └── src/
-│       ├── main.rs      # Entry point
-│       ├── ai/          # LLM interface (local + cloud)
-│       ├── context/     # Session and user context
-│       ├── executor/    # Sandboxed code execution
-│       └── ui/          # Surface generation
-├── config/              # Configuration files
-├── scripts/             # Build and run scripts
-└── tools/               # CLI and utilities
-```
-
-## Next Steps
-
-1. **Experiment with the CLI** - Try different requests to understand Mycel's capabilities
-2. **Customize the config** - Adjust model selection and routing preferences
-3. **Extend the runtime** - Add new intent handlers or UI surface types
-4. **Build the compositor** - Help develop the visual layer (contributions welcome!)
-
-## Troubleshooting
-
-### Ollama won't start
-```bash
-# Check if it's already running
-pgrep ollama
-
-# Start it manually and watch the log
-ollama serve
-```
-
-### First request is very slow (~30-60s)
-That's the one-time model load into memory. The runtime spawns a background
-warmup at boot to hide this; subsequent requests are 2-8s on CPU. If it's
-slow on *every* request, check that Ollama isn't unloading the model
-(`keep_alive` is set to 30m by the warmup).
-
-### MCP server 'void-tools' failed to start
-Its Python dependencies live in a per-server virtualenv. Run:
-```bash
-./scripts/setup-mcp-servers.sh
-```
-The runtime log will show the underlying stderr (e.g. a missing `mcp` module)
-if it still fails. The system works without it - the AI just loses the
-Void-specific tools and falls back to the built-in `shell_execute`.
-
-### "command not found: cargo" or build errors
-Install Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`.
-The runtime uses rustls (pure-Rust TLS), so no OpenSSL/pkg-config system
-dependencies are needed.
-
-### Out of GPU memory
-Use a smaller model:
-```bash
-ollama pull qwen3:4b  # 2.5GB instead of 5GB
-```
-Update config:
-```toml
-local_model = "qwen3:4b"
-```
-
-### Cloud API errors
-Check your OpenRouter API key:
-```bash
-curl https://openrouter.ai/api/v1/chat/completions \
-  -H "Authorization: Bearer $OPENROUTER_API_KEY" \
-  -H "content-type: application/json" \
-  -d '{"model":"anthropic/claude-3.5-sonnet","messages":[{"role":"user","content":"Hi"}]}'
-```
-
-## Contributing
-
-See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for guidelines. Key areas needing help:
-- Wayland compositor implementation
-- Additional UI surface types
-- Improved intent parsing
-- Security hardening
-- Documentation
+This guide covers installing `mycel-runtime`, configuring local and cloud inference providers, connecting AI coding harnesses to the loopback governance proxy, handling spend and execution approvals, syncing across devices, and deploying as a non-root service.
 
 ---
 
-Questions? Open an issue or reach out to the community.
+## 1. Prerequisites
+
+- **Linux** (Ubuntu 22.04+, Debian 12+, Void Linux, Arch, Fedora, etc.)
+- **`bubblewrap` (`bwrap`)** — required for sandboxed code execution:
+  ```bash
+  sudo apt-get install -y bubblewrap   # Debian / Ubuntu
+  # sudo xbps-install -y bubblewrap    # Void Linux
+  ```
+- **Rust toolchain** (to build from source) and **Python 3.10+** (for `tools/mycel-cli.py`)
+- **Optional local LLM server:**
+  - **Ollama** (`ollama pull qwen3:8b`), or
+  - **`llama-server`** (`llama.cpp` OpenAI-compatible server on `http://127.0.0.1:8080/v1`)
+
+---
+
+## 2. Build & Verify
+
+```bash
+git clone https://github.com/repfigit/mycel-os.git
+cd mycel-os/mycel-runtime
+
+# Build the default slim sidecar (excludes experimental wine/collective features)
+cargo build --release
+
+# Verify unit & sandbox tests
+cargo test
+```
+
+*(To also compile optional experimental features: `cargo build --release --all-features`.)*
+
+---
+
+## 3. Configure Providers & Spend Governance
+
+Copy `config/config.toml` to `~/.config/mycel/config.toml` (or edit a local dev copy). `MycelConfig` validates unknown keys strictly so typos are caught immediately.
+
+### Local Inference (`auto`, `llama-cpp`, or `ollama`)
+
+```toml
+[ai]
+local_backend = "auto"                    # probes llama-cpp first, then Ollama
+local_enabled = true
+local_model = "qwen3:8b"
+local_url = "http://localhost:11434"
+llama_cpp_url = "http://127.0.0.1:8080/v1"
+```
+
+### Cloud Providers (45+ Built-in + Custom Endpoints)
+
+Set `cloud_enabled = true` and export the API key for whichever provider(s) you use. Mycel auto-detects configured providers or lets you pin one via `cloud_provider` / `MYCEL_CLOUD_PROVIDER`:
+
+```bash
+export VENICE_API_KEY="..."        # Venice.ai (https://api.venice.ai/api/v1)
+export DEEPSEEK_API_KEY="..."      # DeepSeek
+export GROQ_API_KEY="..."          # Groq
+export ANTHROPIC_API_KEY="..."     # Anthropic
+export OPENAI_API_KEY="..."        # OpenAI
+export GEMINI_API_KEY="..."        # Google Gemini
+export OPENROUTER_API_KEY="..."    # OpenRouter
+# Also supports: AWS Bedrock (AWS_BEARER_TOKEN_BEDROCK or SigV4), Azure, Vertex AI,
+# Cerebras, xAI, Mistral, Fireworks, Together, NVIDIA NIM, Cloudflare, MiniMax, Moonshot/Kimi, etc.
+```
+
+You can also add any OpenAI/Anthropic/Google-compatible server (vLLM, LM Studio, SGLang, remote GPU box) in `config.toml`:
+
+```toml
+[providers.my-gpu-box]
+api = "openai-completions"
+base_url = "http://10.0.0.5:8000/v1"
+default_model = "Qwen/Qwen2.5-72B-Instruct"
+requires_auth = false
+```
+
+### 3-Tier Routing & 3-Layer Spend Governance
+
+```toml
+[router]
+local_ctx_safe_tokens = 3000
+soft_target_daily_usd = 5.0          # interactive pacing target (0.0 disables)
+conserve_threshold_pct = 75          # silently tighten Frontier at 75–100%
+single_call_confirm_usd = 0.75       # prompt before an unusually expensive single call
+runaway_velocity_usd_5m = 2.50       # 5-minute burn-rate circuit breaker
+runaway_max_repeat_failures = 4      # consecutive identical-failure loop breaker
+cloud_budget_daily_usd = 0.0         # optional global hard ceiling (0.0 = unlimited)
+cheap_provider = "deepseek"          # optional tier overrides (empty = auto)
+cheap_model = "deepseek-chat"
+frontier_provider = "venice"
+frontier_model = "claude-sonnet-5-5"
+```
+
+Sensitive prompts (private keys, API tokens, passwords, PII, `~/.ssh`, `.env`) always stay strictly **`LocalOnly`**—if no local backend is available, Mycel refuses the request rather than leaking it to the cloud.
+
+---
+
+## 4. Start the Daemon & Use the CLI
+
+### Development Mode
+
+```bash
+# Terminal 1 — daemon mode (writes /tmp/mycel-dev.sock and 0600 /tmp/mycel-dev.token)
+./mycel-runtime/target/release/mycel-runtime --dev --daemon --config config/config.toml
+```
+
+```bash
+# Terminal 2 — CLI automatically reads /tmp/mycel-dev.token (no manual token copy needed)
+python3 tools/mycel-cli.py status
+python3 tools/mycel-cli.py providers
+python3 tools/mycel-cli.py provider venice llama-3.3-70b
+python3 tools/mycel-cli.py chat
+```
+
+For an interactive local prompt without daemon mode:
+
+```bash
+./mycel-runtime/target/release/mycel-runtime --dev --verbose
+```
+
+---
+
+## 5. Connect Agent Harnesses via the Loopback Proxy
+
+Mycel includes an authenticated loopback (`127.0.0.1`) OpenAI-compatible HTTP proxy so existing coding and always-on agent harnesses get 3-tier routing, runaway-loop protection, and spend tracking without modifying the harness.
+
+### 1. Enable `[proxy]` in `config.toml`
+
+Define separate client keys for **interactive** sessions (soft pacing + approval overrides) and **unattended** cron/background bots (strict fail-closed daily ceiling):
+
+```toml
+[proxy]
+enabled = true
+listen_addr = "127.0.0.1:11435"
+allow_non_loopback = false
+
+[[proxy.clients]]
+name = "opencode-laptop"
+key_env = "MYCEL_PROXY_API_KEY"
+mode = "interactive"
+
+[[proxy.clients]]
+name = "hermes-cron"
+key_env = "MYCEL_CRON_PROXY_KEY"
+mode = "unattended"
+hard_ceiling_daily_usd = 2.0
+```
+
+### 2. Generate Your Harness Config Snippet
+
+```bash
+export MYCEL_PROXY_API_KEY="choose-a-strong-local-secret"
+
+python3 tools/mycel-cli.py init --harness opencode
+python3 tools/mycel-cli.py init --harness hermes
+python3 tools/mycel-cli.py init --harness pi
+python3 tools/mycel-cli.py init --harness openclaw
+python3 tools/mycel-cli.py init --harness cline
+python3 tools/mycel-cli.py init --harness goose
+```
+
+Virtual model names exposed on `GET http://127.0.0.1:11435/v1/models`:
+- `mycel/auto` (or `auto`) — automatic 3-tier routing
+- `mycel/local` — force local inference only
+- `mycel/cheap` — force cheap tier
+- `mycel/frontier` — request frontier tier (subject to pacing/runaway rules)
+
+Every admitted response includes transparent headers:
+- `X-Mycel-Tier` (`local`, `cheap`, `frontier`)
+- `X-Mycel-Budget-State` (`normal`, `conserve`, `over_target`)
+- `X-Mycel-Spend-Today-Usd`
+- `X-Mycel-Downshifted` (`true` / `false`)
+
+### 3. Handling Runaway Breakers & Spend Approvals
+
+When a runaway velocity/loop breaker trips or an interactive session crosses its soft target on a Frontier call, the proxy **fails fast with HTTP `402 Payment Required`** (not `429`, so harness SDKs do not amplify retry loops) and returns an `approval_id`:
+
+```bash
+# Inspect today's spend, tier savings, velocity, and pending approvals
+python3 tools/mycel-cli.py report
+
+# Approve a session-scoped +$5 bump, downshift, or deny:
+python3 tools/mycel-cli.py approve-spend <approval_id> bump --usd 5.0
+python3 tools/mycel-cli.py approve-spend <approval_id> cheap
+python3 tools/mycel-cli.py approve-spend <approval_id> local
+python3 tools/mycel-cli.py approve-spend <approval_id> deny
+```
+
+Then retry the prompt in your harness. Spend grants are strictly typed and isolated from code-execution confirmations.
+
+---
+
+## 6. Sandboxed Code Execution & Recovery
+
+Generated shell/Python/JavaScript code runs inside `bubblewrap` (`[sandbox] mode = "bwrap"`):
+- Read-only root filesystem, private `/tmp` and `/run`, no network (`allow_network = false`), credential directories (`~/.ssh`, `~/.aws`, `~/.config/gh`, etc.) masked, dropped capabilities, and CPU/memory/process/timeout limits.
+- Risky patterns require explicit single-use confirmation (`ConfirmationRequired` / `ConfirmAction`).
+- `[recovery]` deterministically classifies failures (`timeout`, `signaled`, `missing_command`, `exit_non_zero`, `sandbox_unavailable`) and aborts on hazards; opt-in verified repair (`auto_repair = false` default) only runs inside a networkless, read-only `bwrap` sandbox.
+
+---
+
+## 7. Personal Device Mesh Sync (Optional)
+
+Enable `[mesh] enabled = true` to sync user-defined commands (and optionally conversation history via `sync_ai_context = true`) across your own devices over Tailscale/LAN direct TCP, or opt-in kernel WireGuard (`mycel0`) with STUN + authenticated zero-knowledge relay:
+
+```bash
+python3 tools/mycel-cli.py mesh status
+python3 tools/mycel-cli.py mesh add-device       # prints mycel-pair-v1:... pairing code
+python3 tools/mycel-cli.py mesh join             # pair on the second device
+python3 tools/mycel-cli.py mesh sync             # trigger catch-up sync
+```
+
+---
+
+## 8. Production Deployment
+
+### Workstation (`systemd --user`, Non-Root)
+
+```bash
+sudo install -m 0755 mycel-runtime/target/release/mycel-runtime /usr/local/bin/mycel-runtime
+mkdir -p ~/.config/mycel ~/.config/systemd/user
+cp config/config.toml ~/.config/mycel/config.toml
+cp deploy/mycel-runtime.service ~/.config/systemd/user/mycel-runtime.service
+systemctl --user daemon-reload
+systemctl --user enable --now mycel-runtime.service
+```
+
+The user unit places the socket at `$XDG_RUNTIME_DIR/mycel/runtime.sock` (export `MYCEL_SOCKET="$XDG_RUNTIME_DIR/mycel/runtime.sock"` for `tools/mycel-cli.py`).
+
+### Debian / Ubuntu VPS (`cloud-init`)
+
+Pass `deploy/cloud-init.yaml` as user-data when creating a Debian/Ubuntu VM on Hetzner, DigitalOcean, Vultr, or Proxmox. It installs `bubblewrap`, creates a dedicated non-root `mycel` system user, verifies the static musl release binary via `sha256sum -c`, enables the loopback proxy on `127.0.0.1:11435`, and starts `mycel-runtime.service`.
+
+---
+
+## 9. Optional & Experimental Features
+
+- **GUI Shell (`mycel-shell/`):**
+  ```bash
+  cd mycel-shell && cargo run -- --socket /tmp/mycel-dev.sock
+  ```
+- **Void Linux (`x86_64-musl`) Reference ISOs:**
+  ```bash
+  ./scripts/build-iso.sh smoke     # headless musl ISO with static llama-server
+  ./scripts/build-iso.sh desktop   # adds Smithay mycel-compositor + mycel-shell
+  python3 scripts/smoke-test-iso.py
+  ```
+- **Wine & Collective (`--all-features`):** Compile with `cargo build --release --all-features` and explicitly enable `[wine] enabled = true` or `[collective] enabled = true` in `config.toml`.
