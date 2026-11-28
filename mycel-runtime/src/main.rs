@@ -31,6 +31,7 @@ mod ipc;
 mod mcp;
 mod models;
 mod policy;
+mod proxy;
 mod recovery;
 mod selfdev;
 mod sync;
@@ -106,19 +107,20 @@ async fn main() -> Result<()> {
         !config.openrouter_api_key.is_empty()
     );
 
+    // Create system event bus
+    let (event_bus, _) = tokio::sync::broadcast::channel(100);
+
     let context_manager = context::ContextManager::new(&config).await?;
     let ai_router = if args.no_local_llm {
         ai::AiRouter::cloud_only(&config).await?
     } else {
         ai::AiRouter::new(&config).await?
-    };
+    }
+    .with_event_bus(event_bus.clone());
     let executor = executor::CodeExecutor::new(&config)?;
     let policy_evaluator = policy::PolicyEvaluator::with_defaults();
     let confirmations = policy::ConfirmationStore::new();
     let ui_factory = ui::UiFactory::new(&config)?;
-
-    // Create system event bus
-    let (event_bus, _) = tokio::sync::broadcast::channel(100);
 
     // Initialize MCP manager with default void-tools config if none specified
     let runtime_path = std::env::current_dir()
@@ -195,6 +197,22 @@ async fn main() -> Result<()> {
 
     let ipc_server = ipc::IpcServer::new(&runtime).await?;
 
+    let proxy_handle = if runtime.config.proxy.enabled {
+        let server = std::sync::Arc::new(
+            proxy::ProxyServer::bind(runtime.config.proxy.clone(), runtime.ai_router.clone())
+                .await?,
+        );
+        let server_task = std::sync::Arc::clone(&server);
+        let join = tokio::spawn(async move {
+            if let Err(e) = server_task.run().await {
+                tracing::error!("Proxy server error: {}", e);
+            }
+        });
+        Some((server, join))
+    } else {
+        None
+    };
+
     if args.dev {
         // Only spawn interactive CLI if running with a tty and not in daemon mode
         let run_cli = !args.daemon && std::io::IsTerminal::is_terminal(&std::io::stdin());
@@ -241,6 +259,11 @@ async fn main() -> Result<()> {
                 tracing::info!("Received SIGINT, shutting down IPC server");
             }
         }
+    }
+
+    if let Some((proxy_server, proxy_join)) = proxy_handle {
+        proxy_server.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_join).await;
     }
 
     ipc_server.cleanup();

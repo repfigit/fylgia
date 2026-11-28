@@ -1,0 +1,20 @@
+[Unit]
+Description=Mycel OS Runtime Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mycel-runtime --daemon --config %h/.config/mycel/config.toml
+Environment=MYCEL_SOCKET=%t/mycel/runtime.sock
+Restart=on-failure
+RestartSec=3
+
+# Hardening (non-root user service)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/share/mycel %h/.cache/mycel %t/mycel
+
+[Install]
+WantedBy=default.target

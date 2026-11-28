@@ -138,7 +138,7 @@ pub struct PeerAddedSnapshot {
 }
 
 /// Events emitted by the dedicated push-only `Subscribe` stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SubscriberEvent {
     Connected,
     Event(SystemEvent),

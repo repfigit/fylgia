@@ -1,19 +1,16 @@
-//! Auto-router for local-vs-cloud LLM inference.
+//! Auto-router for local-vs-cloud and 3-tier soft-pacing LLM inference.
 //!
-//! A "basic" router: an interpretable, debuggable decision list — no learned
-//! model. Evaluated in order, first match wins:
+//! Evaluated in order, first match wins:
 //!
 //!   1. Privacy   — sensitive content NEVER goes to cloud (hard stop)
-//!   2. Size      — prompts too big for the local context window go to cloud
-//!   3. Budget    — over the cloud budget? stay local
-//!   4. Task type — known-hard tasks go straight to cloud
-//!   5. Default   — local, with escalation if the answer looks inadequate
-//!
-//! The goal is to never pay the "try local, wait 8s, discover it can't" cost
-//! for queries we could have routed correctly up front — while keeping private
-//! data on-device by default.
+//!   2. Cloud     — cloud disabled/unavailable => stay local
+//!   3. Budget    — over hard cap => stay local
+//!   4. Size/Task — oversized or known-hard tasks go to cloud (with Conserve downshift)
+//!   5. Default   — local (with escalation if enabled)
 
 use serde::{Deserialize, Serialize};
+
+use super::spend::{BudgetPacingState, ModelTier};
 
 /// Where a query should be routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,27 +32,64 @@ impl Route {
     }
 }
 
+/// 3-tier routing decision produced by `AutoRouter::select_tier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierSelection {
+    pub tier: ModelTier,
+    pub pacing: BudgetPacingState,
+    pub downshifted: bool,
+    pub sensitive_blocked: bool,
+}
+
 /// Configuration for the router.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RouterConfig {
     /// Max estimated tokens to keep a prompt on the local model.
     /// Local CPU context is ~4096; leave headroom for the response.
     pub local_ctx_safe_tokens: usize,
-    /// Daily cloud budget in USD. 0.0 = unlimited. Over budget => local.
+    /// Daily cloud hard budget in USD. 0.0 = unlimited. Over budget => local.
     pub cloud_budget_daily_usd: f64,
     /// Latency preference: true = favor fast local answers.
     pub prefer_fast: bool,
     /// Enable escalation to cloud on low-confidence local answers.
     pub escalate_on_low_confidence: bool,
+    /// Soft daily spend target in USD before prompting/pausing.
+    pub soft_target_daily_usd: f64,
+    /// Percentage of soft target at which Frontier downshifts to Cheap.
+    pub conserve_threshold_pct: u8,
+    /// Single-call worst-case USD threshold requiring confirmation.
+    pub single_call_confirm_usd: f64,
+    /// 5-minute rolling USD velocity limit for runaway protection.
+    pub runaway_velocity_usd_5m: f64,
+    /// Consecutive upstream failures before tripping the runaway loop breaker.
+    pub runaway_max_repeat_failures: u32,
+    /// Configured cheap-tier provider name (optional override).
+    pub cheap_provider: String,
+    /// Configured cheap-tier model id (optional override).
+    pub cheap_model: String,
+    /// Configured frontier-tier provider name (optional override).
+    pub frontier_provider: String,
+    /// Configured frontier-tier model id (optional override).
+    pub frontier_model: String,
 }
 
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
             local_ctx_safe_tokens: 3000,
-            cloud_budget_daily_usd: 0.0, // unlimited unless set
+            cloud_budget_daily_usd: 0.0,
             prefer_fast: false,
             escalate_on_low_confidence: true,
+            soft_target_daily_usd: 5.0,
+            conserve_threshold_pct: 75,
+            single_call_confirm_usd: 0.75,
+            runaway_velocity_usd_5m: 2.50,
+            runaway_max_repeat_failures: 4,
+            cheap_provider: String::new(),
+            cheap_model: String::new(),
+            frontier_provider: String::new(),
+            frontier_model: String::new(),
         }
     }
 }
@@ -79,47 +113,144 @@ impl AutoRouter {
     /// Decide where to route a query. `cloud_spent_today_usd` is the caller's
     /// running total for budget enforcement.
     pub fn route(&self, query: &str, context: &str, cloud_spent_today_usd: f64) -> Route {
-        // 0. Availability short-circuits.
-        if !self.local_available {
-            return if self.cloud_available {
-                Route::Cloud
-            } else {
-                // Nothing available; caller will surface the error.
-                Route::LocalOnly
-            };
-        }
-        if !self.cloud_available {
-            return Route::LocalOnly;
-        }
-
-        // 1. Privacy: sensitive content never leaves the device.
+        // 1. Privacy FIRST: sensitive content NEVER leaves the device, even if local is down.
         if is_sensitive(query) || is_sensitive(context) {
             return Route::LocalOnly;
         }
 
-        // 2. Size: too big for the local context window.
-        let est = estimate_tokens(query) + estimate_tokens(context);
-        if est > self.config.local_ctx_safe_tokens {
-            return Route::Cloud;
+        // 2. Cloud availability.
+        if !self.cloud_available {
+            return Route::LocalOnly;
         }
 
-        // 3. Budget: over the daily cloud cap.
+        // 3. Budget / hard cap: over the daily cloud cap => stay local.
         if self.config.cloud_budget_daily_usd > 0.0
             && cloud_spent_today_usd >= self.config.cloud_budget_daily_usd
         {
             return Route::LocalOnly;
         }
 
-        // 4. Task type: known-hard for small local models.
+        // If local is unavailable and cloud is allowed & within budget, use cloud.
+        if !self.local_available {
+            return Route::Cloud;
+        }
+
+        // 4. Size: too big for the local context window.
+        let est = estimate_tokens(query) + estimate_tokens(context);
+        if est > self.config.local_ctx_safe_tokens {
+            return Route::Cloud;
+        }
+
+        // 5. Task type: known-hard for small local models.
         if is_known_hard_task(query) && !self.config.prefer_fast {
             return Route::Cloud;
         }
 
-        // 5. Default: local, escalate if inadequate.
+        // 6. Default: local, escalate if inadequate.
         if self.config.escalate_on_low_confidence {
             Route::LocalWithEscalation
         } else {
             Route::LocalOnly
+        }
+    }
+
+    /// Select a 3-tier model target (`Local`, `Cheap`, `Frontier`) with soft-pacing downshift.
+    pub fn select_tier(
+        &self,
+        query: &str,
+        context: &str,
+        requested_tier: Option<ModelTier>,
+        pacing: BudgetPacingState,
+        has_tools: bool,
+    ) -> TierSelection {
+        // 1. Privacy FIRST: never spill sensitive prompts off-host.
+        if is_sensitive(query) || is_sensitive(context) {
+            return TierSelection {
+                tier: ModelTier::Local,
+                pacing,
+                downshifted: false,
+                sensitive_blocked: !self.local_available,
+            };
+        }
+
+        // 2. Cloud unavailable => Local.
+        if !self.cloud_available {
+            return TierSelection {
+                tier: ModelTier::Local,
+                pacing,
+                downshifted: false,
+                sensitive_blocked: false,
+            };
+        }
+
+        // 3. RunawayPaused / HardCeiling => Local if available, else keep requested so caller returns 402.
+        if matches!(
+            pacing,
+            BudgetPacingState::RunawayPaused | BudgetPacingState::HardCeiling
+        ) {
+            if self.local_available {
+                return TierSelection {
+                    tier: ModelTier::Local,
+                    pacing,
+                    downshifted: requested_tier.is_some_and(|t| t != ModelTier::Local),
+                    sensitive_blocked: false,
+                };
+            }
+            return TierSelection {
+                tier: requested_tier.unwrap_or(ModelTier::Cheap),
+                pacing,
+                downshifted: false,
+                sensitive_blocked: false,
+            };
+        }
+
+        let est = estimate_tokens(query) + estimate_tokens(context);
+        let needs_frontier = match requested_tier {
+            Some(ModelTier::Frontier) => true,
+            Some(ModelTier::Cheap) | Some(ModelTier::Local) => false,
+            None => {
+                (is_known_hard_task(query) && !self.config.prefer_fast)
+                    || est > self.config.local_ctx_safe_tokens
+            }
+        };
+
+        if needs_frontier {
+            if pacing == BudgetPacingState::Conserve && !has_tools {
+                return TierSelection {
+                    tier: ModelTier::Cheap,
+                    pacing,
+                    downshifted: true,
+                    sensitive_blocked: false,
+                };
+            }
+            return TierSelection {
+                tier: ModelTier::Frontier,
+                pacing,
+                downshifted: false,
+                sensitive_blocked: false,
+            };
+        }
+
+        if let Some(ModelTier::Cheap) = requested_tier {
+            return TierSelection {
+                tier: ModelTier::Cheap,
+                pacing,
+                downshifted: false,
+                sensitive_blocked: false,
+            };
+        }
+
+        let tier = if self.local_available {
+            ModelTier::Local
+        } else {
+            ModelTier::Cheap
+        };
+
+        TierSelection {
+            tier,
+            pacing,
+            downshifted: false,
+            sensitive_blocked: false,
         }
     }
 }
@@ -132,13 +263,13 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// Detect content that must not leave the device.
 ///
-/// Broader than PII: also credentials, private file paths, and raw file
-/// contents. Conservative — false positives just mean "stays local," which
-/// is the safe direction.
+/// Checks credentials, secret keys, sensitive dotfiles (`.ssh`, `.gnupg`, `.env`),
+/// and PII patterns. Ordinary coding paths (e.g. `/home/dev/project/src/main.rs`)
+/// are allowed to route to cloud.
 pub fn is_sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
 
-    // Credentials & secrets
+    // Credentials, secrets, and sensitive dotfiles
     const SECRET_MARKERS: &[&str] = &[
         "password",
         "passwd",
@@ -146,9 +277,9 @@ pub fn is_sensitive(text: &str) -> bool {
         "apikey",
         "secret",
         "private_key",
-        "BEGIN RSA PRIVATE KEY",
-        "BEGIN OPENSSH PRIVATE KEY",
-        "BEGIN PGP PRIVATE KEY",
+        "begin rsa private key",
+        "begin openssh private key",
+        "begin pgp private key",
         "bearer ",
         "sk-ant-",
         "sk-or-",
@@ -156,24 +287,20 @@ pub fn is_sensitive(text: &str) -> bool {
         "ghp_",  // GitHub PAT
         "gho_",  // GitHub OAuth
         "xoxb-", // Slack bot token
-        "AKIA",  // AWS access key id
-        "-----BEGIN",
+        "akia",  // AWS access key id
+        "-----begin",
+        "~/.ssh",
+        "/.ssh/",
+        "~/.gnupg",
+        "/.gnupg/",
+        ".env",
     ];
-    if SECRET_MARKERS
-        .iter()
-        .any(|m| lower.contains(&m.to_lowercase()))
-    {
+    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
 
-    // PII patterns (cheap substring/regex-free checks; the collective module
-    // has a fuller regex scanner for the sharing path).
+    // PII patterns
     if contains_email_like(text) || contains_ssn_like(text) || contains_card_like(text) {
-        return true;
-    }
-
-    // Home-directory paths often embed a username + private layout.
-    if text.contains("/home/") || text.contains("C:\\Users\\") {
         return true;
     }
 
@@ -181,7 +308,6 @@ pub fn is_sensitive(text: &str) -> bool {
 }
 
 fn contains_email_like(text: &str) -> bool {
-    // '@' with a '.' after it and no spaces around — good enough for routing.
     let bytes = text.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'@' && i > 0 && i + 3 < bytes.len() {
@@ -195,8 +321,6 @@ fn contains_email_like(text: &str) -> bool {
 }
 
 fn contains_ssn_like(text: &str) -> bool {
-    // ddd-dd-dddd
-    let digits: Vec<char> = text.chars().collect();
     for w in text.split_whitespace() {
         let w = w.trim_matches(|c: char| !c.is_ascii_digit() && c != '-');
         let parts: Vec<&str> = w.split('-').collect();
@@ -209,14 +333,10 @@ fn contains_ssn_like(text: &str) -> bool {
             return true;
         }
     }
-    let _ = digits;
     false
 }
 
 fn contains_card_like(text: &str) -> bool {
-    // 13-19 consecutive digits (possibly space/dash separated).
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    // Only flag if there's a long run, not just a phone # or date scattered.
     let mut run = 0;
     for c in text.chars() {
         if c.is_ascii_digit() {
@@ -230,7 +350,6 @@ fn contains_card_like(text: &str) -> bool {
             run = 0;
         }
     }
-    let _ = digits;
     false
 }
 
@@ -258,21 +377,15 @@ fn is_known_hard_task(query: &str) -> bool {
 }
 
 /// Heuristic: does a local answer look inadequate, warranting escalation?
-///
-/// Cheap checks only — no extra LLM call. Catches the common local-model
-/// failure modes we observed in testing (empty, refusal, tool-name
-/// hallucination, degenerate repetition).
 pub fn looks_inadequate(answer: &str) -> bool {
     let trimmed = answer.trim();
 
-    // Empty or near-empty
     if trimmed.len() < 3 {
         return true;
     }
 
     let lower = trimmed.to_lowercase();
 
-    // Refusals / incapability claims (the model punting)
     const PUNT_MARKERS: &[&str] = &[
         "i cannot",
         "i can't",
@@ -289,7 +402,6 @@ pub fn looks_inadequate(answer: &str) -> bool {
         return true;
     }
 
-    // Degenerate repetition (same line repeated many times)
     let lines: Vec<&str> = trimmed.lines().collect();
     if lines.len() >= 6 {
         let first = lines[0];
@@ -311,8 +423,8 @@ mod tests {
     }
 
     #[test]
-    fn test_sensitive_stays_local() {
-        let r = router(true, true);
+    fn test_sensitive_stays_local_even_when_local_unavailable() {
+        let r = router(false, true);
         assert_eq!(r.route("my password is hunter2", "", 0.0), Route::LocalOnly);
         assert_eq!(
             r.route("send this to sk-or-abc123", "", 0.0),
@@ -322,10 +434,27 @@ mod tests {
             r.route("email me at bob@example.com", "", 0.0),
             Route::LocalOnly
         );
-        assert_eq!(
-            r.route("cat /home/alice/secret.txt", "", 0.0),
-            Route::LocalOnly
+        assert_eq!(r.route("cat ~/.ssh/id_rsa", "", 0.0), Route::LocalOnly);
+        assert_eq!(r.route("read .env.production", "", 0.0), Route::LocalOnly);
+
+        let sel = r.select_tier(
+            "cat ~/.ssh/id_rsa",
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Normal,
+            false,
         );
+        assert_eq!(sel.tier, ModelTier::Local);
+        assert!(sel.sensitive_blocked);
+    }
+
+    #[test]
+    fn test_ordinary_home_coding_paths_not_sensitive() {
+        assert!(!is_sensitive("edit /home/dev/project/src/main.rs"));
+        assert!(!is_sensitive(r"open C:\Users\dev\code\app.rs"));
+        assert!(is_sensitive("cat ~/.ssh/id_rsa"));
+        assert!(is_sensitive("cat /home/dev/.ssh/authorized_keys"));
+        assert!(is_sensitive("load .env"));
     }
 
     #[test]
@@ -348,6 +477,8 @@ mod tests {
             true,
         );
         assert_eq!(r_budget.route("hi", "", 6.0), Route::LocalOnly);
+        let big = "x".repeat(20_000);
+        assert_eq!(r_budget.route(&big, "", 6.0), Route::LocalOnly);
     }
 
     #[test]
@@ -357,6 +488,32 @@ mod tests {
             r.route("refactor the entire codebase", "", 0.0),
             Route::Cloud
         );
+    }
+
+    #[test]
+    fn test_conserve_downshifts_frontier_to_cheap() {
+        let r = router(true, true);
+        let sel = r.select_tier(
+            "refactor the entire codebase",
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Conserve,
+            false,
+        );
+        assert_eq!(sel.tier, ModelTier::Cheap);
+        assert!(sel.downshifted);
+        assert!(!sel.sensitive_blocked);
+
+        // With tools, Frontier is preserved even in Conserve
+        let sel_tools = r.select_tier(
+            "refactor the entire codebase",
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Conserve,
+            true,
+        );
+        assert_eq!(sel_tools.tier, ModelTier::Frontier);
+        assert!(!sel_tools.downshifted);
     }
 
     #[test]

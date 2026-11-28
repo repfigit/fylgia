@@ -163,6 +163,9 @@ pub struct AiRouter {
     http_client: Client,
     active_local: Option<ActiveLocalBackend>,
     spend_tracker: SpendTracker,
+    spend_approvals: crate::policy::SpendApprovalStore,
+    event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+    last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
     provider_registry: Arc<providers::ProviderRegistry>,
     active_cloud: Arc<RwLock<Option<(String, String)>>>,
 }
@@ -250,6 +253,9 @@ impl AiRouter {
             http_client,
             active_local,
             spend_tracker,
+            spend_approvals: crate::policy::SpendApprovalStore::new(),
+            event_bus: None,
+            last_pacing: Arc::new(std::sync::Mutex::new(None)),
             provider_registry,
             active_cloud,
         };
@@ -312,9 +318,94 @@ impl AiRouter {
             http_client,
             active_local: None,
             spend_tracker: SpendTracker::load(Self::spend_path(config)).await,
+            spend_approvals: crate::policy::SpendApprovalStore::new(),
+            event_bus: None,
+            last_pacing: Arc::new(std::sync::Mutex::new(None)),
             provider_registry,
             active_cloud,
         })
+    }
+
+    /// Attach a system event bus for emitting spend/pacing events.
+    pub fn with_event_bus(
+        mut self,
+        bus: tokio::sync::broadcast::Sender<crate::events::SystemEvent>,
+    ) -> Self {
+        self.event_bus = Some(bus);
+        self
+    }
+
+    /// Configured local model name.
+    pub fn local_model(&self) -> &str {
+        &self.config.local_model
+    }
+
+    /// Current structured spend report.
+    pub fn spend_report(&self) -> spend::SpendReportData {
+        let limits = self.spend_limits("default", false, None);
+        self.spend_tracker.report(&limits)
+    }
+
+    /// Access the pending spend approval store.
+    pub fn spend_approvals(&self) -> &crate::policy::SpendApprovalStore {
+        &self.spend_approvals
+    }
+
+    /// Resolve a pending spend approval and apply any session bump grant.
+    pub async fn approve_spend(
+        &self,
+        id: &str,
+        choice: crate::policy::SpendApprovalChoice,
+    ) -> std::result::Result<
+        (
+            crate::policy::PendingSpendApproval,
+            crate::policy::SpendApprovalChoice,
+        ),
+        crate::policy::ConfirmationLookupError,
+    > {
+        let (pending, applied) = self.spend_approvals.resolve(id, choice).await?;
+        if let crate::policy::SpendApprovalChoice::ApproveBump { usd } = applied {
+            self.spend_tracker.grant_bump(
+                &pending.scope,
+                usd,
+                std::time::Duration::from_secs(3600),
+            );
+        }
+        Ok((pending, applied))
+    }
+
+    fn spend_limits(
+        &self,
+        scope: &str,
+        unattended: bool,
+        client_hard_ceiling: Option<f64>,
+    ) -> spend::SpendLimits {
+        let global_cap = self.config.router.cloud_budget_daily_usd;
+        let hard_ceiling_daily_usd = match (client_hard_ceiling, global_cap > 0.0) {
+            (Some(c), true) => c.min(global_cap),
+            (Some(c), false) => c,
+            (None, true) => global_cap,
+            (None, false) => 0.0,
+        };
+        spend::SpendLimits {
+            soft_target_daily_usd: self.config.router.soft_target_daily_usd,
+            conserve_threshold_pct: self.config.router.conserve_threshold_pct,
+            single_call_confirm_usd: self.config.router.single_call_confirm_usd,
+            hard_ceiling_daily_usd,
+            runaway_velocity_usd_5m: self.config.router.runaway_velocity_usd_5m,
+            runaway_max_repeat_failures: self.config.router.runaway_max_repeat_failures,
+            unattended,
+            client_scope: scope.to_string(),
+        }
+    }
+
+    fn maybe_emit_pacing_change(&self, limits: &spend::SpendLimits) {
+        emit_pacing_if_changed(
+            &self.spend_tracker,
+            &self.event_bus,
+            &self.last_pacing,
+            limits,
+        );
     }
 
     async fn probe_ollama(client: &Client, base_url: &str) -> bool {
@@ -401,6 +492,15 @@ impl AiRouter {
         prompt: &str,
         force_cloud: bool,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
+        if router::is_sensitive(prompt) {
+            if self.is_local_available() {
+                return self.local_generate_stream(prompt).await;
+            }
+            return Err(anyhow!(
+                "Privacy policy refused: sensitive prompt cannot be sent to cloud and local LLM is unavailable"
+            ));
+        }
+
         if self.is_local_available() && !force_cloud {
             match self.local_generate_stream(prompt).await {
                 Ok(stream) => return Ok(stream),
@@ -678,20 +778,57 @@ Provide a helpful response based on these results. Include relevant details, com
         Ok(Box::pin(stream))
     }
 
-    /// Generate using cloud API with streaming
+    /// Generate using cloud API with streaming and atomic spend accounting
     async fn cloud_generate_stream(
         &self,
         prompt: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
+        if router::is_sensitive(prompt) {
+            return Err(anyhow!(
+                "Privacy policy refused: sensitive prompt cannot be sent to cloud"
+            ));
+        }
+
         let (provider_id, model) = self
             .active_cloud_selection()
             .await
             .ok_or_else(|| anyhow!("No cloud provider configured"))?;
 
+        let est_prompt = router::estimate_tokens(prompt) as u64;
+        let max_comp = self.config.local_max_tokens.max(1024) as u64;
+        let limits = self.spend_limits("default", false, None);
+        let reservation = self
+            .spend_tracker
+            .reserve_spend(
+                &model,
+                spend::ModelTier::Frontier,
+                est_prompt,
+                max_comp,
+                &limits,
+            )
+            .map_err(|reason| anyhow!("Cloud spend blocked: {:?}", reason))?;
+
         debug!("☁️  Streaming with cloud LLM: {}/{}", provider_id, model);
-        self.provider_registry
-            .generate_stream(&self.http_client, &provider_id, &model, prompt)
+        let chunk_stream = match self
+            .provider_registry
+            .generate_stream_with_usage(&self.http_client, &provider_id, &model, prompt)
             .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.spend_tracker.record_upstream_failure();
+                return Err(e);
+            }
+        };
+
+        Ok(Box::pin(AccountedStream::new(
+            chunk_stream,
+            reservation,
+            self.spend_tracker.clone(),
+            self.event_bus.clone(),
+            limits,
+            self.last_pacing.clone(),
+        )))
     }
 
     /// Render recent conversation history for injection into prompts.
@@ -1291,8 +1428,14 @@ Reply (1-2 sentences max):"#,
         }
     }
 
-    /// Generate using the active cloud provider
+    /// Generate using the active cloud provider with atomic spend reservation
     async fn cloud_generate(&self, prompt: &str) -> Result<String> {
+        if router::is_sensitive(prompt) {
+            return Err(anyhow!(
+                "Privacy policy refused: sensitive prompt cannot be sent to cloud"
+            ));
+        }
+
         let (provider_id, model) = self
             .active_cloud_selection()
             .await
@@ -1302,22 +1445,38 @@ Reply (1-2 sentences max):"#,
                 )
             })?;
 
+        let est_prompt = router::estimate_tokens(prompt) as u64;
+        let max_comp = self.config.local_max_tokens.max(1024) as u64;
+        let limits = self.spend_limits("default", false, None);
+        let reservation = self
+            .spend_tracker
+            .reserve_spend(
+                &model,
+                spend::ModelTier::Frontier,
+                est_prompt,
+                max_comp,
+                &limits,
+            )
+            .map_err(|reason| anyhow!("Cloud spend blocked: {:?}", reason))?;
+
         info!("☁️  Generating with cloud LLM: {}/{}", provider_id, model);
-        let out = self
+        let out = match self
             .provider_registry
             .generate(&self.http_client, &provider_id, &model, prompt)
-            .await?;
-
-        // Record token usage for budget enforcement (best-effort).
-        if out.prompt_tokens > 0 || out.completion_tokens > 0 {
-            if let Err(e) = self
-                .spend_tracker
-                .record(&model, out.prompt_tokens, out.completion_tokens)
-                .await
-            {
-                debug!("Failed to record cloud spend: {}", e);
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                self.spend_tracker.record_upstream_failure();
+                return Err(e);
             }
+        };
+
+        self.spend_tracker.record_upstream_success();
+        if let Err(e) = reservation.reconcile(out.prompt_tokens, out.completion_tokens) {
+            debug!("Failed to reconcile cloud spend: {}", e);
         }
+        self.maybe_emit_pacing_change(&limits);
 
         Ok(out.text)
     }
@@ -1398,6 +1557,305 @@ Reply (1-2 sentences max):"#,
         info!("AI response time: {:?} ({})", elapsed, source);
 
         result
+    }
+
+    /// Execute a request arriving via the authenticated loopback OpenAI-compatible proxy.
+    pub async fn execute_proxy_request(
+        &self,
+        req: crate::proxy::ProxyRequest,
+    ) -> crate::proxy::ProxyExecutionOutcome {
+        use crate::proxy::{ClientMode, ProxyExecutionOutcome, ProxyMetadata};
+        use spend::{ModelTier, SpendBlockReason};
+
+        let prompt = format_proxy_messages(&req.messages);
+        let unattended = req.client_mode == ClientMode::Unattended;
+        let limits = self.spend_limits(&req.client_name, unattended, req.client_hard_ceiling_usd);
+        let pacing = self.spend_tracker.pacing_state(&limits);
+
+        let requested = req.requested_model.trim();
+        let (requested_tier, explicit_spec) = match requested {
+            "" | "mycel/auto" => (None, None),
+            "mycel/local" => (Some(ModelTier::Local), None),
+            "mycel/cheap" => (Some(ModelTier::Cheap), None),
+            "mycel/frontier" => (Some(ModelTier::Frontier), None),
+            other => {
+                if !self.config.router.cheap_model.is_empty()
+                    && other == self.config.router.cheap_model
+                {
+                    (Some(ModelTier::Cheap), Some(other))
+                } else {
+                    (Some(ModelTier::Frontier), Some(other))
+                }
+            }
+        };
+
+        let has_cloud = self.has_cloud_api().await;
+        let selection = AutoRouter::new(
+            self.config.router.clone(),
+            self.is_local_available(),
+            has_cloud,
+        )
+        .select_tier(&prompt, "", requested_tier, pacing, req.has_tools);
+
+        // 1. Privacy FIRST: refuse if sensitive and local is unavailable — ZERO outbound HTTP!
+        if selection.sensitive_blocked {
+            return ProxyExecutionOutcome::ServiceError {
+                status_code: 403,
+                message: "Privacy policy refused: sensitive prompt cannot be sent to cloud and local LLM is unavailable".to_string(),
+            };
+        }
+
+        let est_prompt = router::estimate_tokens(&prompt) as u64;
+
+        // 2. Local tier
+        if selection.tier == ModelTier::Local {
+            if !self.is_local_available() {
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 503,
+                    message: "Local LLM is not available".to_string(),
+                };
+            }
+            let report = self.spend_tracker.report(&limits);
+            let meta = ProxyMetadata {
+                tier: ModelTier::Local.as_str().to_string(),
+                model: self.config.local_model.clone(),
+                budget_state: report.budget_state.as_str().to_string(),
+                spend_today_usd: report.spent_today_usd,
+                downshifted: selection.downshifted,
+            };
+
+            if req.stream {
+                match self.local_generate_stream(&prompt).await {
+                    Ok(stream) => {
+                        return ProxyExecutionOutcome::Stream {
+                            meta,
+                            stream: Box::pin(LocalAccountedProxyStream::new(
+                                stream,
+                                self.spend_tracker.clone(),
+                                est_prompt,
+                            )),
+                        };
+                    }
+                    Err(e) => {
+                        return ProxyExecutionOutcome::ServiceError {
+                            status_code: 502,
+                            message: e.to_string(),
+                        };
+                    }
+                }
+            }
+
+            return match self.local_generate(&prompt).await {
+                Ok(content) => {
+                    let est_comp = router::estimate_tokens(&content) as u64;
+                    let _ = self
+                        .spend_tracker
+                        .record_local_call(est_prompt, est_comp)
+                        .await;
+                    ProxyExecutionOutcome::Complete {
+                        meta,
+                        content,
+                        prompt_tokens: est_prompt,
+                        completion_tokens: est_comp,
+                    }
+                }
+                Err(e) => ProxyExecutionOutcome::ServiceError {
+                    status_code: 502,
+                    message: e.to_string(),
+                },
+            };
+        }
+
+        // 3. Paid tiers (Cheap / Frontier): resolve provider + model
+        let resolved = if !selection.downshifted {
+            if let Some(spec) = explicit_spec {
+                if let Ok(pair) = self.provider_registry.validate_selection(spec, None) {
+                    Some(pair)
+                } else if let Some((active_prov, _)) = self.active_cloud_selection().await {
+                    self.provider_registry
+                        .validate_selection(&active_prov, Some(spec))
+                        .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| match selection.tier {
+            ModelTier::Cheap => self.provider_registry.resolve_tier_provider(
+                &self.config.router.cheap_provider,
+                &self.config.router.cheap_model,
+            ),
+            ModelTier::Frontier => self.provider_registry.resolve_tier_provider(
+                &self.config.router.frontier_provider,
+                &self.config.router.frontier_model,
+            ),
+            ModelTier::Local => None,
+        });
+
+        let Some((provider_id, model)) = resolved else {
+            return ProxyExecutionOutcome::ServiceError {
+                status_code: 503,
+                message: "No cloud provider configured".to_string(),
+            };
+        };
+
+        // 4. Atomic pre-flight spend reservation BEFORE any upstream connect
+        let max_comp = req.max_tokens.max(1) as u64;
+        let reservation = match self.spend_tracker.reserve_spend(
+            &model,
+            selection.tier,
+            est_prompt,
+            max_comp,
+            &limits,
+        ) {
+            Ok(res) => res,
+            Err(block) => {
+                let (reason, estimated_usd, choices) = match &block {
+                    SpendBlockReason::RunawayVelocity { worst_case_usd, .. } => (
+                        "runaway_paused",
+                        *worst_case_usd,
+                        vec!["approve_bump".to_string(), "deny".to_string()],
+                    ),
+                    SpendBlockReason::RunawayLoop { .. } => (
+                        "runaway_paused",
+                        0.0,
+                        vec!["approve_bump".to_string(), "deny".to_string()],
+                    ),
+                    SpendBlockReason::HardCeilingExceeded { projected_usd, .. } => (
+                        "budget_exceeded",
+                        *projected_usd,
+                        vec!["approve_bump".to_string(), "deny".to_string()],
+                    ),
+                    SpendBlockReason::SoftTargetExceeded { projected_usd, .. } => (
+                        "approval_required",
+                        *projected_usd,
+                        vec![
+                            "approve_bump".to_string(),
+                            "run_cheap".to_string(),
+                            "run_local".to_string(),
+                            "deny".to_string(),
+                        ],
+                    ),
+                    SpendBlockReason::SingleCallThreshold { worst_case_usd, .. } => (
+                        "approval_required",
+                        *worst_case_usd,
+                        vec![
+                            "approve_bump".to_string(),
+                            "run_cheap".to_string(),
+                            "run_local".to_string(),
+                            "deny".to_string(),
+                        ],
+                    ),
+                };
+
+                // Pending approvals reserve $0!
+                let approval = self
+                    .spend_approvals
+                    .insert(
+                        &req.client_name,
+                        reason,
+                        estimated_usd,
+                        selection.tier.as_str(),
+                        choices.clone(),
+                    )
+                    .await;
+
+                if let Some(bus) = &self.event_bus {
+                    let _ = bus.send(crate::events::SystemEvent::SpendApprovalRequired {
+                        id: approval.id.clone(),
+                        scope: approval.scope.clone(),
+                        reason: reason.to_string(),
+                        estimated_usd,
+                        choices: choices.clone(),
+                    });
+                }
+
+                return ProxyExecutionOutcome::PaymentRequired {
+                    error_type: reason.to_string(),
+                    message: format!("Spend governance blocked request: {:?}", block),
+                    approval_id: Some(approval.id),
+                    choices,
+                };
+            }
+        };
+
+        // 5. Execute upstream (streaming or non-streaming)
+        if req.stream {
+            match self
+                .provider_registry
+                .generate_stream_with_usage(&self.http_client, &provider_id, &model, &prompt)
+                .await
+            {
+                Ok(chunk_stream) => {
+                    self.maybe_emit_pacing_change(&limits);
+                    let report = self.spend_tracker.report(&limits);
+                    let meta = ProxyMetadata {
+                        tier: selection.tier.as_str().to_string(),
+                        model,
+                        budget_state: report.budget_state.as_str().to_string(),
+                        spend_today_usd: report.spent_today_usd,
+                        downshifted: selection.downshifted,
+                    };
+                    ProxyExecutionOutcome::Stream {
+                        meta,
+                        stream: Box::pin(AccountedProxyStream::new(
+                            chunk_stream,
+                            reservation,
+                            self.spend_tracker.clone(),
+                            self.event_bus.clone(),
+                            limits,
+                            self.last_pacing.clone(),
+                        )),
+                    }
+                }
+                Err(e) => {
+                    self.spend_tracker.record_upstream_failure();
+                    drop(reservation);
+                    ProxyExecutionOutcome::ServiceError {
+                        status_code: 502,
+                        message: e.to_string(),
+                    }
+                }
+            }
+        } else {
+            match self
+                .provider_registry
+                .generate(&self.http_client, &provider_id, &model, &prompt)
+                .await
+            {
+                Ok(out) => {
+                    self.spend_tracker.record_upstream_success();
+                    let _ = reservation.reconcile(out.prompt_tokens, out.completion_tokens);
+                    self.maybe_emit_pacing_change(&limits);
+                    let report = self.spend_tracker.report(&limits);
+                    let meta = ProxyMetadata {
+                        tier: selection.tier.as_str().to_string(),
+                        model,
+                        budget_state: report.budget_state.as_str().to_string(),
+                        spend_today_usd: report.spent_today_usd,
+                        downshifted: selection.downshifted,
+                    };
+                    ProxyExecutionOutcome::Complete {
+                        meta,
+                        content: out.text,
+                        prompt_tokens: out.prompt_tokens,
+                        completion_tokens: out.completion_tokens,
+                    }
+                }
+                Err(e) => {
+                    self.spend_tracker.record_upstream_failure();
+                    drop(reservation);
+                    ProxyExecutionOutcome::ServiceError {
+                        status_code: 502,
+                        message: e.to_string(),
+                    }
+                }
+            }
+        }
     }
 
     /// Process with tools using a specific provider
@@ -1566,6 +2024,274 @@ pub struct UiSpec {
     pub interactive: bool,
     #[serde(default)]
     pub data_bindings: Vec<String>,
+}
+
+fn format_proxy_messages(messages: &[crate::proxy::ProxyMessage]) -> String {
+    if messages.len() == 1 {
+        return messages[0].content.clone();
+    }
+    messages
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.content))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn emit_pacing_if_changed(
+    tracker: &SpendTracker,
+    event_bus: &Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+    last_pacing: &std::sync::Mutex<Option<spend::BudgetPacingState>>,
+    limits: &spend::SpendLimits,
+) {
+    let report = tracker.report(limits);
+    let mut guard = last_pacing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let changed = match *guard {
+        Some(prev) => prev != report.budget_state,
+        None => report.budget_state != spend::BudgetPacingState::Normal,
+    };
+    if changed {
+        *guard = Some(report.budget_state);
+        if let Some(bus) = event_bus {
+            let _ = bus.send(crate::events::SystemEvent::BudgetPacingChanged {
+                state: report.budget_state.as_str().to_string(),
+                spent_today_usd: report.spent_today_usd,
+                target_usd: limits.soft_target_daily_usd,
+            });
+        }
+    }
+}
+
+struct AccountedInner {
+    inner: Pin<Box<dyn Stream<Item = Result<providers::ProviderStreamChunk>> + Send>>,
+    reservation: Option<spend::SpendReservation>,
+    tracker: SpendTracker,
+    event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+    limits: spend::SpendLimits,
+    last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+    usage: Option<(u64, u64)>,
+}
+
+impl AccountedInner {
+    fn reconcile_on_end(&mut self) -> (u64, u64) {
+        let (prompt, completion) = self.usage.unwrap_or((0, 0));
+        if let Some(res) = self.reservation.take() {
+            self.tracker.record_upstream_success();
+            let _ = res.reconcile(prompt, completion);
+            emit_pacing_if_changed(
+                &self.tracker,
+                &self.event_bus,
+                &self.last_pacing,
+                &self.limits,
+            );
+        }
+        (prompt, completion)
+    }
+
+    fn abort_on_error(&mut self) {
+        self.tracker.record_upstream_failure();
+        let _ = self.reservation.take();
+    }
+}
+
+struct AccountedStream(AccountedInner);
+
+impl AccountedStream {
+    fn new(
+        inner: Pin<Box<dyn Stream<Item = Result<providers::ProviderStreamChunk>> + Send>>,
+        reservation: spend::SpendReservation,
+        tracker: SpendTracker,
+        event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+        limits: spend::SpendLimits,
+        last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+    ) -> Self {
+        Self(AccountedInner {
+            inner,
+            reservation: Some(reservation),
+            tracker,
+            event_bus,
+            limits,
+            last_pacing,
+            usage: None,
+        })
+    }
+}
+
+impl Stream for AccountedStream {
+    type Item = Result<String>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use providers::ProviderStreamChunk;
+        use std::task::Poll;
+
+        loop {
+            match self.0.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(ProviderStreamChunk::Delta(text)))) => {
+                    return Poll::Ready(Some(Ok(text)));
+                }
+                Poll::Ready(Some(Ok(ProviderStreamChunk::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                }))) => {
+                    self.0.usage = Some((prompt_tokens, completion_tokens));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.0.abort_on_error();
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(None) => {
+                    self.0.reconcile_on_end();
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+}
+
+struct AccountedProxyStream {
+    inner: AccountedInner,
+    done_emitted: bool,
+}
+
+impl AccountedProxyStream {
+    fn new(
+        inner: Pin<Box<dyn Stream<Item = Result<providers::ProviderStreamChunk>> + Send>>,
+        reservation: spend::SpendReservation,
+        tracker: SpendTracker,
+        event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+        limits: spend::SpendLimits,
+        last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+    ) -> Self {
+        Self {
+            inner: AccountedInner {
+                inner,
+                reservation: Some(reservation),
+                tracker,
+                event_bus,
+                limits,
+                last_pacing,
+                usage: None,
+            },
+            done_emitted: false,
+        }
+    }
+}
+
+impl Stream for AccountedProxyStream {
+    type Item = Result<crate::proxy::ProxyStreamEvent>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use crate::proxy::ProxyStreamEvent;
+        use providers::ProviderStreamChunk;
+        use std::task::Poll;
+
+        if self.done_emitted {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            match self.inner.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(ProviderStreamChunk::Delta(text)))) => {
+                    return Poll::Ready(Some(Ok(ProxyStreamEvent::Delta(text))));
+                }
+                Poll::Ready(Some(Ok(ProviderStreamChunk::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                }))) => {
+                    self.inner.usage = Some((prompt_tokens, completion_tokens));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.inner.abort_on_error();
+                    self.done_emitted = true;
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(None) => {
+                    let (prompt_tokens, completion_tokens) = self.inner.reconcile_on_end();
+                    self.done_emitted = true;
+                    return Poll::Ready(Some(Ok(ProxyStreamEvent::Done {
+                        prompt_tokens,
+                        completion_tokens,
+                    })));
+                }
+            }
+        }
+    }
+}
+
+struct LocalAccountedProxyStream {
+    inner: Pin<Box<dyn Stream<Item = Result<String>> + Send>>,
+    tracker: SpendTracker,
+    prompt_tokens: u64,
+    completion_chars: usize,
+    done_emitted: bool,
+}
+
+impl LocalAccountedProxyStream {
+    fn new(
+        inner: Pin<Box<dyn Stream<Item = Result<String>> + Send>>,
+        tracker: SpendTracker,
+        prompt_tokens: u64,
+    ) -> Self {
+        Self {
+            inner,
+            tracker,
+            prompt_tokens,
+            completion_chars: 0,
+            done_emitted: false,
+        }
+    }
+}
+
+impl Stream for LocalAccountedProxyStream {
+    type Item = Result<crate::proxy::ProxyStreamEvent>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use crate::proxy::ProxyStreamEvent;
+        use std::task::Poll;
+
+        if self.done_emitted {
+            return Poll::Ready(None);
+        }
+
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(text))) => {
+                self.completion_chars += text.len();
+                Poll::Ready(Some(Ok(ProxyStreamEvent::Delta(text))))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.done_emitted = true;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                self.done_emitted = true;
+                let completion_tokens = (self.completion_chars.div_ceil(4)).max(1) as u64;
+                let tracker = self.tracker.clone();
+                let prompt_tokens = self.prompt_tokens;
+                tokio::spawn(async move {
+                    let _ = tracker
+                        .record_local_call(prompt_tokens, completion_tokens)
+                        .await;
+                });
+                Poll::Ready(Some(Ok(ProxyStreamEvent::Done {
+                    prompt_tokens: self.prompt_tokens,
+                    completion_tokens,
+                })))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1835,5 +2561,403 @@ mod tests {
 
         let paths = recorded.lock().await;
         assert!(paths.iter().any(|p| p == "/v1/chat/completions"));
+    }
+
+    async fn spawn_counting_mock_openai(
+        sse_body: &'static str,
+        json_body: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                                    let content_len = hdr
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    if buf.len() >= hdr_end + 4 + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&buf);
+                    let is_stream =
+                        req_str.contains("\"stream\":true") || req_str.contains("\"stream\": true");
+                    let (ctype, body) = if is_stream {
+                        ("text/event-stream", sse_body)
+                    } else {
+                        ("application/json", json_body)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ctype,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{}/v1", addr), hits, handle)
+    }
+
+    fn cloud_test_config(base_url: String, model: &str) -> (MycelConfig, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mycel-ai-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            cloud_provider: "openai".to_string(),
+            cloud_model: model.to_string(),
+            local_max_tokens: 1024,
+            ..MycelConfig::default()
+        };
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(base_url),
+                api_key: Some("test-upstream-key".to_string()),
+                default_model: Some(model.to_string()),
+                ..Default::default()
+            },
+        );
+        (cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn test_streaming_accounting_reconciles_usage_and_retains_worst_case() {
+        // 1. SSE with explicit usage chunk -> reconciles exact cost (< worst-case)
+        let sse_with_usage = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+            data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n\
+            data: [DONE]\n\n";
+        let (url1, _, h1) = spawn_counting_mock_openai(
+            sse_with_usage,
+            r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+        )
+        .await;
+        let (cfg1, dir1) = cloud_test_config(url1, "gpt-4o");
+        let router1 = AiRouter::cloud_only(&cfg1).await.unwrap();
+        let mut s1 = router1.cloud_generate_stream("hello").await.unwrap();
+        let mut out1 = String::new();
+        while let Some(chunk) = s1.next().await {
+            out1.push_str(&chunk.unwrap());
+        }
+        assert_eq!(out1, "hi");
+        let exact_cost = spend::pricing_for("gpt-4o");
+        let expected_exact = (10.0 / 1_000_000.0) * exact_cost.input_per_million
+            + (5.0 / 1_000_000.0) * exact_cost.output_per_million;
+        let spent1 = router1.cloud_spend_today().await;
+        assert!(
+            (spent1 - expected_exact).abs() < 1e-9,
+            "expected exact reconciled spend {}, got {}",
+            expected_exact,
+            spent1
+        );
+        h1.abort();
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. SSE omitting usage -> retains worst-case cost
+        let sse_no_usage = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+            data: [DONE]\n\n";
+        let (url2, _, h2) = spawn_counting_mock_openai(sse_no_usage, "{}").await;
+        let (cfg2, dir2) = cloud_test_config(url2, "gpt-4o");
+        let router2 = AiRouter::cloud_only(&cfg2).await.unwrap();
+        let est_prompt = router::estimate_tokens("hello") as u64;
+        let worst_case = spend::SpendTracker::estimate_worst_case_usd("gpt-4o", est_prompt, 1024);
+        let mut s2 = router2.cloud_generate_stream("hello").await.unwrap();
+        while let Some(chunk) = s2.next().await {
+            let _ = chunk.unwrap();
+        }
+        let spent2 = router2.cloud_spend_today().await;
+        assert!(
+            (spent2 - worst_case).abs() < 1e-9,
+            "expected worst-case spend {} when usage omitted, got {}",
+            worst_case,
+            spent2
+        );
+        h2.abort();
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. Dropping stream mid-flight -> Drop settles worst-case deterministically
+        let (url3, _, h3) = spawn_counting_mock_openai(sse_with_usage, "{}").await;
+        let (cfg3, dir3) = cloud_test_config(url3, "gpt-4o");
+        let router3 = AiRouter::cloud_only(&cfg3).await.unwrap();
+        let s3 = router3.cloud_generate_stream("hello").await.unwrap();
+        drop(s3);
+        let spent3 = router3.cloud_spend_today().await;
+        assert!(
+            (spent3 - worst_case).abs() < 1e-9,
+            "expected worst-case spend {} on early drop, got {}",
+            worst_case,
+            spent3
+        );
+        h3.abort();
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[tokio::test]
+    async fn test_privacy_refusal_makes_zero_outbound_http_when_local_unavailable() {
+        let (url, hits, handle) = spawn_counting_mock_openai(
+            "data: [DONE]\n\n",
+            r#"{"choices":[{"message":{"content":"should never happen"}}]}"#,
+        )
+        .await;
+        let (cfg, dir) = cloud_test_config(url, "gpt-4o");
+        let router = AiRouter::cloud_only(&cfg).await.unwrap();
+        assert!(!router.is_local_available());
+
+        // smart_generate_stream must refuse with zero outbound HTTP
+        let err1 = router
+            .smart_generate_stream("my password is supersecret", true)
+            .await
+            .err()
+            .expect("sensitive prompt must be refused");
+        assert!(err1.to_string().to_lowercase().contains("privacy"));
+
+        // execute_proxy_request must also refuse with 403 and zero outbound HTTP
+        let outcome = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "test-client".to_string(),
+                client_mode: crate::proxy::ClientMode::Interactive,
+                client_hard_ceiling_usd: None,
+                requested_model: "mycel/frontier".to_string(),
+                messages: vec![crate::proxy::ProxyMessage {
+                    role: "user".to_string(),
+                    content: "cat ~/.ssh/id_rsa".to_string(),
+                }],
+                max_tokens: 128,
+                stream: false,
+                has_tools: false,
+            })
+            .await;
+        match outcome {
+            crate::proxy::ProxyExecutionOutcome::ServiceError { status_code, .. } => {
+                assert_eq!(status_code, 403);
+            }
+            _ => panic!("expected 403 ServiceError for sensitive prompt"),
+        }
+
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "privacy refusal must make ZERO outbound HTTP connections"
+        );
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn http_post_raw(
+        addr: std::net::SocketAddr,
+        path: &str,
+        bearer: Option<&str>,
+        body: &str,
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let auth_hdr = bearer
+            .map(|t| format!("Authorization: Bearer {}\r\n", t))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            path,
+            auth_hdr,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp_bytes = Vec::new();
+        stream.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes).to_string();
+        let (head, resp_body) = resp_str.split_once("\r\n\r\n").unwrap_or((&resp_str, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_loopback_proxy_e2e_auth_conserve_402_and_approve_spend() {
+        let sse_body = "data: {\"choices\":[{\"delta\":{\"content\":\"stream-ok\"}}]}\n\n\
+            data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n\
+            data: [DONE]\n\n";
+        let json_body = r#"{"choices":[{"message":{"content":"proxy-ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#;
+        let (upstream_url, upstream_hits, upstream_handle) =
+            spawn_counting_mock_openai(sse_body, json_body).await;
+
+        let (mut cfg, dir) = cloud_test_config(upstream_url, "gpt-4o");
+        cfg.router.soft_target_daily_usd = 0.0005; // 50% Conserve = $0.00025; first calls (~$0.0001) pass Normal
+        cfg.router.conserve_threshold_pct = 50;
+        cfg.router.cheap_provider = "openai".to_string();
+        cfg.router.cheap_model = "gpt-4o-mini".to_string();
+        cfg.router.frontier_provider = "openai".to_string();
+        cfg.router.frontier_model = "gpt-4o".to_string();
+
+        let router = AiRouter::cloud_only(&cfg).await.unwrap();
+        let proxy_cfg = crate::proxy::ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            clients: vec![crate::proxy::ProxyClientConfig {
+                name: "opencode".to_string(),
+                key: "client-secret-token".to_string(),
+                key_env: String::new(),
+                mode: crate::proxy::ClientMode::Interactive,
+                hard_ceiling_daily_usd: None,
+            }],
+        };
+
+        let server = Arc::new(
+            crate::proxy::ProxyServer::bind(proxy_cfg, router.clone())
+                .await
+                .unwrap(),
+        );
+        let addr = server.local_addr();
+        let server_task = Arc::clone(&server);
+        let server_join = tokio::spawn(async move {
+            let _ = server_task.run().await;
+        });
+
+        let payload = r#"{"model":"mycel/frontier","messages":[{"role":"user","content":"hi"}],"max_tokens":10}"#;
+
+        // 1. Unauthenticated -> 401
+        let (s_unauth, _, _) = http_post_raw(addr, "/v1/chat/completions", None, payload).await;
+        assert_eq!(s_unauth, 401);
+
+        // 2. Authenticated non-streaming -> 200 OK with X-Mycel-* headers
+        let (s_ok, h_ok, b_ok) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("client-secret-token"),
+            payload,
+        )
+        .await;
+        assert_eq!(s_ok, 200, "body: {}", b_ok);
+        let h_ok_lower = h_ok.to_ascii_lowercase();
+        assert!(h_ok_lower.contains("x-mycel-tier: frontier"));
+        assert!(h_ok_lower.contains("x-mycel-budget-state:"));
+        assert!(h_ok_lower.contains("x-mycel-spend-today-usd:"));
+        assert!(h_ok_lower.contains("x-mycel-downshifted: false"));
+        assert!(b_ok.contains("proxy-ok"));
+
+        // 3. Authenticated SSE streaming -> 200 OK
+        let stream_payload = r#"{"model":"mycel/cheap","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"stream":true}"#;
+        let (s_stream, h_stream, b_stream) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("client-secret-token"),
+            stream_payload,
+        )
+        .await;
+        assert_eq!(s_stream, 200);
+        assert!(h_stream.to_ascii_lowercase().contains("text/event-stream"));
+        assert!(b_stream.contains("stream-ok"));
+
+        // 4. Push spend into Conserve (between 50% and 100% of $0.0005 = $0.00025..$0.0005) -> Frontier downshifts to Cheap
+        router.spend_tracker.record("gpt-4o", 50, 20).await.unwrap();
+        let (s_cons, h_cons, _) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("client-secret-token"),
+            payload,
+        )
+        .await;
+        assert_eq!(s_cons, 200);
+        let h_cons_lower = h_cons.to_ascii_lowercase();
+        assert!(h_cons_lower.contains("x-mycel-tier: cheap"));
+        assert!(h_cons_lower.contains("x-mycel-budget-state: conserve"));
+        assert!(h_cons_lower.contains("x-mycel-downshifted: true"));
+
+        // 5. Push spend over soft target -> 402 Payment Required BEFORE connecting upstream
+        router
+            .spend_tracker
+            .record("gpt-4o", 20000, 10000)
+            .await
+            .unwrap();
+        let hits_before_402 = upstream_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let (s_402, _, b_402) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("client-secret-token"),
+            payload,
+        )
+        .await;
+        assert_eq!(
+            s_402, 402,
+            "expected 402 Payment Required, got {}: {}",
+            s_402, b_402
+        );
+        assert_eq!(
+            upstream_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before_402,
+            "402 must not connect upstream"
+        );
+        let err_json: serde_json::Value = serde_json::from_str(&b_402).unwrap();
+        let approval_id = err_json["error"]["approval_id"]
+            .as_str()
+            .expect("402 body must include approval_id")
+            .to_string();
+        assert!(b_402.contains("mycel approve-spend"));
+
+        // 6. Out-of-band ApproveSpend bump -> retry succeeds with 200 OK
+        router
+            .approve_spend(
+                &approval_id,
+                crate::policy::SpendApprovalChoice::ApproveBump { usd: 5.0 },
+            )
+            .await
+            .unwrap();
+        let (s_retry, _, b_retry) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("client-secret-token"),
+            payload,
+        )
+        .await;
+        assert_eq!(s_retry, 200, "retry after bump failed: {}", b_retry);
+
+        server.shutdown();
+        let _ = server_join.await;
+        upstream_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -256,6 +256,172 @@ def cmd_status(args):
         print(f"Unexpected response: {response}")
 
 
+def cmd_report(args):
+    """Show spend governance report."""
+    response = send_request({"type": "SpendReport"})
+    if response.get("type") == "Error":
+        print(f"Error: {response.get('message', 'Unknown error')}", file=sys.stderr)
+        sys.exit(1)
+    if response.get("type") != "SpendReport":
+        print(f"Unexpected response: {response}", file=sys.stderr)
+        sys.exit(1)
+
+    spent_today = float(response.get("spent_today_usd", 0.0))
+    in_flight = float(response.get("in_flight_usd", 0.0))
+    velocity_5m = float(response.get("velocity_5m_usd", 0.0))
+    pacing_state = response.get("pacing_state", "unknown")
+    soft_target = float(response.get("soft_target_usd", 0.0))
+    effective_target = float(response.get("effective_target_usd", 0.0))
+    hard_ceiling = float(response.get("hard_ceiling_usd", 0.0))
+    active_grants = float(response.get("active_grants_usd", 0.0))
+    baseline_usd = float(response.get("estimated_frontier_baseline_usd", 0.0))
+    savings_usd = float(response.get("estimated_savings_usd", 0.0))
+
+    print("Spend Governance Report")
+    print("=" * 40)
+    print(f"Spend today:       ${spent_today:.4f}")
+    print(f"In-flight:         ${in_flight:.4f}")
+    print(f"5-min velocity:    ${velocity_5m:.4f}")
+    print(f"Pacing state:      {pacing_state}")
+    print(f"Soft target:       ${soft_target:.2f}")
+    print(f"Effective target:  ${effective_target:.2f}")
+    print(f"Hard ceiling:      ${hard_ceiling:.2f}")
+    print(f"Active grants:     ${active_grants:.2f}")
+
+    tiers = response.get("tiers", {}) or {}
+    print("\nPer-tier breakdown:")
+    for tier_name in ("local", "cheap", "frontier"):
+        t = tiers.get(tier_name, {}) or {}
+        calls = t.get("calls", 0)
+        tokens = t.get("tokens", 0)
+        cost = float(t.get("cost_usd", 0.0))
+        print(f"  {tier_name:<10} calls={calls:<6} tokens={tokens:<10} cost=${cost:.4f}")
+
+    print(f"\nEstimated frontier baseline: ${baseline_usd:.4f}")
+    print(f"Estimated savings:           ${savings_usd:.4f}")
+
+    pending = response.get("pending_approvals", []) or []
+    if pending:
+        print("\nPending spend approvals:")
+        for item in pending:
+            pid = item.get("id", "unknown")
+            scope = item.get("scope", "unknown")
+            est = float(item.get("estimated_usd", 0.0))
+            reason = item.get("reason", "")
+            print(f"  - {pid} [{scope}] est=${est:.4f} ({reason})")
+        first_id = pending[0].get("id", "<id>")
+        print(f"\nHint: mycel approve-spend {first_id} bump --usd 5.0")
+
+
+def cmd_approve_spend(args):
+    """Approve or deny a pending spend governance request."""
+    choice_map = {
+        "bump": {"action": "approve_bump", "usd": args.usd},
+        "cheap": {"action": "run_cheap"},
+        "local": {"action": "run_local"},
+        "deny": {"action": "deny"},
+    }
+    choice_obj = choice_map[args.choice]
+    response = send_request({
+        "type": "ApproveSpend",
+        "id": args.id,
+        "choice": choice_obj,
+    })
+    if response.get("type") == "Error":
+        print(f"Error: {response.get('message', 'Unknown error')}", file=sys.stderr)
+        sys.exit(1)
+    if response.get("type") == "Ok":
+        msg = response.get("message", f"Spend approval '{args.id}' updated ({args.choice}).")
+        print(msg)
+    else:
+        print(json.dumps(response, indent=2))
+
+
+def cmd_init(args):
+    """Print loopback OpenAI-compatible proxy setup for a local agent harness."""
+    base_url = "http://127.0.0.1:11435/v1"
+    harness = args.harness
+
+    snippets = {
+        "opencode": (
+            "~/.config/opencode/opencode.json",
+            '{\n'
+            '  "provider": {\n'
+            '    "mycel": {\n'
+            '      "npm": "@ai-sdk/openai-compatible",\n'
+            '      "options": {\n'
+            f'        "baseURL": "{base_url}",\n'
+            '        "apiKey": "{env:MYCEL_PROXY_API_KEY}"\n'
+            '      },\n'
+            '      "models": { "auto": { "name": "Mycel Auto" } }\n'
+            '    }\n'
+            '  }\n'
+            '}'
+        ),
+        "hermes": (
+            "~/.hermes/config.yaml",
+            'model:\n'
+            '  provider: openai\n'
+            f'  base_url: "{base_url}"\n'
+            '  api_key_env: MYCEL_PROXY_API_KEY\n'
+            '  name: auto'
+        ),
+        "pi": (
+            "~/.pi/agent/models.json",
+            '{\n'
+            '  "providers": {\n'
+            '    "mycel": {\n'
+            f'      "baseUrl": "{base_url}",\n'
+            '      "api": "openai-completions",\n'
+            '      "apiKey": "env:MYCEL_PROXY_API_KEY",\n'
+            '      "models": [{ "id": "auto" }]\n'
+            '    }\n'
+            '  }\n'
+            '}'
+        ),
+        "openclaw": (
+            "~/.openclaw/openclaw.json",
+            '{\n'
+            '  "models": {\n'
+            '    "providers": {\n'
+            '      "mycel": {\n'
+            f'        "baseUrl": "{base_url}",\n'
+            '        "apiKey": "${MYCEL_PROXY_API_KEY}",\n'
+            '        "api": "openai-completions"\n'
+            '      }\n'
+            '    }\n'
+            '  }\n'
+            '}'
+        ),
+        "cline": (
+            "Cline Provider Settings (VS Code)",
+            'API Provider: OpenAI Compatible\n'
+            f'Base URL:     {base_url}\n'
+            'API Key:      $MYCEL_PROXY_API_KEY\n'
+            'Model ID:     auto'
+        ),
+        "goose": (
+            "~/.config/goose/config.yaml",
+            'GOOSE_PROVIDER: openai\n'
+            f'OPENAI_HOST: "{base_url}"\n'
+            'OPENAI_API_KEY: "${MYCEL_PROXY_API_KEY}"\n'
+            'GOOSE_MODEL: auto'
+        ),
+    }
+
+    target_path, snippet = snippets[harness]
+    print(f"Mycel Proxy Setup for {harness}")
+    print("=" * 40)
+    print(f"Base URL: {base_url}")
+    print("Env var:  MYCEL_PROXY_API_KEY")
+    print("\n1) Enable proxy in config.toml:")
+    print("[proxy]")
+    print('enabled = true')
+    print('listen_addr = "127.0.0.1:11435"')
+    print(f"\n2) Export your proxy key:\nexport MYCEL_PROXY_API_KEY=\"<your-mycel-proxy-key>\"")
+    print(f"\n3) Paste into {target_path}:\n{snippet}")
+
+
 def cmd_providers(args):
     """List configured/available LLM providers."""
     response = send_request({"type": "ListProviders"})
@@ -520,7 +686,7 @@ def cmd_wine(args):
 
 def main():
     # Check for direct query mode first (most common use case)
-    if len(sys.argv) > 1 and sys.argv[1] not in ('chat', 'run', 'status', 'providers', 'provider', 'mesh', 'collective', 'wine', '-h', '--help', '--version'):
+    if len(sys.argv) > 1 and sys.argv[1] not in ('chat', 'run', 'status', 'providers', 'provider', 'mesh', 'collective', 'wine', 'report', 'approve-spend', 'init', '-h', '--help', '--version'):
         # Direct query: mycel "tell me a joke"
         class Args:
             command = sys.argv[1:]
@@ -630,6 +796,27 @@ Environment:
     wine_run_parser.add_argument('exe', help='Path to Windows executable (.exe)')
     wine_run_parser.add_argument('args', nargs=argparse.REMAINDER, help='Arguments passed to the executable')
     wine_run_parser.set_defaults(func=cmd_wine)
+
+    # Report
+    report_parser = subparsers.add_parser('report', help='Show spend governance report')
+    report_parser.set_defaults(func=cmd_report)
+
+    # Approve spend
+    approve_parser = subparsers.add_parser('approve-spend', help='Approve or deny a pending spend request')
+    approve_parser.add_argument('id', help='Pending approval ID')
+    approve_parser.add_argument('choice', choices=['bump', 'cheap', 'local', 'deny'], help='Approval decision')
+    approve_parser.add_argument('--usd', type=float, default=5.0, help='USD bump amount when choice is bump (default: 5.0)')
+    approve_parser.set_defaults(func=cmd_approve_spend)
+
+    # Init
+    init_parser = subparsers.add_parser('init', help='Print loopback proxy setup snippet for an agent harness')
+    init_parser.add_argument(
+        '--harness',
+        required=True,
+        choices=['opencode', 'hermes', 'pi', 'openclaw', 'cline', 'goose'],
+        help='Target agent harness',
+    )
+    init_parser.set_defaults(func=cmd_init)
 
     args = parser.parse_args()
 

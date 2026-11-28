@@ -83,6 +83,16 @@ pub struct GenerationOutput {
     pub completion_tokens: u64,
 }
 
+/// A chunk emitted by `ProviderRegistry::generate_stream_with_usage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderStreamChunk {
+    Delta(String),
+    Usage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    },
+}
+
 /// Static definition of a built-in provider.
 struct BuiltinProviderSpec {
     id: &'static str,
@@ -772,6 +782,40 @@ impl ProviderRegistry {
         Ok((provider.id.clone(), model))
     }
 
+    /// Resolve `(provider_id, model)` for a routing tier (`cheap` or `frontier`).
+    ///
+    /// Respects explicit `configured_provider` / `configured_model` overrides when valid and
+    /// configured, falling back cleanly to `auto_select()`.
+    pub fn resolve_tier_provider(
+        &self,
+        configured_provider: &str,
+        configured_model: &str,
+    ) -> Option<(String, String)> {
+        let prov = configured_provider.trim();
+        let model = configured_model.trim();
+        if !prov.is_empty() {
+            let model_opt = (!model.is_empty()).then_some(model);
+            if let Ok(pair) = self.validate_selection(prov, model_opt) {
+                return Some(pair);
+            }
+        }
+        if !model.is_empty() {
+            if let Some((pid, m)) = self.split_provider_model(model) {
+                if let Ok(pair) = self.validate_selection(&pid, Some(&m)) {
+                    return Some(pair);
+                }
+            }
+        }
+        self.auto_select().map(|(pid, default_m)| {
+            let chosen_m = if !model.is_empty() {
+                model.to_string()
+            } else {
+                default_m
+            };
+            (pid, chosen_m)
+        })
+    }
+
     /// Perform a non-streaming inference call against the selected provider.
     pub async fn generate(
         &self,
@@ -819,6 +863,7 @@ impl ProviderRegistry {
     }
 
     /// Perform a streaming inference call yielding text chunks.
+    #[allow(dead_code)]
     pub async fn generate_stream(
         &self,
         client: &Client,
@@ -826,12 +871,39 @@ impl ProviderRegistry {
         model: &str,
         prompt: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
+        let stream = self
+            .generate_stream_with_usage(client, provider_id, model, prompt)
+            .await?;
+        let text_stream = stream.filter_map(|item| async move {
+            match item {
+                Ok(ProviderStreamChunk::Delta(text)) => Some(Ok(text)),
+                Ok(ProviderStreamChunk::Usage { .. }) => None,
+                Err(e) => Some(Err(e)),
+            }
+        });
+        Ok(Box::pin(text_stream))
+    }
+
+    /// Perform a streaming inference call yielding text deltas and optional upstream usage.
+    pub async fn generate_stream_with_usage(
+        &self,
+        client: &Client,
+        provider_id: &str,
+        model: &str,
+        prompt: &str,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderStreamChunk>> + Send>>> {
         let provider = self.get_configured_provider(provider_id)?;
 
         if provider.api == ProviderApi::BedrockConverse {
             let output = self.generate(client, provider_id, model, prompt).await?;
-            let stream = futures::stream::once(async move { Ok(output.text) });
-            return Ok(Box::pin(stream));
+            let items = vec![
+                Ok(ProviderStreamChunk::Delta(output.text)),
+                Ok(ProviderStreamChunk::Usage {
+                    prompt_tokens: output.prompt_tokens,
+                    completion_tokens: output.completion_tokens,
+                }),
+            ];
+            return Ok(Box::pin(futures::stream::iter(items)));
         }
 
         let (url, body_bytes, mut headers) = build_request_parts(provider, model, prompt, true)?;
@@ -866,8 +938,8 @@ impl ProviderRegistry {
         let api = provider.api;
         let byte_stream = resp.bytes_stream();
 
-        let text_stream = async_stream_sse(byte_stream, api);
-        Ok(Box::pin(text_stream))
+        let chunk_stream = async_stream_sse_with_usage(byte_stream, api);
+        Ok(Box::pin(chunk_stream))
     }
 
     fn get_configured_provider(&self, provider_id: &str) -> Result<&ResolvedProvider> {
@@ -1332,11 +1404,20 @@ fn build_request_parts(
                 format!("{}/chat/completions", base)
             };
 
-            let body = json!({
-                "model": model,
-                "messages": [{ "role": "user", "content": prompt }],
-                "stream": stream
-            });
+            let body = if stream {
+                json!({
+                    "model": model,
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "stream": true,
+                    "stream_options": { "include_usage": true }
+                })
+            } else {
+                json!({
+                    "model": model,
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "stream": false
+                })
+            };
             (url, body)
         }
         ProviderApi::OpenAiResponses => {
@@ -1554,64 +1635,118 @@ fn parse_non_streaming_response(api: ProviderApi, json: &Value) -> Result<Genera
     }
 }
 
-fn extract_sse_delta(api: ProviderApi, data: &str) -> Option<String> {
+fn extract_sse_chunks(
+    api: ProviderApi,
+    data: &str,
+    anthropic_input_tokens: &mut u64,
+) -> Vec<ProviderStreamChunk> {
+    let mut out = Vec::new();
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
-        return None;
+        return out;
     }
-    let json: Value = serde_json::from_str(trimmed).ok()?;
+    let Ok(json) = serde_json::from_str::<Value>(trimmed) else {
+        return out;
+    };
 
     match api {
-        ProviderApi::OpenAiCompletions => json["choices"][0]["delta"]["content"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        ProviderApi::OpenAiCompletions => {
+            if let Some(delta) = json["choices"][0]["delta"]["content"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                out.push(ProviderStreamChunk::Delta(delta.to_string()));
+            }
+            if json["usage"].is_object() {
+                let prompt = json["usage"]["prompt_tokens"].as_u64();
+                let completion = json["usage"]["completion_tokens"].as_u64();
+                if prompt.is_some() || completion.is_some() {
+                    out.push(ProviderStreamChunk::Usage {
+                        prompt_tokens: prompt.unwrap_or(0),
+                        completion_tokens: completion.unwrap_or(0),
+                    });
+                }
+            }
+        }
         ProviderApi::OpenAiResponses => {
-            if json["type"].as_str() == Some("response.output_text.delta") {
-                json["delta"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            } else {
-                json["choices"][0]["delta"]["content"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
+            let kind = json["type"].as_str();
+            if kind == Some("response.output_text.delta") {
+                if let Some(delta) = json["delta"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(ProviderStreamChunk::Delta(delta.to_string()));
+                }
+            } else if kind == Some("response.completed") {
+                let usage = &json["response"]["usage"];
+                if usage.is_object() {
+                    let prompt = usage["input_tokens"].as_u64();
+                    let completion = usage["output_tokens"].as_u64();
+                    if prompt.is_some() || completion.is_some() {
+                        out.push(ProviderStreamChunk::Usage {
+                            prompt_tokens: prompt.unwrap_or(0),
+                            completion_tokens: completion.unwrap_or(0),
+                        });
+                    }
+                }
+            } else if let Some(delta) = json["choices"][0]["delta"]["content"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                out.push(ProviderStreamChunk::Delta(delta.to_string()));
             }
         }
-        ProviderApi::AnthropicMessages => {
-            if json["type"].as_str() == Some("content_block_delta") {
-                json["delta"]["text"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            } else {
-                None
+        ProviderApi::AnthropicMessages => match json["type"].as_str() {
+            Some("message_start") => {
+                if let Some(inp) = json["message"]["usage"]["input_tokens"].as_u64() {
+                    *anthropic_input_tokens = inp;
+                }
             }
-        }
+            Some("content_block_delta") => {
+                if let Some(delta) = json["delta"]["text"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(ProviderStreamChunk::Delta(delta.to_string()));
+                }
+            }
+            Some("message_delta") => {
+                if let Some(out_tok) = json["usage"]["output_tokens"].as_u64() {
+                    out.push(ProviderStreamChunk::Usage {
+                        prompt_tokens: *anthropic_input_tokens,
+                        completion_tokens: out_tok,
+                    });
+                }
+            }
+            _ => {}
+        },
         ProviderApi::GoogleGenerativeAi => {
-            let mut out = String::new();
+            let mut text = String::new();
             if let Some(parts) = json["candidates"][0]["content"]["parts"].as_array() {
                 for p in parts {
                     if let Some(t) = p["text"].as_str() {
-                        out.push_str(t);
+                        text.push_str(t);
                     }
                 }
             }
-            if out.is_empty() {
-                None
-            } else {
-                Some(out)
+            if !text.is_empty() {
+                out.push(ProviderStreamChunk::Delta(text));
+            }
+            if json["usageMetadata"].is_object() {
+                let prompt = json["usageMetadata"]["promptTokenCount"].as_u64();
+                let completion = json["usageMetadata"]["candidatesTokenCount"].as_u64();
+                if prompt.is_some() || completion.is_some() {
+                    out.push(ProviderStreamChunk::Usage {
+                        prompt_tokens: prompt.unwrap_or(0),
+                        completion_tokens: completion.unwrap_or(0),
+                    });
+                }
             }
         }
-        ProviderApi::BedrockConverse => None,
+        ProviderApi::BedrockConverse => {}
     }
+
+    out
 }
 
-fn async_stream_sse<S, B>(
+fn async_stream_sse_with_usage<S, B>(
     byte_stream: S,
     api: ProviderApi,
-) -> impl Stream<Item = Result<String>> + Send
+) -> impl Stream<Item = Result<ProviderStreamChunk>> + Send
 where
     B: AsRef<[u8]> + Send + 'static,
     S: Stream<Item = Result<B, reqwest::Error>> + Send + Unpin + 'static,
@@ -1619,9 +1754,10 @@ where
     struct SseState<S> {
         inner: S,
         buf: Vec<u8>,
-        pending: std::collections::VecDeque<String>,
+        pending: std::collections::VecDeque<ProviderStreamChunk>,
         done: bool,
         api: ProviderApi,
+        anthropic_input_tokens: u64,
     }
 
     let state = SseState {
@@ -1630,6 +1766,7 @@ where
         pending: std::collections::VecDeque::new(),
         done: false,
         api,
+        anthropic_input_tokens: 0,
     };
 
     futures::stream::unfold(state, |mut st| async move {
@@ -1651,8 +1788,8 @@ where
                         st.done = true;
                         break;
                     }
-                    if let Some(delta) = extract_sse_delta(st.api, data) {
-                        st.pending.push_back(delta);
+                    for chunk in extract_sse_chunks(st.api, data, &mut st.anthropic_input_tokens) {
+                        st.pending.push_back(chunk);
                     }
                 }
             }
@@ -1680,8 +1817,13 @@ where
                         if let Some(data) =
                             line.trim_end_matches(['\r', '\n']).strip_prefix("data:")
                         {
-                            if let Some(delta) = extract_sse_delta(st.api, data) {
-                                return Some((Ok(delta), st));
+                            for chunk in
+                                extract_sse_chunks(st.api, data, &mut st.anthropic_input_tokens)
+                            {
+                                st.pending.push_back(chunk);
+                            }
+                            if let Some(chunk) = st.pending.pop_front() {
+                                return Some((Ok(chunk), st));
                             }
                         }
                     }
@@ -2446,5 +2588,79 @@ requires_auth = false
         assert_eq!(c5, "bedrock sigv4 ok");
         let sig_req = bed_sig_rx.await.unwrap();
         assert!(sig_req.contains("AWS4-HMAC-SHA256"));
+    }
+
+    #[tokio::test]
+    async fn test_stream_with_usage_and_tier_resolution() {
+        let client = Client::new();
+        let (oai_sse_url, oai_req_rx) = spawn_mock_server(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        let mut cfg = MycelConfig::default();
+        cfg.providers.insert(
+            "openai".to_string(),
+            CustomProviderConfig {
+                base_url: Some(oai_sse_url),
+                api_key: Some("k-test".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "anthropic".to_string(),
+            CustomProviderConfig {
+                api_key: Some("k-anth".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let reg = ProviderRegistry::from_config_with_env(&cfg, empty_env);
+        let mut s = reg
+            .generate_stream_with_usage(&client, "openai", "gpt-4o-mini", "hi")
+            .await
+            .unwrap();
+
+        let mut text = String::new();
+        let mut usage = None;
+        while let Some(item) = s.next().await {
+            match item.unwrap() {
+                ProviderStreamChunk::Delta(d) => text.push_str(&d),
+                ProviderStreamChunk::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                } => usage = Some((prompt_tokens, completion_tokens)),
+            }
+        }
+        assert_eq!(text, "hello");
+        assert_eq!(usage, Some((12, 5)));
+
+        let raw_req = oai_req_rx.await.unwrap();
+        assert!(raw_req.contains("\"include_usage\":true"));
+
+        // Tier resolution: explicit overrides vs fallback
+        assert_eq!(
+            reg.resolve_tier_provider("openai", "gpt-4o-mini"),
+            Some(("openai".to_string(), "gpt-4o-mini".to_string()))
+        );
+        assert_eq!(
+            reg.resolve_tier_provider("anthropic", ""),
+            Some((
+                "anthropic".to_string(),
+                "claude-sonnet-4-20250514".to_string()
+            ))
+        );
+        // Empty provider falls back to auto_select (anthropic has higher priority than openai)
+        assert_eq!(
+            reg.resolve_tier_provider("", ""),
+            Some((
+                "anthropic".to_string(),
+                "claude-sonnet-4-20250514".to_string()
+            ))
+        );
     }
 }

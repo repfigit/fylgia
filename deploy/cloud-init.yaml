@@ -1,0 +1,76 @@
+#cloud-config
+package_update: true
+packages:
+  - bubblewrap
+  - ca-certificates
+
+users:
+  - default
+  - name: mycel
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/mycel
+    create_home: true
+
+write_files:
+  - path: /etc/mycel/config.toml
+    owner: mycel:mycel
+    permissions: "0600"
+    content: |
+      [sandbox]
+      mode = "bwrap"
+
+      [proxy]
+      enabled = true
+      listen_addr = "127.0.0.1:11435"
+
+  - path: /etc/systemd/system/mycel-runtime.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Mycel OS Runtime Daemon
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=mycel
+      Group=mycel
+      RuntimeDirectory=mycel
+      RuntimeDirectoryMode=0750
+      StateDirectory=mycel
+      StateDirectoryMode=0750
+      CacheDirectory=mycel
+      CacheDirectoryMode=0750
+      ExecStart=/usr/local/bin/mycel-runtime --daemon --config /etc/mycel/config.toml
+      Environment=MYCEL_SOCKET=/run/mycel/runtime.sock
+      Restart=on-failure
+      RestartSec=3
+
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      ReadWritePaths=/var/lib/mycel /var/cache/mycel /run/mycel
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - |
+    set -euo pipefail
+    VERSION="v0.1.0"
+    ARCH="x86_64-unknown-linux-musl"
+    BASE_URL="https://github.com/mycel-os/mycel-os/releases/download/${VERSION}"
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    curl -fsSL "${BASE_URL}/mycel-runtime-${ARCH}" -o "${TMP_DIR}/mycel-runtime"
+    curl -fsSL "${BASE_URL}/mycel-runtime-${ARCH}.sha256" -o "${TMP_DIR}/mycel-runtime.sha256"
+    (cd "${TMP_DIR}" && sha256sum -c mycel-runtime.sha256)
+    install -m 0755 "${TMP_DIR}/mycel-runtime" /usr/local/bin/mycel-runtime
+    mkdir -p /etc/mycel
+    chown mycel:mycel /etc/mycel
+    chmod 0750 /etc/mycel
+    systemctl daemon-reload
+    systemctl enable --now mycel-runtime.service

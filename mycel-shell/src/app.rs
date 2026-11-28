@@ -840,6 +840,21 @@ impl MycelShellApp {
                 }
                 format!("ConfirmationRequired ({id}) for session {session_id}")
             }
+            SystemEvent::SpendApprovalRequired {
+                id,
+                scope,
+                estimated_usd,
+                ..
+            } => {
+                format!("SpendApprovalRequired ({id}) scope={scope} est=${estimated_usd:.4}")
+            }
+            SystemEvent::BudgetPacingChanged {
+                state,
+                spent_today_usd,
+                target_usd,
+            } => {
+                format!("BudgetPacingChanged: {state} (${spent_today_usd:.4} / ${target_usd:.4})")
+            }
         };
 
         self.recent_events.push(summary);
