@@ -45,8 +45,8 @@ prefer_local = true
 escalate_threshold = 0.7  # Confidence below this triggers cloud
 
 [router]
-# Auto-router: decides local vs cloud per query (decision list, not ML).
-# Order: privacy -> size -> budget -> task type -> default(local+escalate).
+# Auto-router: decides local vs tier per query (decision list, not ML).
+# Order: cloud_enabled -> privacy (LocalOnly) -> runaway/ceiling -> soft pacing -> difficulty/tier.
 #
 # Max estimated tokens to keep a prompt on the local model.
 # Local CPU context is ~4096; leave headroom for the response.
