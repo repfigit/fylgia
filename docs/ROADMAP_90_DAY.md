@@ -1,23 +1,23 @@
-# Mycel Sidecar — Development Plan & Roadmap
+# Vardr Sidecar — Development Plan & Roadmap
 
-This roadmap captures the locked engineering and go-to-market plan for Mycel as a **distro-agnostic AI agent governance, memory, and cost-routing sidecar** (`mycel-runtime`).
+This roadmap captures the locked engineering and go-to-market plan for **Vardr** ([vardr.dev](https://vardr.dev)) as a **distro-agnostic AI agent governance, memory, and cost-routing sidecar** (`vardr`, internal crate `mycel-runtime`).
 
 ## 3-Layer Spend Governance Model
 
-Mycel enforces deterministic cost control before any cloud or paid LLM request leaves the host:
+Vardr enforces deterministic cost control before any cloud or paid LLM request leaves the host:
 
 1. **Per-Request Cap**: Hard maximum spend allowed on a single inference request; requests exceeding the cap trigger confirmation or downgrade to a cheaper/local tier.
 2. **Daily Soft & Hard Budget**:
    - **Soft Budget**: Emits structured warnings and prefers local/cheap tiers (`Local -> Cheap -> Frontier`).
    - **Hard Budget**: Blocks further paid cloud calls for the remainder of the UTC day unless explicitly overridden.
-3. **Monthly Ceiling**: Absolute monthly spend limit across all configured providers; once reached, Mycel fails closed to local inference only.
+3. **Monthly Ceiling**: Absolute monthly spend limit across all configured providers; once reached, Vardr fails closed to local inference only.
 
 ---
 
 ## Phased Execution Roadmap
 
 ### Phase 1 — Agent-Grade Proxy Fidelity & Single-Binary CLI (Weeks 1–3, P0 Gate)
-*Goal: Any major coding harness (Pi, Claude Code, OpenCode, Cline, Goose, Hermes) can route real multi-turn agentic sessions through a single `mycel` binary with zero Python dependency.*
+*Goal: Any major coding harness (Pi, Claude Code, OpenCode, Cline, Goose, Hermes) can route real multi-turn agentic sessions through a single `vardr` binary with zero Python dependency.*
 
 - **1.1 Full-Fidelity Multi-Protocol Proxy (`mycel-runtime/src/proxy/`)**
   - Lossless OpenAI `/v1/chat/completions` & `/v1/responses` passthrough (`tools`, `tool_calls`, `tool_call_id`, multimodal parts, streaming tool deltas).
@@ -25,39 +25,39 @@ Mycel enforces deterministic cost control before any cloud or paid LLM request l
   - Chunked transfer-encoding support and configurable body cap (raised from 1 MiB to 16–32 MiB).
   - Preserve upstream provider prompt-cache headers/fields (`cache_control`) and account for `cache_read_input_tokens` in spend tracking.
 - **1.2 Single-Binary Rust CLI**
-  - Fold `tools/mycel-cli.py` subcommands into `mycel` (`serve`, `status`, `report`, `approve-spend`, `providers`, `mesh`, `init --harness <name>`, `chat`).
+  - Fold `tools/mycel-cli.py` subcommands into `vardr` (`up`, `wire`, `serve`, `status`, `report`, `approve-spend`, `providers`, `mesh`, `init --harness <name>`, `chat`).
   - Eliminate the Python 3.10+ runtime prerequisite.
-- **CI Gate**: `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-features --all-targets -- -D warnings`, `cargo test`, `cargo test --all-features`.
+- **CI Gate**: `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-features --all-targets -- -D warnings`, `cargo test --bin vardr`, `cargo test --bin vardr --all-features`.
 
 ### Phase 2 — Outbound DLP, Credential Brokering & Durable Audit (Weeks 4–6)
-*Goal: Turn Mycel from a cost router into a production trust boundary.*
+*Goal: Turn Vardr from a cost router into a production trust boundary.*
 
 - **2.1 Structured Outbound DLP**: Replace binary `is_sensitive()` substring matching with regex + entropy secret detectors (API keys, PEM blocks, JWTs, `.env` values) and per-client policy (`redact` with reversible per-request placeholders `<<MYCEL_SEC_N>>`, `local_only`, or `block`).
-- **2.2 Host-Side Credential Brokering**: Harnesses authenticate with a local scoped bearer token; Mycel injects real provider API keys at the proxy edge so agents and sandboxes never hold raw secrets.
+- **2.2 Host-Side Credential Brokering**: Harnesses authenticate with a local scoped bearer token (`VARDR_PROXY_API_KEY`); Vardr injects real provider API keys at the proxy edge so agents and sandboxes never hold raw secrets.
 - **2.3 Durable Audit Ledger, Monthly Ceilings & Telemetry**: Monthly + per-client spend ceilings in `SpendTracker`, append-only redacted JSONL audit log, and optional OpenTelemetry (OTLP) / Prometheus export.
 
 ### Phase 3 — Governed Local MCP Gateway & Memory Service (Weeks 7–9)
 *Goal: One shared, governed memory + sandboxed execution layer across all harnesses.*
 
-- **3.1 Local-First `MemoryService`**: SQLite + FTS5 (+ optional local embeddings via Ollama/`llama-server`), scoped by project/workspace/global, with DLP secret redaction on write and E2E-encrypted device sync via `sync/`.
-- **3.2 Local MCP Server + CLI Parity**: Expose `MemoryService` and governed `bwrap` execution over local MCP (stdio / Unix socket / streamable HTTP), paired with matching `mycel memory search|add|get|list|forget|stats [--json]` CLI subcommands. Strictly explicit/MCP-driven (never silently mutate proxied prompts).
+- **3.1 Local-First `MemoryService`**: JSONL + BM25 search, scoped by project/workspace/global, with DLP secret redaction on write and E2E-encrypted device sync via `sync/`.
+- **3.2 Local MCP Server (`vardr-mcp`) + CLI Parity**: Expose `MemoryService`, `vardr_*` introspection tools, and governed execution over local MCP (`vardr mcp-server`), paired with matching `vardr memory search|add|get|list|forget|stats [--json]` CLI subcommands. Strictly explicit/MCP-driven (never silently mutate proxied prompts).
 - **3.3 Cross-Agent Communication Layering (Agent Bus + Optional ACP & Herdr Adapters)**:
   - **Core primitive (MCP/IPC):** Lightweight local **Agent Bus & Blackboard** (`agent_register`, `agent_list`, `agent_send`, `agent_read`, advisory `workspace_lock`) with automatic DLP redaction, spend attribution, and audit logging.
-  - **Optional ACP adapter:** Local Agent Client Protocol (JSON-RPC) router so one harness can delegate bounded subtasks to another ACP-capable agent under Mycel's spend and policy guardrails.
+  - **Optional ACP adapter:** Local Agent Client Protocol (JSON-RPC) router so one harness can delegate bounded subtasks to another ACP-capable agent under Vardr's spend and policy guardrails.
   - **Optional Herdr adapter (`HERDR_ENV=1`):** Discover sibling workspace panes/agents via `HERDR_SOCKET_PATH` and push native Herdr notifications for spend/execution approvals without duplicating terminal management.
 
 ### Phase 4 — Cross-OS Native Distribution & Pluggable Sandboxes (Weeks 10–12)
 *Goal: Native-speed, one-command install on Linux, macOS, and Windows.*
 
 - **4.1 Pluggable `SandboxBackend` Trait**: Linux `bwrap` (default), macOS Seatbelt (`sandbox-exec`), Windows Restricted Token + Job Objects (or WSL2 `bwrap`), plus optional rootless Podman/Docker exec-driver hook.
-- **4.2 Native Service Management & Packaging**: `mycel service install|uninstall|status` (`systemd --user`/`runit`, `launchd`, Windows User Service) and automated CI releases (`cargo-dist`: static musl tarballs, `.deb`, `.rpm`, AUR, Void `xbps`, Homebrew tap, `winget`/`scoop`, optional Docker image).
+- **4.2 Native Service Management & Packaging**: `vardr service install|uninstall|status` (`systemd --user` `vardr.service` / `runit`, `launchd` `dev.vardr.runtime.plist`, Windows User Service) and automated CI releases (static musl tarballs for `vardr` on Linux and macOS, optional Docker image).
 - **4.3 Multi-Harness Coordination & Optional Peer-GPU Tier**: Local-GPU priority queue + advisory workspace locks, and optional `PeerLocal` tier routing to trusted Tailscale/WireGuard GPU hosts or `mesh-llm` (`localhost:9337/v1`).
 
 ### Phase 5 — Corporate / Team Control Plane (Post-v1.0)
 *Goal: Central governance for multi-user organizations without sacrificing local speed.*
 
-- **Signed Policy Bundles**: Org-wide floors (approved models, DLP rules, spend ceilings) pushed/pulled via MDM/GitOps/control plane; local users can tighten limits, never loosen org ceilings.
-- **Central Upstream Mycel Gateway**: Per-user sidecars authenticate via OIDC/mTLS to a VPC gateway holding enterprise API keys, aggregating team billing and SIEM/OTel audit trails.
+- **Signed Policy Bundles**: Org-wide floors (approved models, DLP rules, spend ceilings) pushed/pulled via MDM/GitOps/control plane; local users can tighten limits, never loosen org ceilings (`vardr policy verify`).
+- **Central Upstream Vardr Gateway**: Per-user sidecars authenticate via OIDC/mTLS to a VPC gateway holding enterprise API keys, aggregating team billing and SIEM/OTel audit trails.
 
 ---
 

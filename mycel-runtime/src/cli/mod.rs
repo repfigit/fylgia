@@ -1,7 +1,7 @@
-//! CLI - Unified client and daemon command-line interface for `mycel`
+//! CLI - Unified client and daemon command-line interface for `vardr`
 //!
-//! Bare `mycel` (with or without daemon flags like `--dev`, `--verbose`, etc.)
-//! starts the runtime daemon for 100% backwards compatibility. `mycel serve`
+//! Bare `vardr` (with or without daemon flags like `--dev`, `--verbose`, etc.)
+//! starts the runtime daemon for backwards compatibility. `vardr serve`
 //! is an explicit alias for starting the daemon. Client subcommands talk to
 //! a running daemon over its Unix domain socket using token authentication.
 
@@ -23,26 +23,28 @@ use crate::memory::{MemoryScope, MemoryService};
 use crate::policy::SpendApprovalChoice;
 use crate::service::{self, format_action_report, format_status_report, ServiceManagerKind};
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/mycel/config.toml";
+pub(crate) const DEFAULT_CONFIG_PATH: &str = "/etc/vardr/config.toml";
 const DEFAULT_DEV_SOCKET: &str = "/tmp/mycel-dev.sock";
-const DEFAULT_PROD_SOCKET: &str = "/run/mycel/runtime.sock";
+const DEFAULT_VARDR_DEV_SOCKET: &str = "/tmp/vardr-dev.sock";
+const DEFAULT_PROD_SOCKET: &str = "/run/vardr/runtime.sock";
+const DEFAULT_LEGACY_PROD_SOCKET: &str = "/run/mycel/runtime.sock";
 const IPC_TIMEOUT: Duration = Duration::from_secs(120);
 
 const BANNER: &str = r#"
-    ███╗   ███╗██╗   ██╗ ██████╗███████╗██╗
-    ████╗ ████║╚██╗ ██╔╝██╔════╝██╔════╝██║
-    ██╔████╔██║ ╚████╔╝ ██║     █████╗  ██║
-    ██║╚██╔╝██║  ╚██╔╝  ██║     ██╔══╝  ██║
-    ██║ ╚═╝ ██║   ██║   ╚██████╗███████╗███████╗
-    ╚═╝     ╚═╝   ╚═╝    ╚═════╝╚══════╝╚══════╝
+    ██╗   ██╗ █████╗ ██████╗ ██████╗ ██████╗
+    ██║   ██║██╔══██╗██╔══██╗██╔══██╗██╔══██╗
+    ██║   ██║███████║██████╔╝██║  ██║██████╔╝
+    ╚██╗ ██╔╝██╔══██║██╔══██╗██║  ██║██╔══██╗
+     ╚████╔╝ ██║  ██║██║  ██║██████╔╝██║  ██║
+      ╚═══╝  ╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝
 
-    The intelligent network beneath everything.
+    AI agent governance, memory, and cost-routing sidecar.
 "#;
 
-/// Top-level CLI parser for `mycel`.
+/// Top-level CLI parser for `vardr`.
 #[derive(Parser, Debug, PartialEq)]
-#[command(name = "mycel")]
-#[command(about = "Mycel OS Runtime - The intelligent network beneath everything")]
+#[command(name = "vardr")]
+#[command(about = "Vardr — AI agent governance, memory, and cost-routing sidecar")]
 #[command(version)]
 pub struct Cli {
     /// Unix domain socket path override for client subcommands
@@ -56,10 +58,10 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// Daemon startup flags (accepted on bare `mycel` and `mycel serve`).
+/// Daemon startup flags (accepted on bare `vardr` and `vardr serve`).
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeArgs {
-    /// Configuration file path [default: /etc/mycel/config.toml]
+    /// Configuration file path [default: /etc/vardr/config.toml]
     #[arg(short, long, value_name = "PATH")]
     pub config: Option<String>,
 
@@ -115,10 +117,10 @@ impl ServeArgs {
     }
 }
 
-/// Subcommands supported by `mycel`.
+/// Subcommands supported by `vardr`.
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum Command {
-    /// Start the Mycel runtime daemon (same as bare `mycel`)
+    /// Start the Vardr runtime daemon (same as bare `vardr`)
     Serve(ServeArgs),
     /// Show runtime status
     Status,
@@ -149,9 +151,9 @@ pub enum Command {
         #[command(subcommand)]
         action: CollectiveCommand,
     },
-    /// Zero-config onboarding: detect API keys and generate ~/.config/mycel/config.toml
+    /// Zero-config onboarding: detect API keys and generate ~/.config/vardr/config.toml
     Up(UpArgs),
-    /// Survey installed AI coding harnesses and wire them to Mycel's loopback proxy
+    /// Survey installed AI coding harnesses and wire them to Vardr's loopback proxy
     Wire(wire::WireArgs),
     /// Print loopback OpenAI-compatible proxy setup snippet for an agent harness
     Init {
@@ -179,7 +181,7 @@ pub enum Command {
 
 #[derive(Args, Debug, PartialEq)]
 pub struct UpArgs {
-    /// Target configuration file path [default: ~/.config/mycel/config.toml]
+    /// Target configuration file path [default: ~/.config/vardr/config.toml]
     #[arg(short, long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -249,9 +251,9 @@ pub struct ServiceArgs {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum ServiceCommand {
-    /// Install native user service for Mycel runtime
+    /// Install native user service for Vardr sidecar
     Install,
-    /// Uninstall native user service for Mycel runtime
+    /// Uninstall native user service for Vardr sidecar
     Uninstall,
     /// Show native user service installation and runtime status
     Status,
@@ -472,14 +474,32 @@ impl Cli {
     }
 }
 
-/// Resolve the Unix socket path from `--socket`, `MYCEL_SOCKET`, or filesystem discovery.
+/// Resolve the Unix socket path from `--socket`, `VARDR_SOCKET` (or `MYCEL_SOCKET`), or filesystem discovery.
 pub fn resolve_socket_path(cli_socket: Option<&str>) -> String {
-    let env_socket = std::env::var("MYCEL_SOCKET").ok();
+    let env_socket = std::env::var("VARDR_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("MYCEL_SOCKET").ok());
+    let vardr_xdg_sock = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|xdg| {
+            PathBuf::from(xdg)
+                .join("vardr")
+                .join("runtime.sock")
+                .to_string_lossy()
+                .to_string()
+        })
+        .unwrap_or_default();
     let default_runtime_sock = crate::config::default_ipc_path();
     let candidates = [
+        DEFAULT_VARDR_DEV_SOCKET,
         DEFAULT_DEV_SOCKET,
+        vardr_xdg_sock.as_str(),
         default_runtime_sock.as_str(),
         DEFAULT_PROD_SOCKET,
+        DEFAULT_LEGACY_PROD_SOCKET,
     ];
     resolve_socket_path_with(cli_socket, env_socket.as_deref(), &candidates, |p| {
         Path::new(p).exists()
@@ -527,8 +547,14 @@ struct LoadedToken {
 }
 
 fn load_auth_token(socket_path: &str) -> LoadedToken {
-    let env_auth_token = std::env::var("MYCEL_AUTH_TOKEN").ok();
-    let env_token_file = std::env::var("MYCEL_TOKEN_FILE").ok();
+    let env_auth_token = std::env::var("VARDR_AUTH_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("MYCEL_AUTH_TOKEN").ok());
+    let env_token_file = std::env::var("VARDR_TOKEN_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("MYCEL_TOKEN_FILE").ok());
     load_auth_token_with(
         socket_path,
         env_auth_token.as_deref(),
@@ -569,7 +595,7 @@ async fn send_once(
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(IpcResponse::Error {
-                message: format!("Mycel runtime not running. Socket not found: {socket_path}"),
+                message: format!("Vardr runtime not running. Socket not found: {socket_path}"),
             });
         }
         Err(e) => {
@@ -1023,7 +1049,7 @@ pub fn format_spend_report(
         if let Some(first) = pending_approvals.first() {
             let _ = writeln!(
                 out,
-                "\nHint: mycel approve-spend {} bump --usd 5.0",
+                "\nHint: vardr approve-spend {} bump --usd 5.0",
                 first.id
             );
         }
@@ -1568,13 +1594,13 @@ pub struct UpPaths {
 impl UpPaths {
     pub fn from_env(config_override: Option<&PathBuf>) -> Result<Self> {
         if let Some(home) = dirs::home_dir() {
-            let mycel_dir = home.join(".config/mycel");
+            let vardr_dir = home.join(".config/vardr");
             return Ok(Self {
                 config_path: config_override
                     .cloned()
-                    .unwrap_or_else(|| mycel_dir.join("config.toml")),
-                proxy_token_path: mycel_dir.join("proxy.token"),
-                env_file_path: mycel_dir.join("env"),
+                    .unwrap_or_else(|| vardr_dir.join("config.toml")),
+                proxy_token_path: vardr_dir.join("proxy.token"),
+                env_file_path: vardr_dir.join("env"),
             });
         }
         let cfg = config_override.cloned().ok_or_else(|| {
@@ -1633,7 +1659,7 @@ pub fn generate_local_proxy_token() -> String {
     for b in bytes {
         let _ = write!(hex, "{b:02x}");
     }
-    format!("mycel_local_{hex}")
+    format!("vardr_local_{hex}")
 }
 
 pub(crate) fn write_secret_file_0600(path: &Path, content: &str) -> Result<()> {
@@ -1673,11 +1699,13 @@ pub fn resolve_or_create_proxy_token<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(tok) = env("MYCEL_PROXY_API_KEY")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-    {
-        return Ok((tok, ProxyTokenStatus::FromEnv));
+    for env_var in ["VARDR_PROXY_API_KEY", "MYCEL_PROXY_API_KEY"] {
+        if let Some(tok) = env(env_var)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            return Ok((tok, ProxyTokenStatus::FromEnv));
+        }
     }
 
     if proxy_token_path.exists() {
@@ -1739,8 +1767,8 @@ fn save_env_key_0600(path: &Path, env_var: &str, value: &str) -> Result<()> {
             .collect()
     } else {
         vec![
-            "# Mycel provider API keys (generated by `mycel up`)".to_string(),
-            "# Load in shell: . ~/.config/mycel/env".to_string(),
+            "# Vardr provider API keys (generated by `vardr up`)".to_string(),
+            "# Load in shell: . ~/.config/vardr/env".to_string(),
         ]
     };
 
@@ -1891,7 +1919,7 @@ pub fn render_up_config(
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let _ = writeln!(out, "# Mycel configuration generated by `mycel up`");
+    let _ = writeln!(out, "# Vardr configuration generated by `vardr up`");
     if !detected_providers.is_empty() {
         let names: Vec<&str> = detected_providers.iter().map(|p| p.id.as_str()).collect();
         let _ = writeln!(out, "# Detected provider keys: {}", names.join(", "));
@@ -1952,7 +1980,7 @@ pub fn render_up_config(
             let _ = writeln!(out, "key = \"{escaped}\"");
         }
         _ => {
-            let _ = writeln!(out, "key_env = \"MYCEL_PROXY_API_KEY\"");
+            let _ = writeln!(out, "key_env = \"VARDR_PROXY_API_KEY\"");
         }
     }
     let _ = writeln!(out, "mode = \"interactive\"");
@@ -2432,36 +2460,36 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
         Harness::ClaudeCode => (
             "your shell (or ~/.claude/settings.json env block)",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  export ANTHROPIC_BASE_URL={base_url}\n\
-                 export ANTHROPIC_API_KEY=\"$MYCEL_PROXY_API_KEY\"\n\
+                 export ANTHROPIC_API_KEY=\"$VARDR_PROXY_API_KEY\"\n\
                  claude"
             ),
         ),
         Harness::Codex => (
             "your shell (or ~/.codex/config.toml)",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  export OPENAI_BASE_URL={base_url}\n\
-                 export OPENAI_API_KEY=\"$MYCEL_PROXY_API_KEY\"\n\
+                 export OPENAI_API_KEY=\"$VARDR_PROXY_API_KEY\"\n\
                  codex"
             ),
         ),
         Harness::Opencode => (
             "~/.config/opencode/opencode.json",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  \n\
                  # ~/.config/opencode/opencode.json:\n\
                  {{\n\
                  \x20 \"provider\": {{\n\
-                 \x20   \"mycel\": {{\n\
+                 \x20   \"vardr\": {{\n\
                  \x20     \"npm\": \"@ai-sdk/openai-compatible\",\n\
                  \x20     \"options\": {{\n\
                  \x20       \"baseURL\": \"{base_url}\",\n\
-                 \x20       \"apiKey\": \"{{env:MYCEL_PROXY_API_KEY}}\"\n\
+                 \x20       \"apiKey\": \"{{env:VARDR_PROXY_API_KEY}}\"\n\
                  \x20     }},\n\
-                 \x20     \"models\": {{ \"auto\": {{ \"name\": \"Mycel Auto\" }} }}\n\
+                 \x20     \"models\": {{ \"auto\": {{ \"name\": \"Vardr Auto\" }} }}\n\
                  \x20   }}\n\
                  \x20 }}\n\
                  }}"
@@ -2470,28 +2498,28 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
         Harness::Hermes => (
             "~/.hermes/config.yaml",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  \n\
                  # ~/.hermes/config.yaml:\n\
                  model:\n\
                  \x20 provider: openai\n\
                  \x20 base_url: \"{base_url}\"\n\
-                 \x20 api_key_env: MYCEL_PROXY_API_KEY\n\
+                 \x20 api_key_env: VARDR_PROXY_API_KEY\n\
                  \x20 name: auto"
             ),
         ),
         Harness::Pi => (
             "~/.pi/agent/models.json",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  \n\
                  # ~/.pi/agent/models.json:\n\
                  {{\n\
                  \x20 \"providers\": {{\n\
-                 \x20   \"mycel\": {{\n\
+                 \x20   \"vardr\": {{\n\
                  \x20     \"baseUrl\": \"{base_url}\",\n\
                  \x20     \"api\": \"openai-completions\",\n\
-                 \x20     \"apiKey\": \"env:MYCEL_PROXY_API_KEY\",\n\
+                 \x20     \"apiKey\": \"env:VARDR_PROXY_API_KEY\",\n\
                  \x20     \"models\": [{{ \"id\": \"auto\" }}]\n\
                  \x20   }}\n\
                  \x20 }}\n\
@@ -2501,15 +2529,15 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
         Harness::Openclaw => (
             "~/.openclaw/openclaw.json",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  \n\
                  # ~/.openclaw/openclaw.json:\n\
                  {{\n\
                  \x20 \"models\": {{\n\
                  \x20   \"providers\": {{\n\
-                 \x20     \"mycel\": {{\n\
+                 \x20     \"vardr\": {{\n\
                  \x20       \"baseUrl\": \"{base_url}\",\n\
-                 \x20       \"apiKey\": \"${{MYCEL_PROXY_API_KEY}}\",\n\
+                 \x20       \"apiKey\": \"${{VARDR_PROXY_API_KEY}}\",\n\
                  \x20       \"api\": \"openai-completions\"\n\
                  \x20     }}\n\
                  \x20   }}\n\
@@ -2520,22 +2548,22 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
         Harness::Cline => (
             "Cline Provider Settings (VS Code)",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  \n\
                  API Provider: OpenAI Compatible\n\
                  Base URL:     {base_url}\n\
-                 API Key:      $MYCEL_PROXY_API_KEY\n\
+                 API Key:      $VARDR_PROXY_API_KEY\n\
                  Model ID:     auto"
             ),
         ),
         Harness::Goose => (
             "~/.config/goose/config.yaml",
             format!(
-                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                "export VARDR_PROXY_API_KEY={token_quoted}\n\
                  \n\
                  GOOSE_PROVIDER: openai\n\
                  OPENAI_HOST: \"{base_url}\"\n\
-                 OPENAI_API_KEY: \"${{MYCEL_PROXY_API_KEY}}\"\n\
+                 OPENAI_API_KEY: \"${{VARDR_PROXY_API_KEY}}\"\n\
                  GOOSE_MODEL: auto"
             ),
         ),
@@ -2551,7 +2579,7 @@ pub fn format_up_report(report: &UpReport) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let _ = writeln!(out, "Mycel Onboarding");
+    let _ = writeln!(out, "Vardr Onboarding");
     let _ = writeln!(out, "{}", "=".repeat(40));
 
     let tok_path_str = report.proxy_token_path.display();
@@ -2559,7 +2587,7 @@ pub fn format_up_report(report: &UpReport) -> String {
         ProxyTokenStatus::FromEnv => {
             let _ = writeln!(
                 out,
-                "Proxy token: using MYCEL_PROXY_API_KEY from environment"
+                "Proxy token: using VARDR_PROXY_API_KEY from environment"
             );
         }
         ProxyTokenStatus::ReusedFile => {
@@ -2714,11 +2742,11 @@ pub fn format_up_report(report: &UpReport) -> String {
 
     let start_cmd = if report.env_file_exists {
         format!(
-            ". {} && mycel serve --daemon --config {path_str}",
+            ". {} && vardr serve --daemon --config {path_str}",
             report.env_file_path.display()
         )
     } else {
-        format!("mycel serve --daemon --config {path_str}")
+        format!("vardr serve --daemon --config {path_str}")
     };
 
     match report.proxy_health {
@@ -2756,7 +2784,7 @@ pub fn format_up_report(report: &UpReport) -> String {
         };
         let _ = writeln!(
             out,
-            "Next: run `mycel wire{port_flag}` to auto-configure installed coding harnesses."
+            "Next: run `vardr wire{port_flag}` to auto-configure installed coding harnesses."
         );
     }
 
@@ -2800,7 +2828,7 @@ pub fn render_init_snippet(harness: Harness) -> String {
         Harness::ClaudeCode => (
             "your shell (or ~/.claude/settings.json env block)",
             "export ANTHROPIC_BASE_URL=http://127.0.0.1:11435\n\
-             export ANTHROPIC_API_KEY=$MYCEL_PROXY_API_KEY\n\
+             export ANTHROPIC_API_KEY=$VARDR_PROXY_API_KEY\n\
              claude"
                 .to_string(),
         ),
@@ -2808,7 +2836,7 @@ pub fn render_init_snippet(harness: Harness) -> String {
             "your shell (or ~/.codex/config.toml)",
             format!(
                 "export OPENAI_BASE_URL={base_url}\n\
-                 export OPENAI_API_KEY=$MYCEL_PROXY_API_KEY\n\
+                 export OPENAI_API_KEY=$VARDR_PROXY_API_KEY\n\
                  codex"
             ),
         ),
@@ -2817,13 +2845,13 @@ pub fn render_init_snippet(harness: Harness) -> String {
             format!(
                 "{{\n\
                  \x20 \"provider\": {{\n\
-                 \x20   \"mycel\": {{\n\
+                 \x20   \"vardr\": {{\n\
                  \x20     \"npm\": \"@ai-sdk/openai-compatible\",\n\
                  \x20     \"options\": {{\n\
                  \x20       \"baseURL\": \"{base_url}\",\n\
-                 \x20       \"apiKey\": \"{{env:MYCEL_PROXY_API_KEY}}\"\n\
+                 \x20       \"apiKey\": \"{{env:VARDR_PROXY_API_KEY}}\"\n\
                  \x20     }},\n\
-                 \x20     \"models\": {{ \"auto\": {{ \"name\": \"Mycel Auto\" }} }}\n\
+                 \x20     \"models\": {{ \"auto\": {{ \"name\": \"Vardr Auto\" }} }}\n\
                  \x20   }}\n\
                  \x20 }}\n\
                  }}"
@@ -2835,7 +2863,7 @@ pub fn render_init_snippet(harness: Harness) -> String {
                 "model:\n\
                  \x20 provider: openai\n\
                  \x20 base_url: \"{base_url}\"\n\
-                 \x20 api_key_env: MYCEL_PROXY_API_KEY\n\
+                 \x20 api_key_env: VARDR_PROXY_API_KEY\n\
                  \x20 name: auto"
             ),
         ),
@@ -2844,10 +2872,10 @@ pub fn render_init_snippet(harness: Harness) -> String {
             format!(
                 "{{\n\
                  \x20 \"providers\": {{\n\
-                 \x20   \"mycel\": {{\n\
+                 \x20   \"vardr\": {{\n\
                  \x20     \"baseUrl\": \"{base_url}\",\n\
                  \x20     \"api\": \"openai-completions\",\n\
-                 \x20     \"apiKey\": \"env:MYCEL_PROXY_API_KEY\",\n\
+                 \x20     \"apiKey\": \"env:VARDR_PROXY_API_KEY\",\n\
                  \x20     \"models\": [{{ \"id\": \"auto\" }}]\n\
                  \x20   }}\n\
                  \x20 }}\n\
@@ -2860,9 +2888,9 @@ pub fn render_init_snippet(harness: Harness) -> String {
                 "{{\n\
                  \x20 \"models\": {{\n\
                  \x20   \"providers\": {{\n\
-                 \x20     \"mycel\": {{\n\
+                 \x20     \"vardr\": {{\n\
                  \x20       \"baseUrl\": \"{base_url}\",\n\
-                 \x20       \"apiKey\": \"${{MYCEL_PROXY_API_KEY}}\",\n\
+                 \x20       \"apiKey\": \"${{VARDR_PROXY_API_KEY}}\",\n\
                  \x20       \"api\": \"openai-completions\"\n\
                  \x20     }}\n\
                  \x20   }}\n\
@@ -2875,7 +2903,7 @@ pub fn render_init_snippet(harness: Harness) -> String {
             format!(
                 "API Provider: OpenAI Compatible\n\
                  Base URL:     {base_url}\n\
-                 API Key:      $MYCEL_PROXY_API_KEY\n\
+                 API Key:      $VARDR_PROXY_API_KEY\n\
                  Model ID:     auto"
             ),
         ),
@@ -2884,17 +2912,17 @@ pub fn render_init_snippet(harness: Harness) -> String {
             format!(
                 "GOOSE_PROVIDER: openai\n\
                  OPENAI_HOST: \"{base_url}\"\n\
-                 OPENAI_API_KEY: \"${{MYCEL_PROXY_API_KEY}}\"\n\
+                 OPENAI_API_KEY: \"${{VARDR_PROXY_API_KEY}}\"\n\
                  GOOSE_MODEL: auto"
             ),
         ),
     };
 
     format!(
-        "Mycel Proxy Setup for {}\n\
+        "Vardr Proxy Setup for {}\n\
          ========================================\n\
          Base URL: {base_url}\n\
-         Env var:  MYCEL_PROXY_API_KEY\n\
+         Env var:  VARDR_PROXY_API_KEY\n\
          \n\
          1) Enable proxy in config.toml:\n\
          [proxy]\n\
@@ -2902,7 +2930,7 @@ pub fn render_init_snippet(harness: Harness) -> String {
          listen_addr = \"127.0.0.1:11435\"\n\
          \n\
          2) Export your proxy key:\n\
-         export MYCEL_PROXY_API_KEY=\"<your-mycel-proxy-key>\"\n\
+         export VARDR_PROXY_API_KEY=\"<your-vardr-proxy-key>\"\n\
          \n\
          3) Paste into {target_path}:\n\
          {snippet}\n",
@@ -2963,13 +2991,13 @@ async fn cmd_chat(socket_path: &str) -> Result<()> {
     let stdin = std::io::stdin();
 
     loop {
-        print!("mycel> ");
+        print!("vardr> ");
         std::io::stdout().flush()?;
 
         let mut line = String::new();
         let bytes = stdin.lock().read_line(&mut line)?;
         if bytes == 0 {
-            println!("\nThe network rests. Goodbye!");
+            println!("\nVardr stopped. Goodbye!");
             break;
         }
 
@@ -2978,7 +3006,7 @@ async fn cmd_chat(socket_path: &str) -> Result<()> {
             continue;
         }
         if trimmed.eq_ignore_ascii_case("quit") || trimmed.eq_ignore_ascii_case("exit") {
-            println!("The network rests. Goodbye!");
+            println!("Vardr stopped. Goodbye!");
             break;
         }
 
@@ -3683,7 +3711,7 @@ mod tests {
         for (harness, expected_base_url, expected_path, expected_marker) in cases {
             let out = render_init_snippet(harness);
             assert!(
-                out.contains(&format!("Mycel Proxy Setup for {}", harness.as_str())),
+                out.contains(&format!("Vardr Proxy Setup for {}", harness.as_str())),
                 "missing header for {}",
                 harness.as_str()
             );
@@ -3692,7 +3720,7 @@ mod tests {
                 "unexpected Base URL for {}: {out}",
                 harness.as_str()
             );
-            assert!(out.contains("MYCEL_PROXY_API_KEY"));
+            assert!(out.contains("VARDR_PROXY_API_KEY"));
             assert!(out.contains("listen_addr = \"127.0.0.1:11435\""));
             assert!(
                 out.contains(expected_path),
@@ -3708,21 +3736,21 @@ mod tests {
 
         let cc = render_init_snippet(Harness::ClaudeCode);
         assert!(cc.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:11435"));
-        assert!(cc.contains("ANTHROPIC_API_KEY=$MYCEL_PROXY_API_KEY"));
+        assert!(cc.contains("ANTHROPIC_API_KEY=$VARDR_PROXY_API_KEY"));
         assert!(!cc.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:11435/v1"));
 
         let codex = render_init_snippet(Harness::Codex);
         assert!(codex.contains("OPENAI_BASE_URL=http://127.0.0.1:11435/v1"));
-        assert!(codex.contains("OPENAI_API_KEY=$MYCEL_PROXY_API_KEY"));
+        assert!(codex.contains("OPENAI_API_KEY=$VARDR_PROXY_API_KEY"));
 
         assert_eq!(
-            parse(&["mycel", "init", "--harness", "claude-code"]).command,
+            parse(&["vardr", "init", "--harness", "claude-code"]).command,
             Some(Command::Init {
                 harness: Harness::ClaudeCode
             })
         );
         assert_eq!(
-            parse(&["mycel", "init", "--harness", "codex"]).command,
+            parse(&["vardr", "init", "--harness", "codex"]).command,
             Some(Command::Init {
                 harness: Harness::Codex
             })
@@ -3823,7 +3851,7 @@ mod tests {
             dry_report.proxy_token_status,
             ProxyTokenStatus::DryRunWouldCreate
         );
-        assert!(dry_report.proxy_token.starts_with("mycel_local_"));
+        assert!(dry_report.proxy_token.starts_with("vardr_local_"));
         assert!(!cfg_path.exists(), "dry-run must not write config file");
         assert!(
             !dir.join("nested/proxy.token").exists(),
@@ -3862,8 +3890,8 @@ mod tests {
         let dry_text = format_up_report(&dry_report);
         assert!(!dry_text.contains("venice-secret"));
         assert!(!dry_text.contains("sk-ant-secret"));
-        assert!(dry_text.contains("mycel serve --daemon"));
-        assert!(dry_text.contains("mycel wire"));
+        assert!(dry_text.contains("vardr serve --daemon"));
+        assert!(dry_text.contains("vardr wire"));
         assert!(!dry_text.contains("Ready-to-copy harness exports"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3968,8 +3996,8 @@ mod tests {
 
         let suffix = first
             .proxy_token
-            .strip_prefix("mycel_local_")
-            .expect("token must start with mycel_local_");
+            .strip_prefix("vardr_local_")
+            .expect("token must start with vardr_local_");
         assert_eq!(suffix.len(), 32);
         assert!(suffix
             .chars()
@@ -4239,7 +4267,7 @@ mod tests {
         };
 
         // Pre-seed proxy.token and run mock proxy on an ephemeral port
-        let token = "mycel_local_fedcba9876543210fedcba9876543210".to_string();
+        let token = "vardr_local_fedcba9876543210fedcba9876543210".to_string();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&paths.proxy_token_path, format!("{token}\n")).unwrap();
 
@@ -4289,9 +4317,9 @@ mod tests {
                     action: "install",
                     manager: ServiceManagerKind::SystemdUser,
                     dry_run: false,
-                    target_path: dir.join("mycel.service"),
+                    target_path: dir.join("vardr.service"),
                     content: String::new(),
-                    commands: vec!["systemctl --user enable --now mycel.service".to_string()],
+                    commands: vec!["systemctl --user enable --now vardr.service".to_string()],
                     activated: true,
                     notes: Vec::new(),
                 })
@@ -4328,7 +4356,16 @@ mod tests {
         assert!(report_text.contains("[OK] Proxy live"));
         assert!(!report_text.contains("sk-ant-interactive-secret"));
         assert!(report_text.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:"));
-        assert!(report_text.contains(&format!("export MYCEL_PROXY_API_KEY='{token}'")));
+        assert!(report_text.contains(&format!("export VARDR_PROXY_API_KEY='{token}'")));
+
+        // Verify MYCEL_PROXY_API_KEY fallback still works when VARDR_PROXY_API_KEY is unset
+        let (fallback_tok, fallback_status) =
+            resolve_or_create_proxy_token(&dir.join("missing.token"), true, &|k| {
+                (k == "MYCEL_PROXY_API_KEY").then(|| "legacy-key".to_string())
+            })
+            .unwrap();
+        assert_eq!(fallback_tok, "legacy-key");
+        assert_eq!(fallback_status, ProxyTokenStatus::FromEnv);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

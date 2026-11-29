@@ -1911,11 +1911,13 @@ Reply (1-2 sentences max):"#,
 
         let requested = req.requested_model.trim();
         let (requested_tier, explicit_spec) = match requested {
-            "" | "auto" | "mycel/auto" => (None, None),
-            "mycel/local" => (Some(ModelTier::Local), None),
-            "mycel/peer-local" | "mycel/peer_local" => (Some(ModelTier::PeerLocal), None),
-            "mycel/cheap" => (Some(ModelTier::Cheap), None),
-            "mycel/frontier" => (Some(ModelTier::Frontier), None),
+            "" | "auto" | "vardr/auto" | "mycel/auto" => (None, None),
+            "vardr/local" | "mycel/local" => (Some(ModelTier::Local), None),
+            "vardr/peer-local" | "vardr/peer_local" | "mycel/peer-local" | "mycel/peer_local" => {
+                (Some(ModelTier::PeerLocal), None)
+            }
+            "vardr/cheap" | "mycel/cheap" => (Some(ModelTier::Cheap), None),
+            "vardr/frontier" | "mycel/frontier" => (Some(ModelTier::Frontier), None),
             other => {
                 if !self.config.router.cheap_model.is_empty()
                     && other == self.config.router.cheap_model
@@ -4351,7 +4353,7 @@ mod tests {
             .as_str()
             .expect("402 body must include approval_id")
             .to_string();
-        assert!(b_402.contains("mycel approve-spend"));
+        assert!(b_402.contains("vardr approve-spend"));
 
         // 6. Out-of-band ApproveSpend bump -> retry succeeds with 200 OK
         router
@@ -5482,5 +5484,89 @@ mod tests {
 
         ollama_handle.abort();
         let _ = std::fs::remove_dir_all(&cfg.context_path);
+    }
+
+    #[tokio::test]
+    async fn test_vardr_and_legacy_model_aliases_route_correctly() {
+        let (local_addr, local_captured) = spawn_mock_llama_cpp_server(true, true).await;
+        let (cloud_url, cloud_captured, cloud_handle) = spawn_counting_mock_openai(
+            "data: [DONE]\n\n",
+            r#"{"choices":[{"message":{"role":"assistant","content":"cloud-ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#,
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("vardr-alias-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            local_backend: LocalBackend::LlamaCpp,
+            llama_cpp_url: format!("http://{local_addr}/v1"),
+            ollama_url: closed_localhost_url().await,
+            local_model: "qwen3:8b".to_string(),
+            cloud_provider: "openai".to_string(),
+            cloud_model: "gpt-4o".to_string(),
+            ..MycelConfig::default()
+        };
+        cfg.router.cheap_provider = "openai".to_string();
+        cfg.router.cheap_model = "gpt-4o-mini".to_string();
+        cfg.router.frontier_provider = "openai".to_string();
+        cfg.router.frontier_model = "gpt-4o".to_string();
+        cfg.router.peer_local_url = Some(format!("http://{local_addr}/v1"));
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(cloud_url),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = AiRouter::new(&cfg).await.unwrap();
+
+        for (alias, expected_tier) in [
+            ("vardr/local", "local"),
+            ("mycel/local", "local"),
+            ("vardr/peer-local", "peer_local"),
+            ("vardr/peer_local", "peer_local"),
+            ("mycel/peer-local", "peer_local"),
+            ("vardr/cheap", "cheap"),
+            ("mycel/cheap", "cheap"),
+            ("vardr/frontier", "frontier"),
+            ("mycel/frontier", "frontier"),
+            ("vardr/auto", "local"),
+            ("auto", "local"),
+            ("mycel/auto", "local"),
+        ] {
+            let outcome = router
+                .execute_proxy_request(crate::proxy::ProxyRequest {
+                    client_name: "test".to_string(),
+                    protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                    requested_model: alias.to_string(),
+                    raw_payload: serde_json::json!({
+                        "model": alias,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16
+                    }),
+                    routing_query: "hi".to_string(),
+                    estimated_prompt_tokens: 4,
+                    max_tokens: 16,
+                    ..Default::default()
+                })
+                .await;
+            match outcome {
+                crate::proxy::ProxyExecutionOutcome::Complete {
+                    meta, status_code, ..
+                } => {
+                    assert_eq!(status_code, 200, "alias {alias} failed");
+                    assert_eq!(meta.tier, expected_tier, "alias {alias} wrong tier");
+                }
+                _ => panic!("expected Complete for alias {alias}"),
+            }
+        }
+
+        assert!(local_captured.lock().await.len() >= 8);
+        assert_eq!(cloud_captured.load(std::sync::atomic::Ordering::SeqCst), 4);
+        cloud_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

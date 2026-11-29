@@ -231,9 +231,10 @@ pub enum ProxyExecutionOutcome {
     },
 }
 
-/// Well-known discovery manifest describing a running Mycel instance.
+/// Well-known discovery manifest describing a running Vardr instance.
 ///
-/// Exposed at `GET /.well-known/mycel.json` (loopback-only, no auth required)
+/// Exposed at `GET /.well-known/vardr.json` (and legacy alias
+/// `GET /.well-known/mycel.json`, loopback-only, no auth required)
 /// and persisted atomically with `0600` permissions next to the IPC socket as
 /// `discovery.json`. Must NEVER contain raw secret tokens or API keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +250,7 @@ pub struct DiscoveryManifest {
     pub models: Vec<String>,
 }
 
-/// Runtime metadata attached to [`ProxyServer`] for serving `/.well-known/mycel.json`.
+/// Runtime metadata attached to [`ProxyServer`] for serving `/.well-known/vardr.json`.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveryContext {
     pub ipc_socket: String,
@@ -259,28 +260,36 @@ pub struct DiscoveryContext {
 
 /// Compute the `discovery.json` path next to an IPC Unix socket path.
 ///
-/// For `/tmp/mycel-dev.sock` (`--dev` mode), returns `/tmp/mycel-discovery.json`
-/// so it remains namespaced in `/tmp`; for dedicated runtime directories such as
-/// `$XDG_RUNTIME_DIR/mycel/runtime.sock`, returns `$XDG_RUNTIME_DIR/mycel/discovery.json`.
+/// For `/tmp/vardr-dev.sock` or `/tmp/mycel-dev.sock` (`--dev` mode), returns
+/// `/tmp/vardr-discovery.json` or `/tmp/mycel-discovery.json` so it remains
+/// namespaced in `/tmp`; for dedicated runtime directories such as
+/// `$XDG_RUNTIME_DIR/vardr/runtime.sock`, returns `$XDG_RUNTIME_DIR/vardr/discovery.json`.
 pub fn discovery_path_for_socket(socket_path: &str) -> PathBuf {
     let p = Path::new(socket_path);
     let parent = p
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if p.file_name().and_then(|n| n.to_str()) == Some("mycel-dev.sock") {
-        parent.join("mycel-discovery.json")
-    } else {
-        parent.join("discovery.json")
+    match p.file_name().and_then(|n| n.to_str()) {
+        Some("vardr-dev.sock") => parent.join("vardr-discovery.json"),
+        Some("mycel-dev.sock") => parent.join("mycel-discovery.json"),
+        _ => parent.join("discovery.json"),
     }
 }
 
-/// Return the default proxy token file path (`~/.config/mycel/proxy.token`).
+/// Return the default proxy token file path (`~/.config/vardr/proxy.token`,
+/// falling back to `~/.config/mycel/proxy.token` if only legacy exists).
 pub fn default_proxy_token_path() -> Option<String> {
     dirs::home_dir().map(|h| {
-        h.join(".config/mycel/proxy.token")
-            .to_string_lossy()
-            .to_string()
+        let primary = h.join(".config/vardr/proxy.token");
+        if primary.exists() {
+            return primary.to_string_lossy().to_string();
+        }
+        let legacy = h.join(".config/mycel/proxy.token");
+        if legacy.exists() {
+            return legacy.to_string_lossy().to_string();
+        }
+        primary.to_string_lossy().to_string()
     })
 }
 
@@ -344,6 +353,11 @@ pub fn write_discovery_manifest_atomically(
 pub async fn collect_discovery_models(ai_router: &crate::ai::AiRouter) -> Vec<String> {
     let mut models = vec![
         "auto".to_string(),
+        "vardr/auto".to_string(),
+        "vardr/local".to_string(),
+        "vardr/peer-local".to_string(),
+        "vardr/cheap".to_string(),
+        "vardr/frontier".to_string(),
         "mycel/auto".to_string(),
         "mycel/local".to_string(),
         "mycel/peer-local".to_string(),
@@ -425,7 +439,7 @@ pub async fn build_discovery_manifest(
         anthropic_base_url,
         ipc_socket: ipc_socket.to_string(),
         proxy_token_path,
-        mcp_command: vec!["mycel".to_string(), "mcp-server".to_string()],
+        mcp_command: vec!["vardr".to_string(), "mcp-server".to_string()],
         capabilities,
         models,
     }
@@ -465,7 +479,7 @@ impl ProxyServer {
             .context("failed to read bound proxy socket address")?;
         let (shutdown_tx, _) = watch::channel(false);
 
-        info!(addr = %bound_addr, "Mycel HTTP/1.1 proxy bound");
+        info!(addr = %bound_addr, "Vardr HTTP/1.1 proxy bound");
         Ok(Self {
             listener,
             bound_addr,
@@ -487,7 +501,7 @@ impl ProxyServer {
         self
     }
 
-    /// Attach runtime discovery metadata for `GET /.well-known/mycel.json`.
+    /// Attach runtime discovery metadata for `GET /.well-known/vardr.json`.
     pub fn with_discovery_context(mut self, discovery_ctx: DiscoveryContext) -> Self {
         self.discovery_ctx = discovery_ctx;
         self
@@ -564,7 +578,7 @@ impl ProxyServer {
             }
         }
 
-        info!(addr = %self.bound_addr, "Mycel HTTP/1.1 proxy stopped");
+        info!(addr = %self.bound_addr, "Vardr HTTP/1.1 proxy stopped");
         Ok(())
     }
 }
@@ -651,7 +665,7 @@ async fn handle_connection(
         Err(ReadRequestError::Io(err)) => return Err(err.into()),
     };
 
-    if req.path == "/.well-known/mycel.json" {
+    if req.path == "/.well-known/vardr.json" || req.path == "/.well-known/mycel.json" {
         let is_loopback = stream
             .peer_addr()
             .map(|addr| addr.ip().is_loopback())
@@ -663,7 +677,7 @@ async fn handle_connection(
                 403,
                 "permission_error",
                 "loopback_only",
-                "/.well-known/mycel.json is restricted to loopback clients",
+                "/.well-known/vardr.json is restricted to loopback clients",
             )
             .await?;
             return Ok(());
@@ -1125,16 +1139,33 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn resolve_proxy_env_var(name: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(name) {
+        if !val.is_empty() {
+            return Some(val);
+        }
+    }
+    let fallback = match name {
+        "VARDR_PROXY_API_KEY" => Some("MYCEL_PROXY_API_KEY"),
+        "MYCEL_PROXY_API_KEY" => Some("VARDR_PROXY_API_KEY"),
+        _ => None,
+    };
+    if let Some(fb) = fallback {
+        if let Ok(val) = std::env::var(fb) {
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_client_token(client: &ProxyClientConfig) -> Option<String> {
     if !client.key.is_empty() {
         return Some(client.key.clone());
     }
     if !client.key_env.is_empty() {
-        if let Ok(val) = std::env::var(&client.key_env) {
-            if !val.is_empty() {
-                return Some(val);
-            }
-        }
+        return resolve_proxy_env_var(&client.key_env);
     }
     None
 }
@@ -1144,11 +1175,7 @@ fn resolve_global_token(config: &ProxyConfig) -> Option<String> {
         return Some(config.token.clone());
     }
     if !config.token_env.is_empty() {
-        if let Ok(val) = std::env::var(&config.token_env) {
-            if !val.is_empty() {
-                return Some(val);
-            }
-        }
+        return resolve_proxy_env_var(&config.token_env);
     }
     None
 }
@@ -1228,7 +1255,9 @@ fn authenticate_proxy_request(
 
     if matched_global {
         let hinted_id = headers
-            .get("x-mycel-client-id")
+            .get("x-vardr-client-id")
+            .or_else(|| headers.get("x-vardr-client"))
+            .or_else(|| headers.get("x-mycel-client-id"))
             .or_else(|| headers.get("x-mycel-client"))
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && s.len() <= 64)
@@ -1248,6 +1277,12 @@ fn authenticate_proxy_request(
 
 async fn handle_models(stream: &mut TcpStream, ai_router: &crate::ai::AiRouter) -> Result<()> {
     let mut ids = vec![
+        "auto".to_string(),
+        "vardr/auto".to_string(),
+        "vardr/local".to_string(),
+        "vardr/peer-local".to_string(),
+        "vardr/cheap".to_string(),
+        "vardr/frontier".to_string(),
         "mycel/auto".to_string(),
         "mycel/local".to_string(),
         "mycel/cheap".to_string(),
@@ -1273,7 +1308,7 @@ async fn handle_models(stream: &mut TcpStream, ai_router: &crate::ai::AiRouter) 
                 "id": id,
                 "object": "model",
                 "created": 0,
-                "owned_by": "mycel"
+                "owned_by": "vardr"
             })
         })
         .collect();
@@ -1436,7 +1471,7 @@ async fn handle_proxy_endpoint(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("mycel/auto")
+        .unwrap_or("vardr/auto")
         .to_string();
 
     match protocol {
@@ -1491,7 +1526,10 @@ async fn handle_proxy_endpoint(
     if let Some(action) = client.dlp_action {
         dlp_cfg.action = action;
     }
-    if let Some(rehydrate_hdr) = req_headers.get("x-mycel-dlp-rehydrate") {
+    if let Some(rehydrate_hdr) = req_headers
+        .get("x-vardr-dlp-rehydrate")
+        .or_else(|| req_headers.get("x-mycel-dlp-rehydrate"))
+    {
         let v = rehydrate_hdr.trim().to_ascii_lowercase();
         if matches!(v.as_str(), "1" | "true" | "yes") {
             dlp_cfg.rehydrate_responses = true;
@@ -1554,7 +1592,7 @@ async fn handle_proxy_endpoint(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("mycel/auto")
+        .unwrap_or("vardr/auto")
         .to_string();
     let requested_model_for_audit = requested_model.clone();
 
@@ -1844,7 +1882,7 @@ async fn handle_proxy_endpoint(
 
             let approve_command = approval_id
                 .as_ref()
-                .map(|id| format!("mycel approve-spend {id} bump --usd 5.0"));
+                .map(|id| format!("vardr approve-spend {id} bump --usd 5.0"));
             let payload = if is_anthropic {
                 serde_json::json!({
                     "type": "error",
@@ -2854,8 +2892,16 @@ hard_ceiling_daily_usd = 1.5
     #[test]
     fn test_discovery_path_for_socket_and_atomic_0600_write() {
         assert_eq!(
+            discovery_path_for_socket("/tmp/vardr-dev.sock"),
+            PathBuf::from("/tmp/vardr-discovery.json")
+        );
+        assert_eq!(
             discovery_path_for_socket("/tmp/mycel-dev.sock"),
             PathBuf::from("/tmp/mycel-discovery.json")
+        );
+        assert_eq!(
+            discovery_path_for_socket("/run/user/1000/vardr/runtime.sock"),
+            PathBuf::from("/run/user/1000/vardr/discovery.json")
         );
         assert_eq!(
             discovery_path_for_socket("/run/user/1000/mycel/runtime.sock"),
@@ -2867,7 +2913,7 @@ hard_ceiling_daily_usd = 1.5
         );
 
         let dir =
-            std::env::temp_dir().join(format!("mycel-discovery-write-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("vardr-discovery-write-{}", uuid::Uuid::new_v4()));
         let disc_path = dir.join("nested").join("discovery.json");
 
         let manifest = DiscoveryManifest {
@@ -2875,11 +2921,11 @@ hard_ceiling_daily_usd = 1.5
             pid: 4242,
             openai_base_url: Some("http://127.0.0.1:11435/v1".to_string()),
             anthropic_base_url: Some("http://127.0.0.1:11435".to_string()),
-            ipc_socket: "/run/user/1000/mycel/runtime.sock".to_string(),
-            proxy_token_path: Some("/home/user/.config/mycel/proxy.token".to_string()),
-            mcp_command: vec!["mycel".to_string(), "mcp-server".to_string()],
+            ipc_socket: "/run/user/1000/vardr/runtime.sock".to_string(),
+            proxy_token_path: Some("/home/user/.config/vardr/proxy.token".to_string()),
+            mcp_command: vec!["vardr".to_string(), "mcp-server".to_string()],
             capabilities: vec!["openai-chat".to_string(), "dlp".to_string()],
-            models: vec!["auto".to_string(), "mycel/local".to_string()],
+            models: vec!["auto".to_string(), "vardr/local".to_string()],
         };
 
         write_discovery_manifest_atomically(&disc_path, &manifest).unwrap();
@@ -2963,10 +3009,10 @@ hard_ceiling_daily_usd = 1.5
             let _ = st.run().await;
         });
 
-        // Unauthenticated GET /.well-known/mycel.json succeeds with 200 OK JSON.
+        // Unauthenticated GET /.well-known/vardr.json succeeds with 200 OK JSON.
         let (status, headers, body) = send_raw_http_request(
             addr,
-            "GET /.well-known/mycel.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            "GET /.well-known/vardr.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert_eq!(status, 200, "unexpected status {status}: {body}");
@@ -2980,7 +3026,7 @@ hard_ceiling_daily_usd = 1.5
         for secret in [global_secret, client_secret, upstream_secret] {
             assert!(
                 !body.contains(secret),
-                "raw secret '{secret}' leaked into /.well-known/mycel.json:\n{body}"
+                "raw secret '{secret}' leaked into /.well-known/vardr.json:\n{body}"
             );
         }
 
@@ -3000,22 +3046,43 @@ hard_ceiling_daily_usd = 1.5
             manifest.proxy_token_path.as_deref(),
             Some(tok_path.as_str())
         );
-        assert_eq!(manifest.mcp_command, vec!["mycel", "mcp-server"]);
+        assert_eq!(manifest.mcp_command, vec!["vardr", "mcp-server"]);
         assert!(manifest.capabilities.contains(&"openai-chat".to_string()));
         assert!(manifest.capabilities.contains(&"dlp".to_string()));
         assert!(manifest.capabilities.contains(&"sandbox:bwrap".to_string()));
         assert!(manifest.models.contains(&"auto".to_string()));
+        assert!(manifest.models.contains(&"vardr/auto".to_string()));
+        assert!(manifest.models.contains(&"vardr/local".to_string()));
+        assert!(manifest.models.contains(&"vardr/peer-local".to_string()));
+        assert!(manifest.models.contains(&"vardr/cheap".to_string()));
+        assert!(manifest.models.contains(&"vardr/frontier".to_string()));
         assert!(manifest.models.contains(&"mycel/local".to_string()));
         assert!(manifest.models.contains(&"mycel/frontier".to_string()));
         assert!(manifest.models.contains(&"qwen3:8b".to_string()));
 
-        // POST /.well-known/mycel.json is rejected with 405 Method Not Allowed.
+        // Legacy alias GET /.well-known/mycel.json returns the exact same manifest.
+        let (legacy_status, _, legacy_body) = send_raw_http_request(
+            addr,
+            "GET /.well-known/mycel.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(legacy_status, 200);
+        let legacy_manifest: DiscoveryManifest = serde_json::from_str(&legacy_body).unwrap();
+        assert_eq!(legacy_manifest, manifest);
+
+        // POST /.well-known/vardr.json and /.well-known/mycel.json are rejected with 405 Method Not Allowed.
         let (post_status, _, _) = send_raw_http_request(
+            addr,
+            "POST /.well-known/vardr.json HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(post_status, 405);
+        let (legacy_post_status, _, _) = send_raw_http_request(
             addr,
             "POST /.well-known/mycel.json HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
-        assert_eq!(post_status, 405);
+        assert_eq!(legacy_post_status, 405);
 
         server.shutdown();
         let _ = server_join.await;

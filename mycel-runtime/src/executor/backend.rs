@@ -39,8 +39,10 @@ pub(crate) const HIDDEN_HOME_PATHS: &[&str] = &[
     ".config/gh",
     ".config/gcloud",
     ".config/mycel",
+    ".config/vardr",
     ".local/share/keyrings",
     ".local/share/mycel",
+    ".local/share/vardr",
     ".mozilla",
     ".config/google-chrome",
     ".config/chromium",
@@ -56,8 +58,14 @@ pub(crate) const HIDDEN_HOME_PATHS: &[&str] = &[
 
 /// Absolute system paths hidden from sandboxed code. `/sys/class/net` is the
 /// host's sysfs view (not namespaced) and would list host interface names.
-pub(crate) const HIDDEN_SYSTEM_PATHS: &[&str] =
-    &["/etc/mycel", "/var/lib/mycel", "/root", "/sys/class/net"];
+pub(crate) const HIDDEN_SYSTEM_PATHS: &[&str] = &[
+    "/etc/mycel",
+    "/etc/vardr",
+    "/var/lib/mycel",
+    "/var/lib/vardr",
+    "/root",
+    "/sys/class/net",
+];
 
 /// Selectable isolation backend for [`crate::executor::CodeExecutor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -1,29 +1,35 @@
-# Mycel Quick Reference
+# Vardr Quick Reference
+
+> Site: [vardr.dev](https://vardr.dev) · Primary binary: `vardr` (legacy aliases: `mycel`, `mycel-runtime`)
 
 ## Run the Sidecar (TL;DR)
 
 ```bash
 # 1. Build (from mycel-runtime/)
-cd mycel-runtime && cargo build --release && cd ..
+cd mycel-runtime && cargo build --release --bin vardr && cd ..
 
-# 2. Run in dev daemon mode (auto-creates /tmp/mycel-dev.sock + 0600 /tmp/mycel-dev.token)
-./mycel-runtime/target/release/mycel-runtime serve --dev --daemon --config config/config.toml
+# 2. Zero-config onboarding & harness wiring
+./mycel-runtime/target/release/vardr up
+./mycel-runtime/target/release/vardr wire
 
-# 3. Talk to it via the built-in Rust CLI (token is auto-discovered, zero Python required)
-./mycel-runtime/target/release/mycel-runtime status
-./mycel-runtime/target/release/mycel-runtime providers
-./mycel-runtime/target/release/mycel-runtime report
-./mycel-runtime/target/release/mycel-runtime memory search "query"
-./mycel-runtime/target/release/mycel-runtime chat
+# 3. Or run in dev daemon mode (auto-creates /tmp/mycel-dev.sock + 0600 /tmp/mycel-dev.token)
+./mycel-runtime/target/release/vardr serve --dev --daemon --config ~/.config/vardr/config.toml
+
+# 4. Talk to it via the built-in Rust CLI (token is auto-discovered, zero Python required)
+./mycel-runtime/target/release/vardr status
+./mycel-runtime/target/release/vardr providers
+./mycel-runtime/target/release/vardr report
+./mycel-runtime/target/release/vardr memory search "query"
+./mycel-runtime/target/release/vardr chat
 ```
 
 ---
 
-## Runtime CLI Flags (`mycel-runtime`)
+## Runtime CLI Flags (`vardr`)
 
 | Flag | Effect |
 |------|--------|
-| `--config <path>` | Config TOML path (default: `/etc/mycel/config.toml`) |
+| `--config <path>` | Config TOML path (default: `/etc/vardr/config.toml`, falling back to `~/.config/vardr/config.toml` / `/etc/mycel/config.toml`) |
 | `--dev` | Unprivileged dev paths, socket at `/tmp/mycel-dev.sock` |
 | `--daemon` | Background daemon mode (no interactive stdin prompt) |
 | `--verbose` | Enable debug logging (`tracing`) |
@@ -32,77 +38,81 @@ cd mycel-runtime && cargo build --release && cd ..
 
 ---
 
-## Sockets, Endpoints & Auth
+## Config, Sockets, Endpoints & Auth
 
 | Surface | Default Location | Authentication |
 |---------|------------------|----------------|
+| User config & secrets | `~/.config/vardr/{config.toml,proxy.token,env}` | `0600` file permissions |
+| Discovery manifest | `GET http://127.0.0.1:11435/.well-known/vardr.json` (alias: `/.well-known/mycel.json`) | Loopback-only, no secrets |
 | IPC socket (dev) | `/tmp/mycel-dev.sock` | Auto-read from `/tmp/mycel-dev.token` (`0600`) |
-| IPC socket (user service) | `$XDG_RUNTIME_DIR/mycel/runtime.sock` | Auto-read from `$XDG_RUNTIME_DIR/mycel/runtime.token` (`0600`) |
-| IPC socket (system/ISO) | `/run/mycel/runtime.sock` | Auto-read from `/run/mycel/runtime.token` (`0600`) |
+| IPC socket (user service) | `$XDG_RUNTIME_DIR/vardr/runtime.sock` (fallback: `$XDG_RUNTIME_DIR/mycel/runtime.sock`) | Auto-read from `<socket_stem>.token` (`0600`) |
+| IPC socket (system/ISO) | `/run/vardr/runtime.sock` (legacy: `/run/mycel/runtime.sock`) | Auto-read from `<socket_stem>.token` (`0600`) |
 | Loopback LLM Proxy | `http://127.0.0.1:11435/v1` | `Authorization: Bearer <client-key>` (`[[proxy.clients]]`) |
 | Local `llama-server` | `http://127.0.0.1:8080/v1` | Localhost only |
 | Local Ollama | `http://localhost:11434` | Localhost only |
 
 ---
 
-## `tools/mycel-cli.py` Commands
+## `vardr` CLI Commands
 
-### Core & Chat
+### Onboarding, Harness Wiring & Core
 ```bash
-python3 tools/mycel-cli.py chat                        # interactive chat (streaming)
-python3 tools/mycel-cli.py run "list files in /tmp"    # single query
-python3 tools/mycel-cli.py run "@local hello"          # force local tier
-python3 tools/mycel-cli.py run "@cloud summarize this" # force cloud tier
-python3 tools/mycel-cli.py status                      # runtime status, model, spend
+vardr up [--port 11435] [--daily-target 5.0] [--install-service] [--dry-run]
+vardr wire [--only pi,claude-code,opencode,codex,hermes,goose] [--dry-run] [-y]
+vardr chat                        # interactive chat (streaming)
+vardr run "list files in /tmp"    # single query
+vardr run "@local hello"          # force local tier
+vardr run "@cloud summarize this" # force cloud tier
+vardr status                      # runtime status, model, spend
 ```
 
 ### Providers & Models
 ```bash
-python3 tools/mycel-cli.py providers                        # list all 45+ providers & config state
-python3 tools/mycel-cli.py provider venice llama-3.3-70b    # switch active cloud provider/model
-python3 tools/mycel-cli.py provider anthropic claude-sonnet-4-6
+vardr providers                        # list all 45+ providers & config state
+vardr provider venice llama-3.3-70b    # switch active cloud provider/model
+vardr provider anthropic claude-sonnet-4-6
 ```
 
 ### Spend Governance & Harness Proxy Setup
 ```bash
-python3 tools/mycel-cli.py report                                      # daily spend, tier breakdown, savings, pending approvals
-python3 tools/mycel-cli.py approve-spend <id> bump --usd 5.0           # grant session-scoped +$5 allowance
-python3 tools/mycel-cli.py approve-spend <id> cheap                    # run on cheap tier
-python3 tools/mycel-cli.py approve-spend <id> local                    # run locally
-python3 tools/mycel-cli.py approve-spend <id> deny                     # deny pending spend request
-python3 tools/mycel-cli.py init --harness opencode                     # print proxy setup (opencode|hermes|pi|openclaw|cline|goose)
+vardr report                                      # daily/monthly spend, tier breakdown, savings, pending approvals
+vardr approve-spend <id> bump --usd 5.0           # grant session-scoped +$5 allowance
+vardr approve-spend <id> cheap                    # run on cheap tier
+vardr approve-spend <id> local                    # run locally
+vardr approve-spend <id> deny                     # deny pending spend request
+vardr init --harness opencode                     # print proxy setup (claude-code|codex|opencode|hermes|pi|openclaw|cline|goose)
 ```
 
 ### Personal Mesh Sync
 ```bash
-python3 tools/mycel-cli.py mesh status       # device ID, transport, peers, public endpoint, relay state
-python3 tools/mycel-cli.py mesh add-device   # generate mycel-pair-v1:... pairing code
-python3 tools/mycel-cli.py mesh join         # pair using a pairing code
-python3 tools/mycel-cli.py mesh pair <id>    # add a trusted peer directly
-python3 tools/mycel-cli.py mesh sync         # trigger catch-up sync
+vardr mesh status       # device ID, transport, peers, public endpoint, relay state
+vardr mesh add-device   # generate mycel-pair-v1:... pairing code
+vardr mesh join         # pair using a pairing code
+vardr mesh pair <id>    # add a trusted peer directly
+vardr mesh sync         # trigger catch-up sync
 ```
 
-### Memory Gateway, Service & Policy CLI (`mycel-runtime`)
+### Memory Gateway (`vardr-mcp`), Service & Policy CLI
 ```bash
-mycel-runtime memory add "note" --scope project:mycel-os --tags arch
-mycel-runtime memory search "note" [--scope ...] [--limit 5] [--json]
-mycel-runtime memory list|get <id>|forget <id>|stats [--json]
-mycel-runtime mcp-server [--store <path>]                              # local stdio MCP memory gateway
-mycel-runtime service install|uninstall|status [--manager auto|systemd|runit|launchd|windows] [--dry-run]
-mycel-runtime policy verify <bundle.json> --key <hex_or_file> [--json] # verify signed org policy bundle
+vardr memory add "note" --scope project:vardr --tags arch
+vardr memory search "note" [--scope ...] [--limit 5] [--json]
+vardr memory list|get <id>|forget <id>|stats [--json]
+vardr mcp-server [--store <path>]                              # local stdio MCP gateway (`vardr-mcp`)
+vardr service install|uninstall|status [--manager auto|systemd|runit|launchd|windows] [--dry-run]
+vardr policy verify <bundle.json> --key <hex_or_file> [--json] # verify signed org policy bundle
 ```
 
 ### Optional Features (`--all-features`)
 ```bash
-mycel-runtime collective status|patterns|share
+vardr collective status|patterns|share
 ```
 
 ---
 
 ## Loopback Proxy HTTP Reference (`127.0.0.1:11435`)
 
-- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` (Anthropic) — JSON and SSE streaming, `Transfer-Encoding: chunked`, configurable `max_body_bytes` (default 16 MiB)
-- **Virtual model aliases:** `auto` / `mycel/auto`, `mycel/local`, `mycel/cheap`, `mycel/frontier`
+- **Endpoints:** `GET /.well-known/vardr.json` (alias `/.well-known/mycel.json`), `GET /v1/models`, `GET /metrics`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` (Anthropic) — JSON and SSE streaming, `Transfer-Encoding: chunked`, configurable `max_body_bytes` (default 16 MiB)
+- **Virtual model aliases:** `auto` / `vardr/auto`, `vardr/local`, `vardr/peer-local`, `vardr/cheap`, `vardr/frontier` (plus legacy `mycel/*` aliases)
 - **Response headers:**
   - `X-Mycel-Tier`: `local` | `peer_local` | `cheap` | `frontier`
   - `X-Mycel-Budget-State`: `normal` | `conserve` | `over_target`
@@ -111,7 +121,7 @@ mycel-runtime collective status|patterns|share
   - `X-Mycel-Dlp-Hits`: count of structured DLP detections/redactions (when > 0)
 - **Governance status codes (fail-fast, never `429`):**
   - `401` — missing/invalid proxy client bearer key
-  - `402` — `approval_required`, `runaway_paused`, or `budget_exceeded` (includes `approval_id` and `mycel approve-spend <id>`)
+  - `402` — `approval_required`, `runaway_paused`, or `budget_exceeded` (includes `approval_id` and `vardr approve-spend <id>`)
 
 ---
 
@@ -119,15 +129,17 @@ mycel-runtime collective status|patterns|share
 
 | Variable | Purpose |
 |----------|---------|
-| `MYCEL_SOCKET` | Override IPC Unix socket path |
-| `MYCEL_TOKEN_FILE` | Override IPC token file path (default: `<socket_stem>.token`) |
-| `MYCEL_AUTH_TOKEN` | Explicit IPC bearer token override |
-| `MYCEL_LOCAL_BACKEND` | `auto`, `ollama`, or `llama-cpp` |
-| `MYCEL_LOCAL_MODEL` | Override local model name |
-| `OLLAMA_URL` / `MYCEL_LLAMA_CPP_URL` | Override local server URLs |
-| `MYCEL_CLOUD_PROVIDER` / `MYCEL_CLOUD_MODEL` | Pin active cloud provider & model |
-| `MYCEL_PREFER_CLOUD` | Set to `1` to prefer cloud when enabled |
-| `MYCEL_PROXY_API_KEY` | Bearer token for `[[proxy.clients]]` (`key_env`) |
+| `VARDR_PROXY_API_KEY` | Primary bearer token for proxy clients (fallback: `MYCEL_PROXY_API_KEY`) |
+| `VARDR_SOCKET` | Override IPC Unix socket path (fallback: `MYCEL_SOCKET`) |
+| `VARDR_TOKEN_FILE` | Override IPC token file path (fallback: `MYCEL_TOKEN_FILE`) |
+| `VARDR_AUTH_TOKEN` | Explicit IPC bearer token override (fallback: `MYCEL_AUTH_TOKEN`) |
+| `VARDR_MEMORY_PATH` | Override memory JSONL store path (fallback: `MYCEL_MEMORY_PATH`) |
+| `VARDR_CONFIG` | Override config TOML path for MCP introspection (fallback: `MYCEL_CONFIG`) |
+| `VARDR_LOCAL_BACKEND` | `auto`, `ollama`, or `llama-cpp` (fallback: `MYCEL_LOCAL_BACKEND`) |
+| `VARDR_LOCAL_MODEL` | Override local model name (fallback: `MYCEL_LOCAL_MODEL`) |
+| `OLLAMA_URL` / `VARDR_LLAMA_CPP_URL` | Override local server URLs (fallback: `MYCEL_LLAMA_CPP_URL`) |
+| `VARDR_CLOUD_PROVIDER` / `VARDR_CLOUD_MODEL` | Pin active cloud provider & model (fallback: `MYCEL_CLOUD_*`) |
+| `VARDR_PREFER_CLOUD` | Set to `1` to prefer cloud when enabled (fallback: `MYCEL_PREFER_CLOUD`) |
 | `VENICE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, ... | Provider credentials (45+ built-in providers) |
 
 ---
@@ -135,13 +147,13 @@ mycel-runtime collective status|patterns|share
 ## Build, Lint & Test Commands
 
 ```bash
-# mycel-runtime (slim sidecar + full features)
+# mycel-runtime (builds `vardr` + legacy `mycel` / `mycel-runtime`)
 cd mycel-runtime
-cargo fmt --all -- --check
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-features --all-targets -- -D warnings
-cargo test                    # 353 tests (default slim build)
-cargo test --all-features     # 368 tests (includes collective)
+cargo test --bin vardr
+cargo test --bin vardr --all-features
 
 # mycel-shell (standalone GUI client)
 cd ../mycel-shell
