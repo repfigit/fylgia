@@ -5,6 +5,7 @@
 //! is an explicit alias for starting the daemon. Client subcommands talk to
 //! a running daemon over its Unix domain socket using token authentication.
 
+pub mod local_models;
 pub mod wire;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1501,7 +1502,9 @@ async fn cmd_collective(socket_path: &str, action: &CollectiveCommand) -> Result
     }
 }
 
+#[cfg(test)]
 const DEFAULT_OLLAMA_PROBE_ADDR: &str = "127.0.0.1:11434";
+#[cfg(test)]
 const DEFAULT_LLAMA_SERVER_PROBE_ADDR: &str = "127.0.0.1:8080";
 const LOCAL_BACKEND_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const PROXY_HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1532,6 +1535,7 @@ pub enum ProxyTokenStatus {
     DryRunWouldCreate,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LocalBackendsDetected {
     pub ollama_running: bool,
@@ -1589,6 +1593,13 @@ impl UpPaths {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedLocalConfig {
+    pub kind: local_models::LocalServerKind,
+    pub base_url: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpReport {
     pub config_path: PathBuf,
@@ -1601,7 +1612,8 @@ pub struct UpReport {
     pub daily_target_usd: f64,
     pub detected_providers: Vec<DetectedEnvProvider>,
     pub primary_selection: Option<(String, String)>,
-    pub local_backends: LocalBackendsDetected,
+    pub discovered_servers: Vec<local_models::DiscoveredLocalServer>,
+    pub selected_local: Option<SelectedLocalConfig>,
     pub proxy_token: String,
     pub proxy_token_status: ProxyTokenStatus,
     pub proxy_health: ProxyHealthStatus,
@@ -1817,6 +1829,7 @@ async fn probe_http_status(
     .flatten()
 }
 
+#[cfg(test)]
 pub async fn probe_local_backends_at(
     ollama_addr: &str,
     llama_server_addr: &str,
@@ -1871,6 +1884,7 @@ pub fn render_up_config(
     port: u16,
     daily_target_usd: f64,
     detected_providers: &[DetectedEnvProvider],
+    local_selection: Option<&SelectedLocalConfig>,
     proxy_token: Option<&str>,
     token_from_env: bool,
 ) -> String {
@@ -1884,6 +1898,35 @@ pub fn render_up_config(
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "[ai]");
+    if let Some(local) = local_selection {
+        let _ = writeln!(out, "local_enabled = true");
+        let _ = writeln!(out, "local_backend = \"{}\"", local.kind.config_backend());
+        match local.kind {
+            local_models::LocalServerKind::Ollama => {
+                let _ = writeln!(
+                    out,
+                    "local_url = \"{}\"",
+                    escape_toml_basic_string(&local.base_url)
+                );
+            }
+            local_models::LocalServerKind::LmStudio
+            | local_models::LocalServerKind::LlamaCpp
+            | local_models::LocalServerKind::Omlx => {
+                let _ = writeln!(
+                    out,
+                    "llama_cpp_url = \"{}\"",
+                    escape_toml_basic_string(&local.base_url)
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "local_model = \"{}\"",
+            escape_toml_basic_string(&local.model)
+        );
+    } else {
+        let _ = writeln!(out, "local_enabled = false");
+    }
     let _ = writeln!(out, "cloud_enabled = true");
     let _ = writeln!(out);
     let _ = writeln!(out, "[router]");
@@ -1945,6 +1988,122 @@ fn prompt_yes_no<R: BufRead, W: Write>(
     Ok(matches!(lower.as_str(), "y" | "yes"))
 }
 
+fn prompt_local_model_selection<R: BufRead, W: Write>(
+    servers: &[local_models::DiscoveredLocalServer],
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Option<SelectedLocalConfig>> {
+    let mut options: Vec<(&local_models::DiscoveredLocalServer, &str)> = Vec::new();
+    for server in servers {
+        for model in &server.models {
+            options.push((server, model.as_str()));
+        }
+    }
+    if options.is_empty() {
+        return Ok(None);
+    }
+
+    writeln!(writer, "\nDetected local LLM models:")?;
+    for (idx, (server, model)) in options.iter().enumerate() {
+        writeln!(
+            writer,
+            "  {}) {} ({} @ {})",
+            idx + 1,
+            model,
+            server.kind.display_name(),
+            server.base_url
+        )?;
+    }
+    let skip_idx = options.len() + 1;
+    writeln!(writer, "  {skip_idx}) Skip local LLM (cloud-only)")?;
+
+    let choice = prompt_line(
+        reader,
+        writer,
+        &format!("Select local model [1-{skip_idx}, default 1]: "),
+    )?;
+    if choice.is_empty() {
+        let (server, model) = options[0];
+        return Ok(Some(SelectedLocalConfig {
+            kind: server.kind,
+            base_url: server.base_url.clone(),
+            model: model.to_string(),
+        }));
+    }
+    let Ok(num) = choice.parse::<usize>() else {
+        return Ok(None);
+    };
+    if num == 0 || num >= skip_idx {
+        return Ok(None);
+    }
+    let (server, model) = options[num - 1];
+    Ok(Some(SelectedLocalConfig {
+        kind: server.kind,
+        base_url: server.base_url.clone(),
+        model: model.to_string(),
+    }))
+}
+
+fn prompt_ollama_pull_onboarding<R: BufRead, W: Write, P>(
+    ollama_server: &local_models::DiscoveredLocalServer,
+    hw: &local_models::HardwareProfile,
+    reader: &mut R,
+    writer: &mut W,
+    mut pull_model_fn: P,
+) -> Result<Option<SelectedLocalConfig>>
+where
+    P: FnMut(&str) -> Result<()>,
+{
+    let recs = local_models::recommend_models(hw);
+    writeln!(writer, "\nOllama is running with no models installed.")?;
+    writeln!(writer, "{}", local_models::format_hardware_summary(hw))?;
+    writeln!(writer, "Recommended models to pull:")?;
+    for (idx, rec) in recs.iter().enumerate() {
+        writeln!(
+            writer,
+            "  {}) {} ({}) — {}",
+            idx + 1,
+            rec.id,
+            rec.size_label,
+            rec.description
+        )?;
+    }
+    let skip_idx = recs.len() + 1;
+    writeln!(writer, "  {skip_idx}) Skip (cloud-only)")?;
+
+    let choice = prompt_line(
+        reader,
+        writer,
+        &format!("Select a model to pull with `ollama pull` [1-{skip_idx}, default {skip_idx}]: "),
+    )?;
+    if choice.is_empty() {
+        return Ok(None);
+    }
+    let Ok(num) = choice.parse::<usize>() else {
+        return Ok(None);
+    };
+    if num == 0 || num >= skip_idx {
+        return Ok(None);
+    }
+    let chosen = &recs[num - 1];
+    writeln!(writer, "Running `ollama pull {}`...", chosen.id)?;
+    match pull_model_fn(chosen.id) {
+        Ok(()) => Ok(Some(SelectedLocalConfig {
+            kind: local_models::LocalServerKind::Ollama,
+            base_url: ollama_server.base_url.clone(),
+            model: chosen.id.to_string(),
+        })),
+        Err(err) => {
+            writeln!(
+                writer,
+                "Warning: `ollama pull {}` failed ({err}); continuing without local model.",
+                chosen.id
+            )?;
+            Ok(None)
+        }
+    }
+}
+
 fn prompt_provider_key<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -1990,23 +2149,26 @@ fn prompt_provider_key<R: BufRead, W: Write>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_up_with_options<F, R, W, S>(
+pub async fn execute_up_with_full_options<F, R, W, S, H, P>(
     args: &UpArgs,
     paths: UpPaths,
     is_tty: bool,
     env: F,
     reader: &mut R,
     prompt_out: &mut W,
-    ollama_addr: &str,
-    llama_server_addr: &str,
+    endpoints: &local_models::LocalServerEndpoints,
     proxy_probe_port: u16,
     install_service_fn: S,
+    detect_hw_fn: H,
+    pull_model_fn: P,
 ) -> Result<UpReport>
 where
     F: Fn(&str) -> Option<String>,
     R: BufRead,
     W: Write,
     S: FnOnce(bool) -> Result<service::ServiceActionReport>,
+    H: FnOnce() -> local_models::HardwareProfile,
+    P: FnMut(&str) -> Result<()>,
 {
     if args.port == 0 {
         bail!("--port must be between 1 and 65535");
@@ -2022,14 +2184,44 @@ where
         resolve_or_create_proxy_token(&paths.proxy_token_path, args.dry_run, &env)?;
     let proxy_key_set = matches!(proxy_token_status, ProxyTokenStatus::FromEnv);
 
-    // Step 2 — Auto-detect cloud env vars, saved env file, & local backends
+    // Step 2 — Auto-detect cloud env vars, saved env file, & local LLM servers
     let mut env_file_map = read_env_file_map(&paths.env_file_path);
     let mut env_file_written = false;
 
     let (mut detected_providers, mut primary_selection) =
         detect_env_providers_with(|k| env(k).or_else(|| env_file_map.get(k).cloned()));
-    let local_backends =
-        probe_local_backends_at(ollama_addr, llama_server_addr, LOCAL_BACKEND_PROBE_TIMEOUT).await;
+
+    let discovered_servers =
+        local_models::discover_local_servers(endpoints, LOCAL_BACKEND_PROBE_TIMEOUT).await;
+
+    // Step 2b — Local model selection / interactive `ollama pull` onboarding
+    let first_with_model = discovered_servers.iter().find_map(|s| {
+        s.models.first().map(|m| SelectedLocalConfig {
+            kind: s.kind,
+            base_url: s.base_url.clone(),
+            model: m.clone(),
+        })
+    });
+
+    let selected_local = if first_with_model.is_some() {
+        if interactive {
+            prompt_local_model_selection(&discovered_servers, reader, prompt_out)?
+        } else {
+            first_with_model
+        }
+    } else if interactive {
+        if let Some(ollama_srv) = discovered_servers
+            .iter()
+            .find(|s| s.kind == local_models::LocalServerKind::Ollama && s.models.is_empty())
+        {
+            let hw = detect_hw_fn();
+            prompt_ollama_pull_onboarding(ollama_srv, &hw, reader, prompt_out, pull_model_fn)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     if interactive && detected_providers.is_empty() {
         if let Some((env_var, secret_key)) = prompt_provider_key(reader, prompt_out)? {
@@ -2048,6 +2240,7 @@ where
         args.port,
         args.daily_target,
         &detected_providers,
+        selected_local.as_ref(),
         Some(&proxy_token),
         proxy_key_set,
     );
@@ -2137,7 +2330,8 @@ where
         daily_target_usd: args.daily_target,
         detected_providers,
         primary_selection,
-        local_backends,
+        discovered_servers,
+        selected_local,
         proxy_token,
         proxy_token_status,
         proxy_health,
@@ -2146,6 +2340,48 @@ where
         harness: args.harness,
         rendered_config,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_up_with_options<F, R, W, S>(
+    args: &UpArgs,
+    paths: UpPaths,
+    is_tty: bool,
+    env: F,
+    reader: &mut R,
+    prompt_out: &mut W,
+    ollama_addr: &str,
+    llama_server_addr: &str,
+    proxy_probe_port: u16,
+    install_service_fn: S,
+) -> Result<UpReport>
+where
+    F: Fn(&str) -> Option<String>,
+    R: BufRead,
+    W: Write,
+    S: FnOnce(bool) -> Result<service::ServiceActionReport>,
+{
+    let endpoints = local_models::LocalServerEndpoints {
+        ollama_addr: ollama_addr.to_string(),
+        lm_studio_addr: String::new(),
+        llama_cpp_addr: llama_server_addr.to_string(),
+        omlx_addr: String::new(),
+    };
+    execute_up_with_full_options(
+        args,
+        paths,
+        is_tty,
+        env,
+        reader,
+        prompt_out,
+        &endpoints,
+        proxy_probe_port,
+        install_service_fn,
+        local_models::detect_hardware_profile,
+        local_models::run_ollama_pull,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2340,20 +2576,47 @@ pub fn format_up_report(report: &UpReport) -> String {
         }
     }
 
-    let _ = writeln!(
-        out,
-        "Local backends: ollama(11434)={}, llama-server(8080)={}",
-        if report.local_backends.ollama_running {
-            "detected"
-        } else {
-            "not running"
-        },
-        if report.local_backends.llama_server_running {
-            "detected"
-        } else {
-            "not running"
+    if report.discovered_servers.is_empty() {
+        let _ = writeln!(
+            out,
+            "Local servers: none detected (probed ollama:11434, lm-studio:1234, llama.cpp:8080, omlx:8000)"
+        );
+    } else {
+        let _ = writeln!(out, "Local servers ({}):", report.discovered_servers.len());
+        for srv in &report.discovered_servers {
+            if srv.models.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  - {} ({}): 0 models installed",
+                    srv.kind.display_name(),
+                    srv.base_url
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  - {} ({}): {}",
+                    srv.kind.display_name(),
+                    srv.base_url,
+                    srv.models.join(", ")
+                );
+            }
         }
-    );
+    }
+
+    match &report.selected_local {
+        Some(sel) => {
+            let _ = writeln!(
+                out,
+                "Local model: {} via {} ({})",
+                sel.model,
+                sel.kind.display_name(),
+                sel.base_url
+            );
+        }
+        None => {
+            let _ = writeln!(out, "Local model: disabled (cloud-only routing)");
+        }
+    }
 
     if report.detected_providers.is_empty() {
         let _ = writeln!(
@@ -2507,17 +2770,19 @@ async fn cmd_up(args: &UpArgs) -> Result<()> {
     let mut reader = stdin.lock();
     let mut stdout = std::io::stdout();
 
-    let report = execute_up_with_options(
+    let endpoints = local_models::LocalServerEndpoints::default();
+    let report = execute_up_with_full_options(
         args,
         paths,
         is_tty,
         |k| std::env::var(k).ok(),
         &mut reader,
         &mut stdout,
-        DEFAULT_OLLAMA_PROBE_ADDR,
-        DEFAULT_LLAMA_SERVER_PROBE_ADDR,
+        &endpoints,
         args.port,
         |dry| service::install(ServiceManagerKind::Auto, dry),
+        local_models::detect_hardware_profile,
+        local_models::run_ollama_pull,
     )
     .await?;
 
@@ -4554,6 +4819,299 @@ mod tests {
 
         // Expired at 1_850_000_000 fails
         assert!(execute_policy_verify(&bundle_path, hex_key, false, 1_850_000_000).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_up_config_generation_discovered_local_vs_cloud_only() {
+        // 1. Cloud-only (no local model) -> local_enabled = false
+        let cloud_only_toml =
+            render_up_config(11435, 5.0, &[], None, Some("mycel_local_abc"), false);
+        assert!(cloud_only_toml.contains("local_enabled = false"));
+        let cloud_cfg: crate::config::MycelConfig = toml::from_str(&cloud_only_toml).unwrap();
+        assert!(!cloud_cfg.ai.local_enabled);
+        assert!(cloud_cfg.ai.cloud_enabled);
+
+        // 2. Discovered Ollama model
+        let ollama_sel = SelectedLocalConfig {
+            kind: local_models::LocalServerKind::Ollama,
+            base_url: "http://127.0.0.1:11434".to_string(),
+            model: "qwen3:8b".to_string(),
+        };
+        let ollama_toml = render_up_config(
+            11435,
+            5.0,
+            &[],
+            Some(&ollama_sel),
+            Some("mycel_local_abc"),
+            false,
+        );
+        let ollama_cfg: crate::config::MycelConfig = toml::from_str(&ollama_toml).unwrap();
+        assert!(ollama_cfg.ai.local_enabled);
+        assert_eq!(
+            ollama_cfg.local_backend,
+            crate::config::LocalBackend::Ollama
+        );
+        assert_eq!(ollama_cfg.ollama_url, "http://127.0.0.1:11434");
+        assert_eq!(ollama_cfg.local_model, "qwen3:8b");
+
+        // 3. Discovered OpenAI-compatible server (LM Studio / llama.cpp / omlx)
+        let lms_sel = SelectedLocalConfig {
+            kind: local_models::LocalServerKind::LmStudio,
+            base_url: "http://127.0.0.1:1234/v1".to_string(),
+            model: "qwen2.5-coder-7b".to_string(),
+        };
+        let lms_toml = render_up_config(
+            11435,
+            5.0,
+            &[],
+            Some(&lms_sel),
+            Some("mycel_local_abc"),
+            false,
+        );
+        let lms_cfg: crate::config::MycelConfig = toml::from_str(&lms_toml).unwrap();
+        assert!(lms_cfg.ai.local_enabled);
+        assert_eq!(lms_cfg.local_backend, crate::config::LocalBackend::LlamaCpp);
+        assert_eq!(lms_cfg.llama_cpp_url, "http://127.0.0.1:1234/v1");
+        assert_eq!(lms_cfg.local_model, "qwen2.5-coder-7b");
+    }
+
+    async fn spawn_mock_local_probe_server(
+        expected_path: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with(&format!("GET {expected_path} HTTP/1.1\r\n")),
+                "unexpected probe request: {req}"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+        });
+        (addr.to_string(), handle)
+    }
+
+    #[tokio::test]
+    async fn test_up_discovers_local_servers_auto_selects_and_falls_back_when_empty() {
+        let dir = std::env::temp_dir().join(format!("mycel-up-local-{}", uuid::Uuid::new_v4()));
+
+        // 1. LM Studio running with a model -> non-interactive auto-selects it
+        let (lms_addr, lms_handle) = spawn_mock_local_probe_server(
+            "/v1/models",
+            r#"{"object":"list","data":[{"id":"qwen2.5-coder-7b-instruct"}]}"#,
+        )
+        .await;
+        let paths1 = UpPaths {
+            config_path: dir.join("c1/config.toml"),
+            proxy_token_path: dir.join("c1/proxy.token"),
+            env_file_path: dir.join("c1/env"),
+        };
+        let args1 = UpArgs {
+            config: Some(paths1.config_path.clone()),
+            port: 11435,
+            daily_target: 5.0,
+            dry_run: true,
+            yes: true,
+            non_interactive: true,
+            install_service: false,
+            harness: None,
+        };
+        let endpoints1 = local_models::LocalServerEndpoints {
+            ollama_addr: String::new(),
+            lm_studio_addr: lms_addr.clone(),
+            llama_cpp_addr: String::new(),
+            omlx_addr: String::new(),
+        };
+        let mut empty_in = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let report1 = execute_up_with_full_options(
+            &args1,
+            paths1,
+            false,
+            |_| None,
+            &mut empty_in,
+            &mut out,
+            &endpoints1,
+            1,
+            |_| unreachable!(),
+            local_models::detect_hardware_profile,
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+        lms_handle.await.unwrap();
+
+        let parsed1: crate::config::MycelConfig = toml::from_str(&report1.rendered_config).unwrap();
+        assert!(parsed1.ai.local_enabled);
+        assert_eq!(parsed1.local_backend, crate::config::LocalBackend::LlamaCpp);
+        assert_eq!(parsed1.llama_cpp_url, format!("http://{lms_addr}/v1"));
+        assert_eq!(parsed1.local_model, "qwen2.5-coder-7b-instruct");
+
+        // 2. Ollama running with 0 models in non-interactive mode -> local_enabled = false
+        let (ollama_addr, ollama_handle) =
+            spawn_mock_local_probe_server("/api/tags", r#"{"models":[]}"#).await;
+        let paths2 = UpPaths {
+            config_path: dir.join("c2/config.toml"),
+            proxy_token_path: dir.join("c2/proxy.token"),
+            env_file_path: dir.join("c2/env"),
+        };
+        let endpoints2 = local_models::LocalServerEndpoints {
+            ollama_addr,
+            lm_studio_addr: String::new(),
+            llama_cpp_addr: String::new(),
+            omlx_addr: String::new(),
+        };
+        let report2 = execute_up_with_full_options(
+            &args1,
+            paths2,
+            false,
+            |_| None,
+            &mut empty_in,
+            &mut out,
+            &endpoints2,
+            1,
+            |_| unreachable!(),
+            local_models::detect_hardware_profile,
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+        ollama_handle.await.unwrap();
+
+        let parsed2: crate::config::MycelConfig = toml::from_str(&report2.rendered_config).unwrap();
+        assert!(!parsed2.ai.local_enabled);
+        assert!(report2.selected_local.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_up_interactive_ollama_zero_models_pull_onboarding() {
+        let dir = std::env::temp_dir().join(format!("mycel-up-pull-{}", uuid::Uuid::new_v4()));
+
+        // 1. Interactive user picks recommended model #1 -> invokes pull and writes local_model
+        let (ollama_addr1, h1) =
+            spawn_mock_local_probe_server("/api/tags", r#"{"models":[]}"#).await;
+        let paths1 = UpPaths {
+            config_path: dir.join("p1/config.toml"),
+            proxy_token_path: dir.join("p1/proxy.token"),
+            env_file_path: dir.join("p1/env"),
+        };
+        let args = UpArgs {
+            config: Some(paths1.config_path.clone()),
+            port: 11435,
+            daily_target: 5.0,
+            dry_run: false,
+            yes: false,
+            non_interactive: false,
+            install_service: false,
+            harness: None,
+        };
+        let endpoints1 = local_models::LocalServerEndpoints {
+            ollama_addr: ollama_addr1.clone(),
+            lm_studio_addr: String::new(),
+            llama_cpp_addr: String::new(),
+            omlx_addr: String::new(),
+        };
+        let fake_hw = || local_models::HardwareProfile {
+            total_ram_gib: 32,
+            gpu_vram_gib: None,
+            unified_memory: false,
+            effective_budget_gib: 19,
+        };
+        // Answer 1 (pull qwen3:14b), then 'n' (do not install service); ANTHROPIC_API_KEY present so no cloud prompt
+        let mut in1 = std::io::Cursor::new(b"1\nn\n".to_vec());
+        let mut out1 = Vec::new();
+        let mut pulled_models = Vec::new();
+        let report1 = execute_up_with_full_options(
+            &args,
+            paths1.clone(),
+            true,
+            |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-test".to_string()),
+            &mut in1,
+            &mut out1,
+            &endpoints1,
+            1,
+            |_| unreachable!(),
+            fake_hw,
+            |model| {
+                pulled_models.push(model.to_string());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        h1.await.unwrap();
+
+        let prompt_text = String::from_utf8_lossy(&out1);
+        assert!(prompt_text.contains("Hardware: 32 GiB RAM (effective budget ~19 GiB)"));
+        assert!(prompt_text.contains("qwen3:14b"));
+        assert!(prompt_text.contains("Skip (cloud-only)"));
+        assert_eq!(pulled_models, vec!["qwen3:14b"]);
+
+        let disk_cfg1: crate::config::MycelConfig =
+            toml::from_str(&std::fs::read_to_string(&paths1.config_path).unwrap()).unwrap();
+        assert!(disk_cfg1.ai.local_enabled);
+        assert_eq!(disk_cfg1.local_backend, crate::config::LocalBackend::Ollama);
+        assert_eq!(disk_cfg1.ollama_url, format!("http://{ollama_addr1}"));
+        assert_eq!(disk_cfg1.local_model, "qwen3:14b");
+        assert!(report1.selected_local.is_some());
+
+        // 2. Interactive user picks #4 (Skip) -> no pull, local_enabled = false
+        let (ollama_addr2, h2) =
+            spawn_mock_local_probe_server("/api/tags", r#"{"models":[]}"#).await;
+        let paths2 = UpPaths {
+            config_path: dir.join("p2/config.toml"),
+            proxy_token_path: dir.join("p2/proxy.token"),
+            env_file_path: dir.join("p2/env"),
+        };
+        let endpoints2 = local_models::LocalServerEndpoints {
+            ollama_addr: ollama_addr2,
+            lm_studio_addr: String::new(),
+            llama_cpp_addr: String::new(),
+            omlx_addr: String::new(),
+        };
+        let mut in2 = std::io::Cursor::new(b"4\nn\n".to_vec());
+        let mut out2 = Vec::new();
+        let mut pulled_models2 = Vec::new();
+        let report2 = execute_up_with_full_options(
+            &args,
+            paths2.clone(),
+            true,
+            |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-test".to_string()),
+            &mut in2,
+            &mut out2,
+            &endpoints2,
+            1,
+            |_| unreachable!(),
+            fake_hw,
+            |model| {
+                pulled_models2.push(model.to_string());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        h2.await.unwrap();
+
+        assert!(pulled_models2.is_empty());
+        assert!(report2.selected_local.is_none());
+        let disk_cfg2: crate::config::MycelConfig =
+            toml::from_str(&std::fs::read_to_string(&paths2.config_path).unwrap()).unwrap();
+        assert!(!disk_cfg2.ai.local_enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

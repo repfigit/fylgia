@@ -198,41 +198,88 @@ impl AiRouter {
             .connect_timeout(std::time::Duration::from_secs(2))
             .build()?;
 
-        let active_local = match config.local_backend {
-            LocalBackend::Ollama => {
-                if Self::probe_ollama(&probe_client, &config.ollama_url).await {
-                    Some(ActiveLocalBackend::Ollama)
-                } else {
-                    info!("Ollama not running, attempting to start...");
-                    if Self::try_start_ollama().await
-                        && Self::probe_ollama(&probe_client, &config.ollama_url).await
+        let active_local = if !config.ai.local_enabled {
+            info!("Local LLM disabled via config (ai.local_enabled = false)");
+            None
+        } else {
+            match config.local_backend {
+                LocalBackend::Ollama => {
+                    match Self::probe_ollama_status(
+                        &probe_client,
+                        &config.ollama_url,
+                        &config.local_model,
+                    )
+                    .await
                     {
-                        Some(ActiveLocalBackend::Ollama)
+                        OllamaProbeStatus::Available => Some(ActiveLocalBackend::Ollama),
+                        OllamaProbeStatus::NoModels => {
+                            warn!(
+                                "Ollama at {} has 0 models installed; reporting local LLM as unavailable so auto falls back cleanly",
+                                config.ollama_url
+                            );
+                            None
+                        }
+                        OllamaProbeStatus::Unreachable => {
+                            info!("Ollama not running, attempting to start...");
+                            if Self::try_start_ollama().await
+                                && Self::probe_ollama_status(
+                                    &probe_client,
+                                    &config.ollama_url,
+                                    &config.local_model,
+                                )
+                                .await
+                                    == OllamaProbeStatus::Available
+                            {
+                                Some(ActiveLocalBackend::Ollama)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+                LocalBackend::LlamaCpp => {
+                    if Self::probe_llama_cpp(&probe_client, &config.llama_cpp_url).await {
+                        Some(ActiveLocalBackend::LlamaCpp)
                     } else {
                         None
                     }
                 }
-            }
-            LocalBackend::LlamaCpp => {
-                if Self::probe_llama_cpp(&probe_client, &config.llama_cpp_url).await {
-                    Some(ActiveLocalBackend::LlamaCpp)
-                } else {
-                    None
-                }
-            }
-            LocalBackend::Auto => {
-                if Self::probe_llama_cpp(&probe_client, &config.llama_cpp_url).await {
-                    Some(ActiveLocalBackend::LlamaCpp)
-                } else if Self::probe_ollama(&probe_client, &config.ollama_url).await {
-                    Some(ActiveLocalBackend::Ollama)
-                } else {
-                    info!("Ollama not running, attempting to start...");
-                    if Self::try_start_ollama().await
-                        && Self::probe_ollama(&probe_client, &config.ollama_url).await
-                    {
-                        Some(ActiveLocalBackend::Ollama)
+                LocalBackend::Auto => {
+                    if Self::probe_llama_cpp(&probe_client, &config.llama_cpp_url).await {
+                        Some(ActiveLocalBackend::LlamaCpp)
                     } else {
-                        None
+                        match Self::probe_ollama_status(
+                            &probe_client,
+                            &config.ollama_url,
+                            &config.local_model,
+                        )
+                        .await
+                        {
+                            OllamaProbeStatus::Available => Some(ActiveLocalBackend::Ollama),
+                            OllamaProbeStatus::NoModels => {
+                                warn!(
+                                    "Ollama at {} has 0 models installed; reporting local LLM as unavailable so auto falls back cleanly",
+                                    config.ollama_url
+                                );
+                                None
+                            }
+                            OllamaProbeStatus::Unreachable => {
+                                info!("Ollama not running, attempting to start...");
+                                if Self::try_start_ollama().await
+                                    && Self::probe_ollama_status(
+                                        &probe_client,
+                                        &config.ollama_url,
+                                        &config.local_model,
+                                    )
+                                    .await
+                                        == OllamaProbeStatus::Available
+                                {
+                                    Some(ActiveLocalBackend::Ollama)
+                                } else {
+                                    None
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -452,12 +499,51 @@ impl AiRouter {
         (scan.redacted_text, scan.map, hit_count, cfg.action)
     }
 
-    async fn probe_ollama(client: &Client, base_url: &str) -> bool {
+    async fn probe_ollama_status(
+        client: &Client,
+        base_url: &str,
+        local_model: &str,
+    ) -> OllamaProbeStatus {
         let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
-        match client.get(&url).send().await {
-            Ok(resp) => resp.status().is_success(),
-            Err(_) => false,
+        let resp = match client.get(&url).send().await {
+            Ok(r) => r,
+            Err(_) => return OllamaProbeStatus::Unreachable,
+        };
+        if !resp.status().is_success() {
+            return OllamaProbeStatus::Unreachable;
         }
+        let body = match resp.text().await {
+            Ok(b) => b,
+            Err(_) => return OllamaProbeStatus::Unreachable,
+        };
+        let parsed: OllamaTagsResponse = match serde_json::from_str(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!("Failed to parse Ollama /api/tags JSON: {}", e);
+                return OllamaProbeStatus::Unreachable;
+            }
+        };
+        let installed: Vec<&str> = parsed
+            .models
+            .iter()
+            .map(|m| m.name.trim())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if installed.is_empty() {
+            return OllamaProbeStatus::NoModels;
+        }
+        let configured = local_model.trim();
+        if !configured.is_empty()
+            && !installed
+                .iter()
+                .any(|m| ollama_model_matches(m, configured))
+        {
+            warn!(
+                "Configured local_model '{}' not found in Ollama installed models {:?}; local backend remains available via non-empty tags",
+                configured, installed
+            );
+        }
+        OllamaProbeStatus::Available
     }
 
     async fn probe_llama_cpp(client: &Client, base_url: &str) -> bool {
@@ -2858,6 +2944,36 @@ fn extract_llama_cpp_sse_delta(data: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OllamaProbeStatus {
+    Available,
+    NoModels,
+    Unreachable,
+}
+
+#[derive(Deserialize)]
+struct OllamaTagsResponse {
+    #[serde(default)]
+    models: Vec<OllamaTagEntry>,
+}
+
+#[derive(Deserialize)]
+struct OllamaTagEntry {
+    #[serde(default)]
+    name: String,
+}
+
+fn ollama_model_matches(installed: &str, configured: &str) -> bool {
+    let inst = installed.trim();
+    let conf = configured.trim();
+    if inst.is_empty() || conf.is_empty() {
+        return false;
+    }
+    inst == conf
+        || inst.strip_suffix(":latest") == Some(conf)
+        || conf.strip_suffix(":latest") == Some(inst)
+}
+
 // Request/Response types for Ollama
 #[derive(Serialize)]
 struct OllamaRequest {
@@ -5225,5 +5341,146 @@ mod tests {
         peer_handle.abort();
         cloud_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_empty_ollama_tags_treated_as_unavailable_and_falls_back_to_cloud() {
+        let (ollama_url, ollama_captured, ollama_handle) = spawn_recording_mock_server(|req| {
+            if req.path == "/api/tags" {
+                (200, "application/json", r#"{"models":[]}"#.to_string())
+            } else {
+                (
+                    404,
+                    "application/json",
+                    r#"{"error":"model not found"}"#.to_string(),
+                )
+            }
+        })
+        .await;
+
+        let (cloud_url, cloud_captured, cloud_handle) = spawn_recording_mock_server(|_req| {
+            let body = serde_json::json!({
+                "id": "cloud-fallback-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "cloud-fallback-ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let (mut cfg, dir) = cloud_test_config(format!("{cloud_url}/v1"), "gpt-4o");
+        cfg.local_backend = LocalBackend::Ollama;
+        cfg.ollama_url = ollama_url;
+        cfg.llama_cpp_url = closed_localhost_url().await;
+
+        let router = AiRouter::new(&cfg).await.unwrap();
+        assert!(
+            !router.is_local_available(),
+            "Ollama with {{\"models\":[]}} must report local as unavailable"
+        );
+        assert_eq!(router.active_local_backend(), None);
+
+        // `auto` proxy request must fall back cleanly to cloud instead of hitting Ollama and returning 502/404.
+        let outcome = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "test-client".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "auto".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                routing_query: "hi".to_string(),
+                estimated_prompt_tokens: 2,
+                max_tokens: 64,
+                ..Default::default()
+            })
+            .await;
+
+        match outcome {
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                status_code,
+                meta,
+                body,
+                ..
+            } => {
+                assert_eq!(status_code, 200);
+                assert_eq!(meta.tier, "cheap");
+                assert!(String::from_utf8_lossy(&body).contains("cloud-fallback-ok"));
+            }
+            other => panic!(
+                "expected cloud fallback Complete, got {:?}",
+                match other {
+                    crate::proxy::ProxyExecutionOutcome::ServiceError {
+                        status_code,
+                        message,
+                    } => {
+                        format!("ServiceError({status_code}: {message})")
+                    }
+                    _ => "other".to_string(),
+                }
+            ),
+        }
+
+        assert_eq!(cloud_captured.lock().await.len(), 1);
+        assert!(
+            ollama_captured
+                .lock()
+                .await
+                .iter()
+                .all(|r| r.path == "/api/tags"),
+            "must not dispatch inference requests to empty Ollama"
+        );
+
+        ollama_handle.abort();
+        cloud_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_non_empty_ollama_tags_and_local_enabled_false() {
+        let (ollama_url, _captured, ollama_handle) = spawn_recording_mock_server(|req| {
+            if req.path == "/api/tags" {
+                (
+                    200,
+                    "application/json",
+                    r#"{"models":[{"name":"qwen3:8b"}]}"#.to_string(),
+                )
+            } else {
+                (404, "application/json", "{}".to_string())
+            }
+        })
+        .await;
+
+        let mut cfg = offline_test_config(
+            LocalBackend::Ollama,
+            closed_localhost_url().await,
+            ollama_url,
+        );
+        cfg.local_model = "qwen3:8b".to_string();
+
+        let router_on = AiRouter::new(&cfg).await.unwrap();
+        assert!(router_on.is_local_available());
+        assert_eq!(router_on.active_local_backend(), Some("ollama"));
+
+        let dir = std::path::PathBuf::from(&cfg.context_path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        cfg.ai.local_enabled = false;
+        cfg.context_path = std::env::temp_dir()
+            .join(format!("mycel-test-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+        let router_off = AiRouter::new(&cfg).await.unwrap();
+        assert!(!router_off.is_local_available());
+        assert_eq!(router_off.active_local_backend(), None);
+
+        ollama_handle.abort();
+        let _ = std::fs::remove_dir_all(&cfg.context_path);
     }
 }
