@@ -1,8 +1,6 @@
-//! Mycel Runtime - Core daemon for Mycel OS
+//! Fylgia Runtime - Core daemon (`fylgia`, legacy `mycel-runtime`)
 //!
-//! The intelligent network beneath everything.
-//!
-//! This is the heart of Mycel OS, managing:
+//! AI agent governance, memory, and cost-routing sidecar, managing:
 //! - Local LLM inference
 //! - Cloud AI routing
 //! - Intent parsing and execution
@@ -81,7 +79,29 @@ async fn main() -> Result<()> {
 
     print_banner();
 
-    let config = MycelConfig::load(&args.config, args.dev)?;
+    let resolved_config_path = if !args.dev
+        && args.config == cli::DEFAULT_CONFIG_PATH
+        && !std::path::Path::new(&args.config).exists()
+    {
+        let mut fallback = None;
+        if let Some(home) = dirs::home_dir() {
+            let fylgia_cfg = home.join(".config/fylgia/config.toml");
+            let mycel_cfg = home.join(".config/mycel/config.toml");
+            if fylgia_cfg.exists() {
+                fallback = Some(fylgia_cfg.to_string_lossy().to_string());
+            } else if mycel_cfg.exists() {
+                fallback = Some(mycel_cfg.to_string_lossy().to_string());
+            }
+        }
+        if fallback.is_none() && std::path::Path::new("/etc/mycel/config.toml").exists() {
+            fallback = Some("/etc/mycel/config.toml".to_string());
+        }
+        fallback.unwrap_or_else(|| args.config.clone())
+    } else {
+        args.config.clone()
+    };
+
+    let config = MycelConfig::load(&resolved_config_path, args.dev)?;
 
     // Log config status
     tracing::info!(
@@ -1247,11 +1267,11 @@ async fn run_dev_cli(runtime: MycelRuntime) {
 
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    println!("mycel os");
+    println!("fylgia");
 
     let stdin = io::stdin();
     loop {
-        print!("mycel> ");
+        print!("fylgia> ");
         let _ = io::stdout().flush();
 
         let mut line = String::new();
