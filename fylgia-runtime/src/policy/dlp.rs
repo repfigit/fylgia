@@ -334,8 +334,10 @@ static AWS_KEY_RE: Lazy<Regex> =
 static SLACK_TOKEN_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"xox[bpars]-[0-9A-Za-z-]{16,}").expect("valid slack token regex"));
 
-static VENICE_KEY_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"venice_[A-Za-z0-9_-]{16,}").expect("valid venice key regex"));
+static VENICE_KEY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:VENICE_INFERENCE_KEY_|venice_)[A-Za-z0-9_-]{16,}")
+        .expect("valid venice key regex")
+});
 
 static BEARER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{16,})").expect("valid bearer regex")
@@ -585,7 +587,18 @@ impl DlpScanner {
             }
         }
         for m in VENICE_KEY_RE.find_iter(text) {
-            if is_boundary_before(text, m.start()) {
+            let matched = m.as_str();
+            let looks_like_key = if matched.starts_with("VENICE_INFERENCE_KEY_") {
+                true
+            } else {
+                // Avoid false-positives on lowercase snake_case tool names like
+                // `venice_background_remove` or `venice_image_multi_edit`.
+                let suffix = &matched["venice_".len()..];
+                suffix
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            };
+            if looks_like_key && is_boundary_before(text, m.start()) {
                 try_push(&mut accepted, SecretKind::VeniceKey, m.start(), m.end());
             }
         }
