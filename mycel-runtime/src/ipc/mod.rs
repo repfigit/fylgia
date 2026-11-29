@@ -827,8 +827,7 @@ async fn process_request_with_ownership(
         IpcRequest::ExecuteCode { code } => {
             // Reject internal/legacy magic prefixes in ExecuteCode so clients
             // cannot spoof privileged confirmation or dispatch paths.
-            if code.starts_with("#!wine\n")
-                || code.starts_with("#!defcmd\n")
+            if code.starts_with("#!defcmd\n")
                 || code.starts_with("#!exec\n")
                 || code.starts_with("#!exec ")
             {
@@ -956,17 +955,6 @@ async fn process_request_with_ownership(
                                     },
                                 }
                             }
-                            #[cfg(feature = "wine")]
-                            crate::policy::PendingAction::RunWindowsApp {
-                                app_name,
-                                exe_path,
-                                args,
-                            } => wine_result_to_ipc(
-                                runtime
-                                    .wine_service
-                                    .run_windows_app(&app_name, &exe_path, &args)
-                                    .await,
-                            ),
                         }
                     }
                 }
@@ -1122,99 +1110,6 @@ async fn process_request_with_ownership(
         IpcRequest::SharePattern { .. } => IpcResponse::Error {
             message: "Collective feature is not enabled in this build (compile with --features collective)".to_string(),
         },
-        #[cfg(feature = "wine")]
-        IpcRequest::WineStatus => {
-            let status = runtime.wine_service.status().await;
-            IpcResponse::WineStatus {
-                enabled: status.enabled,
-                available: status.available,
-                wine_binary: status.wine_binary,
-                resolved_binary: status.resolved_binary,
-                wine_version: status.wine_version,
-                prefix_root: status.prefix_root,
-                sandbox_with_bwrap: status.sandbox_with_bwrap,
-                allow_network: status.allow_network,
-                prefixes: status.prefixes,
-                install_guidance: status.install_guidance,
-            }
-        }
-        #[cfg(not(feature = "wine"))]
-        IpcRequest::WineStatus => IpcResponse::Error {
-            message: "Wine feature is not enabled in this build (compile with --features wine)".to_string(),
-        },
-        #[cfg(feature = "wine")]
-        IpcRequest::RunWindowsApp {
-            app_name,
-            exe_path,
-            args,
-        } => {
-            if !runtime.wine_service.is_enabled() {
-                return IpcResponse::Error {
-                    message: "Wine subsystem is disabled; set [wine] enabled = true in config.toml to run Windows applications.".to_string(),
-                };
-            }
-            if let Err(e) = crate::wine::WineService::sanitize_app_name(app_name) {
-                return IpcResponse::Error {
-                    message: e.to_string(),
-                };
-            }
-            if let Err(e) = crate::wine::WineService::validate_exe_path(exe_path) {
-                return IpcResponse::Error {
-                    message: e.to_string(),
-                };
-            }
-
-            let command_display = if args.is_empty() {
-                format!("wine {}", exe_path)
-            } else {
-                format!("wine {} {}", exe_path, args.join(" "))
-            };
-            use crate::policy::ActionPolicy;
-            let reason = match runtime.policy_evaluator.evaluate_code(&command_display) {
-                ActionPolicy::Deny { reason } => {
-                    return IpcResponse::Error {
-                        message: format!("denied by policy: {}", reason),
-                    };
-                }
-                ActionPolicy::RequiresConfirmation { message, .. } => message,
-                // Wine execution ALWAYS requires explicit user confirmation (never auto-Allow).
-                ActionPolicy::Allow => {
-                    format!("Confirm running Windows app '{}' via Wine", app_name)
-                }
-            };
-
-            let pending = runtime
-                .confirmations
-                .insert_action(
-                    session_id,
-                    crate::policy::PendingAction::RunWindowsApp {
-                        app_name: app_name.clone(),
-                        exe_path: exe_path.clone(),
-                        args: args.clone(),
-                    },
-                    &reason,
-                )
-                .await;
-            let _ =
-                runtime
-                    .event_bus
-                    .send(crate::events::SystemEvent::ConfirmationRequired {
-                        id: pending.id.clone(),
-                        session_id: session_id.clone(),
-                        command: command_display.clone(),
-                        reason: reason.clone(),
-                    });
-            IpcResponse::ConfirmationRequired {
-                id: pending.id,
-                action: pending.action,
-                code: command_display,
-                reason,
-            }
-        }
-        #[cfg(not(feature = "wine"))]
-        IpcRequest::RunWindowsApp { .. } => IpcResponse::Error {
-            message: "Wine feature is not enabled in this build (compile with --features wine)".to_string(),
-        },
         IpcRequest::SpendReport => {
             let report = runtime.ai_router.spend_report();
             let pending_approvals = runtime.ai_router.spend_approvals().list_pending().await;
@@ -1238,26 +1133,6 @@ async fn process_request_with_ownership(
             }
         }
         IpcRequest::Ping => IpcResponse::Pong,
-    }
-}
-
-#[cfg(feature = "wine")]
-fn wine_result_to_ipc(res: Result<crate::wine::WineRunResult>) -> IpcResponse {
-    match res {
-        Ok(r) => IpcResponse::WineResult {
-            app_name: r.app_name,
-            exe_path: r.exe_path,
-            prefix_path: r.prefix_path,
-            sandboxed: r.sandboxed,
-            exit_code: r.exit_code,
-            timed_out: r.timed_out,
-            stdout: r.stdout,
-            stderr: r.stderr,
-            success: r.success,
-        },
-        Err(e) => IpcResponse::Error {
-            message: e.to_string(),
-        },
     }
 }
 
@@ -1346,15 +1221,6 @@ pub enum IpcRequest {
         description: String,
         #[serde(default = "default_pattern_category")]
         category: String,
-    },
-    /// Get Wine compatibility subsystem status
-    WineStatus,
-    /// Run a Windows executable inside an isolated Wine prefix
-    RunWindowsApp {
-        app_name: String,
-        exe_path: String,
-        #[serde(default)]
-        args: Vec<String>,
     },
     /// Get structured spend report and pending spend approvals
     SpendReport,
@@ -1470,31 +1336,6 @@ pub enum IpcResponse {
     #[cfg(feature = "collective")]
     PatternShared {
         pattern: crate::collective::patterns::CollectivePatternRecord,
-    },
-    /// Wine compatibility subsystem status
-    WineStatus {
-        enabled: bool,
-        available: bool,
-        wine_binary: String,
-        resolved_binary: Option<String>,
-        wine_version: Option<String>,
-        prefix_root: String,
-        sandbox_with_bwrap: bool,
-        allow_network: bool,
-        prefixes: Vec<String>,
-        install_guidance: Option<String>,
-    },
-    /// Result of running a Windows application via Wine
-    WineResult {
-        app_name: String,
-        exe_path: String,
-        prefix_path: String,
-        sandboxed: bool,
-        exit_code: Option<i32>,
-        timed_out: bool,
-        stdout: String,
-        stderr: String,
-        success: bool,
     },
     /// Error response
     Error { message: String },
@@ -1840,8 +1681,6 @@ mod tests {
         let collective_service = crate::collective::CollectiveService::new(&config, false)
             .await
             .unwrap();
-        #[cfg(feature = "wine")]
-        let wine_service = crate::wine::WineService::new(&config);
 
         crate::MycelRuntime {
             config,
@@ -1857,8 +1696,6 @@ mod tests {
             command_registry,
             #[cfg(feature = "collective")]
             collective_service,
-            #[cfg(feature = "wine")]
-            wine_service,
             event_bus,
         }
     }
@@ -2916,124 +2753,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(feature = "wine")]
-    #[tokio::test]
-    async fn test_ipc_wine_disabled_and_validation() {
-        let dir =
-            std::env::temp_dir().join(format!("mycel-ipc-wine-test-{}", uuid::Uuid::new_v4()));
-        let mut runtime = build_test_runtime(&dir).await;
-        let mut session = "wine-test".to_string();
-
-        // 1. Disabled by default: WineStatus reports !enabled, RunWindowsApp refused cleanly.
-        match process_request(&IpcRequest::WineStatus, &runtime, &mut session).await {
-            IpcResponse::WineStatus {
-                enabled,
-                sandbox_with_bwrap,
-                allow_network,
-                ..
-            } => {
-                assert!(!enabled);
-                assert!(sandbox_with_bwrap);
-                assert!(!allow_network);
-            }
-            other => panic!("expected WineStatus, got {other:?}"),
-        }
-
-        match process_request(
-            &IpcRequest::RunWindowsApp {
-                app_name: "notepad".to_string(),
-                exe_path: "/tmp/notepad.exe".to_string(),
-                args: vec![],
-            },
-            &runtime,
-            &mut session,
-        )
-        .await
-        {
-            IpcResponse::Error { message } => {
-                assert!(
-                    message.to_lowercase().contains("disabled"),
-                    "expected disabled error, got: {message}"
-                );
-            }
-            other => panic!("expected Error when wine disabled, got {other:?}"),
-        }
-
-        // 2. Enabled: path traversal in app_name or exe_path is rejected.
-        runtime.config.wine.enabled = true;
-        runtime.wine_service = crate::wine::WineService::new(&runtime.config);
-
-        match process_request(
-            &IpcRequest::RunWindowsApp {
-                app_name: "../escape".to_string(),
-                exe_path: "/tmp/app.exe".to_string(),
-                args: vec![],
-            },
-            &runtime,
-            &mut session,
-        )
-        .await
-        {
-            IpcResponse::Error { message } => {
-                assert!(!message.is_empty());
-            }
-            other => panic!("expected Error for invalid app_name, got {other:?}"),
-        }
-
-        match process_request(
-            &IpcRequest::RunWindowsApp {
-                app_name: "goodapp".to_string(),
-                exe_path: "../evil.exe".to_string(),
-                args: vec![],
-            },
-            &runtime,
-            &mut session,
-        )
-        .await
-        {
-            IpcResponse::Error { message } => {
-                assert!(!message.is_empty());
-            }
-            other => panic!("expected Error for path traversal exe_path, got {other:?}"),
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(feature = "wine")]
-    #[tokio::test]
-    async fn test_run_windows_app_always_requires_confirmation() {
-        let dir =
-            std::env::temp_dir().join(format!("mycel-ipc-wine-confirm-{}", uuid::Uuid::new_v4()));
-        let mut runtime = build_test_runtime(&dir).await;
-        runtime.config.wine.enabled = true;
-        runtime.wine_service = crate::wine::WineService::new(&runtime.config);
-        let exe_path = dir.join("notepad.exe");
-        std::fs::write(&exe_path, b"MZ").unwrap();
-        let mut session = "wine-confirm-sess".to_string();
-
-        // Even with safe exe_path/args, RunWindowsApp must NEVER auto-Allow.
-        match process_request(
-            &IpcRequest::RunWindowsApp {
-                app_name: "notepad".to_string(),
-                exe_path: exe_path.to_string_lossy().to_string(),
-                args: vec!["readme.txt".to_string()],
-            },
-            &runtime,
-            &mut session,
-        )
-        .await
-        {
-            IpcResponse::ConfirmationRequired { id, action, .. } => {
-                assert!(!id.is_empty());
-                assert_eq!(action, "run_windows_app");
-            }
-            other => panic!("expected ConfirmationRequired for RunWindowsApp, got {other:?}"),
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[tokio::test]
     async fn test_ipc_server_creates_0700_parent_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -3063,7 +2782,7 @@ mod tests {
         let runtime = build_test_runtime(&dir).await;
         let mut session = "magic-sess".to_string();
 
-        for bad in ["#!wine\n{\"app\":\"x\"}", "#!defcmd\n{}", "#!exec\necho hi"] {
+        for bad in ["#!defcmd\n{}", "#!exec\necho hi"] {
             match process_request(
                 &IpcRequest::ExecuteCode {
                     code: bad.to_string(),

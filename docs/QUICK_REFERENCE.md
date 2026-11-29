@@ -7,13 +7,14 @@
 cd mycel-runtime && cargo build --release && cd ..
 
 # 2. Run in dev daemon mode (auto-creates /tmp/mycel-dev.sock + 0600 /tmp/mycel-dev.token)
-./mycel-runtime/target/release/mycel-runtime --dev --daemon --config config/config.toml
+./mycel-runtime/target/release/mycel-runtime serve --dev --daemon --config config/config.toml
 
-# 3. Talk to it via CLI (token is auto-discovered)
-python3 tools/mycel-cli.py status
-python3 tools/mycel-cli.py providers
-python3 tools/mycel-cli.py report
-python3 tools/mycel-cli.py chat
+# 3. Talk to it via the built-in Rust CLI (token is auto-discovered, zero Python required)
+./mycel-runtime/target/release/mycel-runtime status
+./mycel-runtime/target/release/mycel-runtime providers
+./mycel-runtime/target/release/mycel-runtime report
+./mycel-runtime/target/release/mycel-runtime memory search "query"
+./mycel-runtime/target/release/mycel-runtime chat
 ```
 
 ---
@@ -81,24 +82,33 @@ python3 tools/mycel-cli.py mesh pair <id>    # add a trusted peer directly
 python3 tools/mycel-cli.py mesh sync         # trigger catch-up sync
 ```
 
+### Memory Gateway, Service & Policy CLI (`mycel-runtime`)
+```bash
+mycel-runtime memory add "note" --scope project:mycel-os --tags arch
+mycel-runtime memory search "note" [--scope ...] [--limit 5] [--json]
+mycel-runtime memory list|get <id>|forget <id>|stats [--json]
+mycel-runtime mcp-server [--store <path>]                              # local stdio MCP memory gateway
+mycel-runtime service install|uninstall|status [--manager auto|systemd|runit|launchd|windows] [--dry-run]
+mycel-runtime policy verify <bundle.json> --key <hex_or_file> [--json] # verify signed org policy bundle
+```
+
 ### Optional Features (`--all-features`)
 ```bash
-python3 tools/mycel-cli.py collective status|patterns|share
-python3 tools/mycel-cli.py wine status
-python3 tools/mycel-cli.py wine run <app> <path/to/app.exe> [args...]
+mycel-runtime collective status|patterns|share
 ```
 
 ---
 
 ## Loopback Proxy HTTP Reference (`127.0.0.1:11435`)
 
-- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions` (JSON and SSE `stream: true`)
+- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` (Anthropic) — JSON and SSE streaming, `Transfer-Encoding: chunked`, configurable `max_body_bytes` (default 16 MiB)
 - **Virtual model aliases:** `auto` / `mycel/auto`, `mycel/local`, `mycel/cheap`, `mycel/frontier`
 - **Response headers:**
-  - `X-Mycel-Tier`: `local` | `cheap` | `frontier`
+  - `X-Mycel-Tier`: `local` | `peer_local` | `cheap` | `frontier`
   - `X-Mycel-Budget-State`: `normal` | `conserve` | `over_target`
   - `X-Mycel-Spend-Today-Usd`: settled + in-flight USD today
   - `X-Mycel-Downshifted`: `true` | `false`
+  - `X-Mycel-Dlp-Hits`: count of structured DLP detections/redactions (when > 0)
 - **Governance status codes (fail-fast, never `429`):**
   - `401` — missing/invalid proxy client bearer key
   - `402` — `approval_required`, `runaway_paused`, or `budget_exceeded` (includes `approval_id` and `mycel approve-spend <id>`)
@@ -130,8 +140,8 @@ cd mycel-runtime
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-features --all-targets -- -D warnings
-cargo test                    # 261 tests (default slim build)
-cargo test --all-features     # 286 tests (includes wine + collective)
+cargo test                    # 353 tests (default slim build)
+cargo test --all-features     # 368 tests (includes collective)
 
 # mycel-shell (standalone GUI client)
 cd ../mycel-shell

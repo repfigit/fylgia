@@ -6,6 +6,18 @@
 
 #![allow(dead_code)]
 
+pub mod bundle;
+pub mod dlp;
+#[allow(unused_imports)]
+pub use bundle::{
+    apply_org_policy_floor, load_and_apply_org_policy, resolve_key_bytes, sign_bundle,
+    verify_bundle, ClampedField, OrgPolicyBundle, PolicyFloorReport, SignedPolicyBundle,
+};
+#[allow(unused_imports)]
+pub use dlp::{
+    DlpAction, DlpConfig, DlpHit, DlpRedactionMap, DlpScanResult, DlpScanner, SecretKind,
+};
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,12 +46,6 @@ pub enum PendingAction {
     DefineCommand {
         def: crate::commands::PendingCommandDef,
     },
-    #[cfg(feature = "wine")]
-    RunWindowsApp {
-        app_name: String,
-        exe_path: String,
-        args: Vec<String>,
-    },
 }
 
 impl PendingAction {
@@ -47,8 +53,6 @@ impl PendingAction {
         match self {
             PendingAction::ExecuteCode { .. } => "execute_code",
             PendingAction::DefineCommand { .. } => "define_command",
-            #[cfg(feature = "wine")]
-            PendingAction::RunWindowsApp { .. } => "run_windows_app",
         }
     }
 
@@ -56,14 +60,6 @@ impl PendingAction {
         match self {
             PendingAction::ExecuteCode { code } => code.clone(),
             PendingAction::DefineCommand { def } => format!("save command '{}'", def.name),
-            #[cfg(feature = "wine")]
-            PendingAction::RunWindowsApp { exe_path, args, .. } => {
-                if args.is_empty() {
-                    format!("wine {}", exe_path)
-                } else {
-                    format!("wine {} {}", exe_path, args.join(" "))
-                }
-            }
         }
     }
 }

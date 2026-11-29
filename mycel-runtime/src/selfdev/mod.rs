@@ -382,16 +382,17 @@ mod tests {
     #[tokio::test]
     async fn test_sensitive_redacted() {
         let svc = SelfDevService::in_memory(enabled_config());
+        let secret = "sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx";
         let l = Limitation {
             kind: LimitationKind::Other,
-            summary: "my password is hunter2".to_string(),
+            summary: format!("failed using {secret}"),
             detail: "x".to_string(),
             suggestion: None,
         };
         let (title, body) = svc.render_issue(&l);
         assert!(body.contains("redacted"), "body: {}", body);
-        assert!(!body.contains("hunter2"), "leaked PII: {}", body);
-        assert!(!title.contains("hunter2"));
+        assert!(!body.contains(secret), "leaked secret: {}", body);
+        assert!(!title.contains(secret));
     }
 
     #[tokio::test]

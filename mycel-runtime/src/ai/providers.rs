@@ -942,6 +942,143 @@ impl ProviderRegistry {
         Ok(Box::pin(chunk_stream))
     }
 
+    /// Return the configured wire protocol for a provider ID, if known.
+    pub fn provider_api(&self, provider_id: &str) -> Option<ProviderApi> {
+        self.providers.get(provider_id).map(|p| p.api)
+    }
+
+    /// Whether a provider is configured and ready for inference.
+    pub fn is_provider_configured(&self, provider_id: &str) -> bool {
+        self.providers
+            .get(provider_id)
+            .is_some_and(|p| p.configured)
+    }
+
+    /// Whether the provider natively accepts OpenAI `/v1/responses` payloads.
+    pub fn supports_responses_api(&self, provider_id: &str) -> bool {
+        self.providers.get(provider_id).is_some_and(|p| {
+            p.api == ProviderApi::OpenAiResponses || p.id == "openai" || p.id == "azure"
+        })
+    }
+
+    /// Send a pre-built JSON request body to the selected provider using the
+    /// specified wire protocol (or the provider's default protocol), injecting
+    /// provider auth and forwarding safe passthrough headers (such as
+    /// `anthropic-version` and `anthropic-beta`).
+    pub async fn send_raw_json(
+        &self,
+        client: &Client,
+        provider_id: &str,
+        api_override: Option<ProviderApi>,
+        model: &str,
+        body_bytes: Vec<u8>,
+        passthrough_headers: &HashMap<String, String>,
+    ) -> Result<reqwest::Response> {
+        let provider = self.get_configured_provider(provider_id)?;
+        let api = api_override.unwrap_or(provider.api);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        for (k, v) in &provider.extra_headers {
+            let name = HeaderName::from_bytes(k.as_bytes()).with_context(|| {
+                format!("Invalid header name '{}' on provider '{}'", k, provider.id)
+            })?;
+            let val = HeaderValue::from_str(v).with_context(|| {
+                format!(
+                    "Invalid header value for '{}' on provider '{}'",
+                    k, provider.id
+                )
+            })?;
+            headers.insert(name, val);
+        }
+
+        // Forward safe protocol/cache headers without ever leaking client proxy credentials.
+        for (k, v) in passthrough_headers {
+            let lower = k.trim().to_ascii_lowercase();
+            let allowed = matches!(
+                lower.as_str(),
+                "anthropic-version" | "anthropic-beta" | "openai-beta"
+            );
+            if !allowed {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(lower.as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+
+        if api == ProviderApi::AnthropicMessages && !headers.contains_key("anthropic-version") {
+            headers.insert(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static(ANTHROPIC_API_VERSION),
+            );
+        }
+
+        let base = provider.base_url.trim_end_matches('/');
+        let url = match api {
+            ProviderApi::OpenAiCompletions => {
+                if let Some(azure) = &provider.azure {
+                    let deployment = azure
+                        .deployment_map
+                        .get(model)
+                        .map(String::as_str)
+                        .unwrap_or(model);
+                    if base.contains("/deployments/") {
+                        format!(
+                            "{}/chat/completions?api-version={}",
+                            base, azure.api_version
+                        )
+                    } else {
+                        format!(
+                            "{}/deployments/{}/chat/completions?api-version={}",
+                            base, deployment, azure.api_version
+                        )
+                    }
+                } else {
+                    format!("{}/chat/completions", base)
+                }
+            }
+            ProviderApi::OpenAiResponses => format!("{}/responses", base),
+            ProviderApi::AnthropicMessages => {
+                if base.ends_with("/v1") {
+                    format!("{}/messages", base)
+                } else {
+                    format!("{}/v1/messages", base)
+                }
+            }
+            ProviderApi::GoogleGenerativeAi => {
+                bail!("send_raw_json does not support GoogleGenerativeAi raw passthrough")
+            }
+            ProviderApi::BedrockConverse => {
+                bail!("send_raw_json does not support BedrockConverse raw passthrough")
+            }
+        };
+
+        apply_auth_headers(provider, "POST", &url, &body_bytes, &mut headers)?;
+
+        debug!(
+            provider = %provider.id,
+            api = %api.as_str(),
+            model = %model,
+            "Sending raw proxy passthrough request"
+        );
+
+        client
+            .post(&url)
+            .headers(headers)
+            .body(body_bytes)
+            .send()
+            .await
+            .with_context(|| format!("Failed to reach provider '{}'", provider.id))
+    }
+
     fn get_configured_provider(&self, provider_id: &str) -> Result<&ResolvedProvider> {
         let provider = self
             .providers

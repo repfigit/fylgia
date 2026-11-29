@@ -25,7 +25,7 @@ This guide covers installing `mycel-runtime`, configuring local and cloud infere
 git clone https://github.com/repfigit/mycel-os.git
 cd mycel-os/mycel-runtime
 
-# Build the default slim sidecar (excludes experimental wine/collective features)
+# Build the default slim sidecar (excludes experimental collective feature)
 cargo build --release
 
 # Verify unit & sandbox tests
@@ -248,4 +248,4 @@ Pass `deploy/cloud-init.yaml` as user-data when creating a Debian/Ubuntu VM on H
   ./scripts/build-iso.sh desktop   # adds Smithay mycel-compositor + mycel-shell
   python3 scripts/smoke-test-iso.py
   ```
-- **Wine & Collective (`--all-features`):** Compile with `cargo build --release --all-features` and explicitly enable `[wine] enabled = true` or `[collective] enabled = true` in `config.toml`.
+- **Collective (`--all-features`):** Compile with `cargo build --release --all-features` and explicitly enable `[collective] enabled = true` in `config.toml`.

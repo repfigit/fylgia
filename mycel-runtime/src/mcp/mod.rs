@@ -13,6 +13,7 @@
 
 pub mod client;
 pub mod evolution;
+pub mod gateway;
 pub mod protocol;
 pub mod tool_parser;
 
@@ -27,6 +28,7 @@ use tracing::{debug, info, warn};
 
 pub use client::{McpServer, ServerHealth, ServerState};
 pub use evolution::McpEvolver;
+pub use gateway::McpGateway;
 pub use protocol::McpTool;
 pub use tool_parser::{format_tool_result, format_tools_for_prompt, parse_tool_calls, ToolCall};
 

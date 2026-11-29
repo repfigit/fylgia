@@ -67,7 +67,6 @@ tokio-util = { version = "0.7.18", features = ["codec"] }
 default = ["ollama"]
 ollama = []
 llama-cpp = []
-wine = []
 collective = []
 
 [profile.release]

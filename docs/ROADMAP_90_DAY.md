@@ -1,32 +1,70 @@
-# Mycel 90-Day Roadmap (Dev + GTM)
+# Mycel Sidecar — Development Plan & Roadmap
 
-This roadmap captures the locked 90-day engineering and go-to-market plan for Mycel as a **distro-agnostic Linux AI agent governance & cost-routing sidecar**.
+This roadmap captures the locked engineering and go-to-market plan for Mycel as a **distro-agnostic AI agent governance, memory, and cost-routing sidecar** (`mycel-runtime`).
 
 ## 3-Layer Spend Governance Model
 
 Mycel enforces deterministic cost control before any cloud or paid LLM request leaves the host:
 
-1. **Per-Request Cap**: Hard maximum spend allowed on a single inference request; requests exceeding the cap are blocked or downgraded to a cheaper/local tier.
+1. **Per-Request Cap**: Hard maximum spend allowed on a single inference request; requests exceeding the cap trigger confirmation or downgrade to a cheaper/local tier.
 2. **Daily Soft & Hard Budget**:
    - **Soft Budget**: Emits structured warnings and prefers local/cheap tiers (`Local -> Cheap -> Frontier`).
    - **Hard Budget**: Blocks further paid cloud calls for the remainder of the UTC day unless explicitly overridden.
 3. **Monthly Ceiling**: Absolute monthly spend limit across all configured providers; once reached, Mycel fails closed to local inference only.
 
-## 90-Day Execution Gates
+---
 
-### Day 30 — Trust Boundary & Governance Hardening
-- **Security & Isolation**: Bubblewrap (`bwrap`) sandbox enforcement, `0700` `$XDG_RUNTIME_DIR/mycel/runtime.sock` parent directory, explicit structured policy confirmations for dangerous actions, and removal of stale/duplicate tooling.
-- **Quarantine**: Isolate experimental subsystems (`--features wine`, `--features collective`, compositor/shell) behind compile-time feature flags, off by default.
-- **Spend Governance**: Ship 3-layer spend governance (per-request cap, daily soft/hard budget, monthly ceiling) with tiered `Local -> Cheap -> Frontier` routing.
-- **CI Gate**: Enforce `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-features --all-targets -- -D warnings`, `cargo test --verbose`, and `cargo test --all-features --verbose`.
+## Phased Execution Roadmap
 
-### Day 60 — Distro-Agnostic Packaging & Developer Adoption
-- **Packaging**: Ship reproducible Linux packages/binaries (musl static binary, `.deb`, `.rpm`, Arch/Void packages) for the `mycel-runtime` sidecar.
-- **Provider & Routing DX**: Streamlined setup for 45+ LLM providers, Venice.ai, and native `llama-cpp` / Ollama local backends with clear cost-attribution telemetry.
-- **Sync**: Transport-agnostic personal device sync (Tailscale/LAN direct TCP default; opt-in kernel WireGuard + STUN + zero-knowledge relay).
-- **GTM**: Developer preview launch targeting Linux AI agent builders needing local-first cost routing and `bwrap` execution governance.
+### Phase 1 — Agent-Grade Proxy Fidelity & Single-Binary CLI (Weeks 1–3, P0 Gate)
+*Goal: Any major coding harness (Pi, Claude Code, OpenCode, Cline, Goose, Hermes) can route real multi-turn agentic sessions through a single `mycel` binary with zero Python dependency.*
 
-### Day 90 — Production Sidecar & Reference Appliance
-- **Production Readiness**: Stable IPC protocol, audited threat model, and documented operator runbooks for teams running `mycel-runtime` as a systemd/runit user service.
-- **Reference Appliance**: Optional offline-capable Void Linux (musl) ISO reference appliance maintained as a showcase, not a prerequisite.
-- **GTM**: General availability of Mycel v1.0 sidecar with team-ready spend governance policies and verified multi-distro install paths.
+- **1.1 Full-Fidelity Multi-Protocol Proxy (`mycel-runtime/src/proxy/`)**
+  - Lossless OpenAI `/v1/chat/completions` & `/v1/responses` passthrough (`tools`, `tool_calls`, `tool_call_id`, multimodal parts, streaming tool deltas).
+  - Native Anthropic `/v1/messages` ingress (for Claude Code & Anthropic SDKs).
+  - Chunked transfer-encoding support and configurable body cap (raised from 1 MiB to 16–32 MiB).
+  - Preserve upstream provider prompt-cache headers/fields (`cache_control`) and account for `cache_read_input_tokens` in spend tracking.
+- **1.2 Single-Binary Rust CLI**
+  - Fold `tools/mycel-cli.py` subcommands into `mycel` (`serve`, `status`, `report`, `approve-spend`, `providers`, `mesh`, `init --harness <name>`, `chat`).
+  - Eliminate the Python 3.10+ runtime prerequisite.
+- **CI Gate**: `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-features --all-targets -- -D warnings`, `cargo test`, `cargo test --all-features`.
+
+### Phase 2 — Outbound DLP, Credential Brokering & Durable Audit (Weeks 4–6)
+*Goal: Turn Mycel from a cost router into a production trust boundary.*
+
+- **2.1 Structured Outbound DLP**: Replace binary `is_sensitive()` substring matching with regex + entropy secret detectors (API keys, PEM blocks, JWTs, `.env` values) and per-client policy (`redact` with reversible per-request placeholders `<<MYCEL_SEC_N>>`, `local_only`, or `block`).
+- **2.2 Host-Side Credential Brokering**: Harnesses authenticate with a local scoped bearer token; Mycel injects real provider API keys at the proxy edge so agents and sandboxes never hold raw secrets.
+- **2.3 Durable Audit Ledger, Monthly Ceilings & Telemetry**: Monthly + per-client spend ceilings in `SpendTracker`, append-only redacted JSONL audit log, and optional OpenTelemetry (OTLP) / Prometheus export.
+
+### Phase 3 — Governed Local MCP Gateway & Memory Service (Weeks 7–9)
+*Goal: One shared, governed memory + sandboxed execution layer across all harnesses.*
+
+- **3.1 Local-First `MemoryService`**: SQLite + FTS5 (+ optional local embeddings via Ollama/`llama-server`), scoped by project/workspace/global, with DLP secret redaction on write and E2E-encrypted device sync via `sync/`.
+- **3.2 Local MCP Server + CLI Parity**: Expose `MemoryService` and governed `bwrap` execution over local MCP (stdio / Unix socket / streamable HTTP), paired with matching `mycel memory search|add|get|list|forget|stats [--json]` CLI subcommands. Strictly explicit/MCP-driven (never silently mutate proxied prompts).
+- **3.3 Cross-Agent Communication Layering (Agent Bus + Optional ACP & Herdr Adapters)**:
+  - **Core primitive (MCP/IPC):** Lightweight local **Agent Bus & Blackboard** (`agent_register`, `agent_list`, `agent_send`, `agent_read`, advisory `workspace_lock`) with automatic DLP redaction, spend attribution, and audit logging.
+  - **Optional ACP adapter:** Local Agent Client Protocol (JSON-RPC) router so one harness can delegate bounded subtasks to another ACP-capable agent under Mycel's spend and policy guardrails.
+  - **Optional Herdr adapter (`HERDR_ENV=1`):** Discover sibling workspace panes/agents via `HERDR_SOCKET_PATH` and push native Herdr notifications for spend/execution approvals without duplicating terminal management.
+
+### Phase 4 — Cross-OS Native Distribution & Pluggable Sandboxes (Weeks 10–12)
+*Goal: Native-speed, one-command install on Linux, macOS, and Windows.*
+
+- **4.1 Pluggable `SandboxBackend` Trait**: Linux `bwrap` (default), macOS Seatbelt (`sandbox-exec`), Windows Restricted Token + Job Objects (or WSL2 `bwrap`), plus optional rootless Podman/Docker exec-driver hook.
+- **4.2 Native Service Management & Packaging**: `mycel service install|uninstall|status` (`systemd --user`/`runit`, `launchd`, Windows User Service) and automated CI releases (`cargo-dist`: static musl tarballs, `.deb`, `.rpm`, AUR, Void `xbps`, Homebrew tap, `winget`/`scoop`, optional Docker image).
+- **4.3 Multi-Harness Coordination & Optional Peer-GPU Tier**: Local-GPU priority queue + advisory workspace locks, and optional `PeerLocal` tier routing to trusted Tailscale/WireGuard GPU hosts or `mesh-llm` (`localhost:9337/v1`).
+
+### Phase 5 — Corporate / Team Control Plane (Post-v1.0)
+*Goal: Central governance for multi-user organizations without sacrificing local speed.*
+
+- **Signed Policy Bundles**: Org-wide floors (approved models, DLP rules, spend ceilings) pushed/pulled via MDM/GitOps/control plane; local users can tighten limits, never loosen org ceilings.
+- **Central Upstream Mycel Gateway**: Per-user sidecars authenticate via OIDC/mTLS to a VPC gateway holding enterprise API keys, aggregating team billing and SIEM/OTel audit trails.
+
+---
+
+## Explicit Non-Goals
+
+- Embedded GGUF / distributed layer-split inference engine (leave to Ollama / `llama-server` / `mesh-llm`).
+- Silent proxy-level prompt injection / RAG (breaks provider prompt caching).
+- Approximate semantic response caching (causes stale code edits).
+- Raw `/var/run/docker.sock` access or another agent loop/orchestrator inside `mycel-runtime`.
+- Windows `.exe` / Wine compatibility (removed) and speculative blockchain/tokenomics expansion (`collective` remains quarantined).

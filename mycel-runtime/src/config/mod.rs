@@ -243,6 +243,43 @@ fn default_log_max_files() -> u32 {
     5
 }
 
+/// Governance and organization policy floor configuration (`[policy]` section).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrgPolicyConfig {
+    /// Optional path to a signed org policy bundle JSON file.
+    pub bundle_path: Option<String>,
+    /// Optional hex key or path to key file for verifying the org policy bundle.
+    pub key_path: Option<String>,
+    /// Monthly cloud spend ceiling in USD (0.0 = unlimited).
+    pub monthly_budget_usd: f64,
+    /// Single-call cloud spend ceiling in USD (0.0 = unlimited).
+    pub max_single_call_usd: f64,
+    /// Optional allowlist of cloud provider IDs (`None` = unrestricted).
+    pub allowed_providers: Option<Vec<String>>,
+    /// Model IDs explicitly denied by local or organization policy.
+    pub denied_models: Vec<String>,
+    /// Commands explicitly denied by local or organization policy.
+    pub denied_commands: Vec<String>,
+    /// Organization ID of the applied org policy bundle, if any.
+    pub active_org_id: Option<String>,
+}
+
+impl Default for OrgPolicyConfig {
+    fn default() -> Self {
+        Self {
+            bundle_path: None,
+            key_path: None,
+            monthly_budget_usd: 0.0,
+            max_single_call_usd: 0.0,
+            allowed_providers: None,
+            denied_models: Vec::new(),
+            denied_commands: Vec::new(),
+            active_org_id: None,
+        }
+    }
+}
+
 /// Lightweight placeholder for `[collective]` when compiled without the `collective` feature.
 #[cfg(not(feature = "collective"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,33 +317,6 @@ impl Default for CollectiveConfig {
             bittensor_subnet: 0,
             share_patterns: false,
             differential_privacy_epsilon: 1.0,
-        }
-    }
-}
-
-/// Lightweight placeholder for `[wine]` when compiled without the `wine` feature.
-#[cfg(not(feature = "wine"))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WineConfig {
-    pub enabled: bool,
-    pub wine_binary: String,
-    pub prefix_root: Option<String>,
-    pub sandbox_with_bwrap: bool,
-    pub allow_network: bool,
-    pub timeout_secs: u64,
-}
-
-#[cfg(not(feature = "wine"))]
-impl Default for WineConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            wine_binary: "wine".to_string(),
-            prefix_root: None,
-            sandbox_with_bwrap: true,
-            allow_network: false,
-            timeout_secs: 60,
         }
     }
 }
@@ -421,16 +431,6 @@ pub struct MycelConfig {
     #[serde(default)]
     pub collective: CollectiveConfig,
 
-    /// Windows application compatibility via Wine
-    #[cfg(feature = "wine")]
-    #[serde(default)]
-    pub wine: crate::wine::WineConfig,
-
-    /// Windows application compatibility via Wine (placeholder when `wine` feature is disabled)
-    #[cfg(not(feature = "wine"))]
-    #[serde(default)]
-    pub wine: WineConfig,
-
     /// System identity and directory paths (`[system]` section)
     #[serde(default)]
     pub system: SystemConfig,
@@ -450,6 +450,14 @@ pub struct MycelConfig {
     /// `[proxy]` section (loopback OpenAI-compatible AI governance proxy)
     #[serde(default)]
     pub proxy: crate::proxy::ProxyConfig,
+
+    /// `[dlp]` section (structured outbound Data Loss Prevention)
+    #[serde(default)]
+    pub dlp: crate::policy::dlp::DlpConfig,
+
+    /// `[policy]` section (organization policy bundle and monotonic floors)
+    #[serde(default)]
+    pub policy: OrgPolicyConfig,
 }
 
 /// Raw deserialization target for `MycelConfig` with `deny_unknown_fields`
@@ -511,12 +519,6 @@ struct MycelConfigRaw {
     #[cfg(not(feature = "collective"))]
     #[serde(default)]
     collective: CollectiveConfig,
-    #[cfg(feature = "wine")]
-    #[serde(default)]
-    wine: crate::wine::WineConfig,
-    #[cfg(not(feature = "wine"))]
-    #[serde(default)]
-    wine: WineConfig,
     #[serde(default)]
     system: SystemConfig,
     #[serde(default)]
@@ -527,6 +529,10 @@ struct MycelConfigRaw {
     logging: LoggingConfig,
     #[serde(default)]
     proxy: crate::proxy::ProxyConfig,
+    #[serde(default)]
+    dlp: crate::policy::dlp::DlpConfig,
+    #[serde(default)]
+    policy: OrgPolicyConfig,
 }
 
 impl From<MycelConfigRaw> for MycelConfig {
@@ -557,12 +563,13 @@ impl From<MycelConfigRaw> for MycelConfig {
             sandbox: raw.sandbox,
             recovery: raw.recovery,
             collective: raw.collective,
-            wine: raw.wine,
             system: raw.system,
             ai: raw.ai,
             ui: raw.ui,
             logging: raw.logging,
             proxy: raw.proxy,
+            dlp: raw.dlp,
+            policy: raw.policy,
         };
         cfg.sync_ai_section();
         cfg
@@ -570,6 +577,17 @@ impl From<MycelConfigRaw> for MycelConfig {
 }
 
 impl MycelConfig {
+    /// Resolve the effective DLP configuration, preferring explicit `[dlp]` overrides
+    /// over `[router.dlp]`.
+    pub fn effective_dlp_config(&self) -> crate::policy::dlp::DlpConfig {
+        let default_dlp = crate::policy::dlp::DlpConfig::default();
+        if self.dlp != default_dlp {
+            self.dlp.clone()
+        } else {
+            self.router.dlp.clone()
+        }
+    }
+
     /// Sync `[ai]` section values into top-level `MycelConfig` fields when set.
     fn sync_ai_section(&mut self) {
         if let Some(backend) = self.ai.local_backend {
@@ -643,6 +661,14 @@ pub struct SandboxConfig {
     #[serde(default)]
     pub mode: SandboxMode,
 
+    /// Sandboxing backend implementation (`auto`, `bwrap`, `seatbelt`, `podman`, `docker`).
+    #[serde(default)]
+    pub backend: crate::executor::SandboxBackendKind,
+
+    /// Optional container image used when `backend` resolves to `podman` or `docker`.
+    #[serde(default)]
+    pub container_image: Option<String>,
+
     /// Path to the bubblewrap binary
     #[serde(default = "default_bwrap_path")]
     pub bwrap_path: String,
@@ -677,6 +703,8 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             mode: SandboxMode::Bwrap,
+            backend: crate::executor::SandboxBackendKind::Auto,
+            container_image: None,
             bwrap_path: default_bwrap_path(),
             allow_network: false,
             writable_paths: Vec::new(),
@@ -973,15 +1001,13 @@ impl Default for MycelConfig {
             collective: crate::collective::CollectiveConfig::default(),
             #[cfg(not(feature = "collective"))]
             collective: CollectiveConfig::default(),
-            #[cfg(feature = "wine")]
-            wine: crate::wine::WineConfig::default(),
-            #[cfg(not(feature = "wine"))]
-            wine: WineConfig::default(),
             system: SystemConfig::default(),
             ai: AiConfig::default(),
             ui: UiConfig::default(),
             logging: LoggingConfig::default(),
             proxy: crate::proxy::ProxyConfig::default(),
+            dlp: crate::policy::dlp::DlpConfig::default(),
+            policy: OrgPolicyConfig::default(),
         }
     }
 }
@@ -1039,6 +1065,40 @@ impl MycelConfig {
             config.code_path = "./mycel-code".to_string();
             config.ipc_socket_path = "/tmp/mycel-dev.sock".to_string();
             config.mesh.transport = MeshTransportMode::Direct;
+        }
+
+        // Enforce signed org policy bundle if configured
+        if let Some(bundle_path) = config
+            .policy
+            .bundle_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            let key_arg = config
+                .policy
+                .key_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("policy.bundle_path is configured without policy.key_path")
+                })?;
+            let (_, report) = crate::policy::load_and_apply_org_policy(
+                &mut config,
+                std::path::Path::new(&bundle_path),
+                &key_arg,
+                chrono::Utc::now().timestamp(),
+            )?;
+            if report.has_clamps() {
+                tracing::info!(
+                    org_id = %report.org_id,
+                    clamped = report.clamped_fields.len(),
+                    "Applied org policy bundle floor clamps"
+                );
+            }
         }
 
         Ok(config)
@@ -1275,19 +1335,12 @@ local_model = "qwen3:8b"
         assert!(!config.collective.ipfs_enabled);
         assert!(!config.collective.bittensor_enabled);
         assert_eq!(config.collective.ipfs_api, "http://127.0.0.1:5001");
-        assert!(!config.wine.enabled);
-        assert!(config.wine.sandbox_with_bwrap);
-        assert!(!config.wine.allow_network);
-        assert_eq!(config.wine.wine_binary, "wine");
     }
 
     #[test]
-    fn test_collective_and_wine_toml_parsing() {
+    fn test_collective_toml_parsing() {
         let empty: MycelConfig = toml::from_str("").unwrap();
         assert!(!empty.collective.enabled);
-        assert!(!empty.wine.enabled);
-        assert!(empty.wine.sandbox_with_bwrap);
-        assert!(!empty.wine.allow_network);
 
         let full_toml = r#"
 [collective]
@@ -1304,14 +1357,6 @@ bittensor_network = "test"
 bittensor_subnet = 42
 share_patterns = true
 differential_privacy_epsilon = 0.5
-
-[wine]
-enabled = true
-wine_binary = "/usr/bin/wine64"
-prefix_root = "/tmp/wine-prefixes"
-sandbox_with_bwrap = false
-allow_network = true
-timeout_secs = 120
 "#;
         let parsed: MycelConfig = toml::from_str(full_toml).unwrap();
         assert!(parsed.collective.enabled);
@@ -1333,16 +1378,6 @@ timeout_secs = 120
         assert_eq!(parsed.collective.bittensor_subnet, 42);
         assert!(parsed.collective.share_patterns);
         assert_eq!(parsed.collective.differential_privacy_epsilon, 0.5);
-
-        assert!(parsed.wine.enabled);
-        assert_eq!(parsed.wine.wine_binary, "/usr/bin/wine64");
-        assert_eq!(
-            parsed.wine.prefix_root.as_deref(),
-            Some("/tmp/wine-prefixes")
-        );
-        assert!(!parsed.wine.sandbox_with_bwrap);
-        assert!(parsed.wine.allow_network);
-        assert_eq!(parsed.wine.timeout_secs, 120);
     }
 
     #[test]
@@ -1355,7 +1390,6 @@ timeout_secs = 120
         assert!(parsed.mesh.sync_commands);
         assert!(!parsed.mcp.allow_evolution);
         assert!(!parsed.collective.enabled);
-        assert!(!parsed.wine.enabled);
         assert_eq!(parsed.local_model, "qwen3:8b");
         assert_eq!(parsed.ollama_url, "http://localhost:11434");
 
@@ -1374,11 +1408,50 @@ timeout_secs = 120
         assert!(!parsed.proxy.enabled);
         assert_eq!(parsed.proxy.listen_addr, "127.0.0.1:11435");
         assert!(!parsed.proxy.allow_non_loopback);
+        assert_eq!(parsed.proxy.max_body_bytes, 16 * 1024 * 1024);
         assert!(parsed.proxy.clients.is_empty());
+
+        // Custom [proxy] max_body_bytes parses cleanly
+        let custom_proxy = r#"
+[proxy]
+enabled = true
+max_body_bytes = 33554432
+"#;
+        let parsed_custom: MycelConfig = toml::from_str(custom_proxy).unwrap();
+        assert!(parsed_custom.proxy.enabled);
+        assert_eq!(parsed_custom.proxy.max_body_bytes, 32 * 1024 * 1024);
 
         // Unknown keys must be rejected rather than silently dropped.
         let bad = "unknown_top_level_key = true\n";
         assert!(toml::from_str::<MycelConfig>(bad).is_err());
+    }
+
+    #[test]
+    fn test_dlp_config_defaults_and_toml_parsing() {
+        let def = MycelConfig::default();
+        assert!(def.dlp.enabled);
+        assert_eq!(def.dlp.action, crate::policy::dlp::DlpAction::Redact);
+        assert!(!def.dlp.redact_emails);
+        assert!(!def.dlp.rehydrate_responses);
+        assert!((def.dlp.min_entropy - 3.5).abs() < f64::EPSILON);
+
+        let custom_toml = r#"
+[dlp]
+enabled = true
+action = "local_only"
+min_entropy = 3.8
+redact_emails = true
+rehydrate_responses = true
+custom_patterns = ["CUSTOM_[A-Z0-9]{12}"]
+"#;
+        let parsed: MycelConfig = toml::from_str(custom_toml).unwrap();
+        let eff = parsed.effective_dlp_config();
+        assert!(eff.enabled);
+        assert_eq!(eff.action, crate::policy::dlp::DlpAction::LocalOnly);
+        assert!((eff.min_entropy - 3.8).abs() < f64::EPSILON);
+        assert!(eff.redact_emails);
+        assert!(eff.rehydrate_responses);
+        assert_eq!(eff.custom_patterns, vec!["CUSTOM_[A-Z0-9]{12}".to_string()]);
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1426,5 +1499,113 @@ timeout_secs = 120
             Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
             None => std::env::remove_var("XDG_RUNTIME_DIR"),
         }
+    }
+
+    #[test]
+    fn test_sandbox_backend_toml_parsing_and_backwards_compat() {
+        use crate::executor::SandboxBackendKind;
+
+        let def = SandboxConfig::default();
+        assert_eq!(def.backend, SandboxBackendKind::Auto);
+        assert_eq!(def.container_image, None);
+
+        // Legacy [sandbox] without `backend` or `container_image` must still parse cleanly.
+        let legacy = r#"
+[sandbox]
+mode = "bwrap"
+bwrap_path = "/usr/bin/bwrap"
+allow_network = false
+"#;
+        let parsed_legacy: MycelConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed_legacy.sandbox.backend, SandboxBackendKind::Auto);
+        assert_eq!(parsed_legacy.sandbox.container_image, None);
+
+        for (raw, expected) in [
+            ("auto", SandboxBackendKind::Auto),
+            ("bwrap", SandboxBackendKind::Bwrap),
+            ("seatbelt", SandboxBackendKind::Seatbelt),
+            ("podman", SandboxBackendKind::Podman),
+            ("docker", SandboxBackendKind::Docker),
+        ] {
+            let toml_str =
+                format!("[sandbox]\nbackend = \"{raw}\"\ncontainer_image = \"python:3.12-slim\"\n");
+            let parsed: MycelConfig = toml::from_str(&toml_str).unwrap();
+            assert_eq!(parsed.sandbox.backend, expected);
+            assert_eq!(
+                parsed.sandbox.container_image.as_deref(),
+                Some("python:3.12-slim")
+            );
+        }
+
+        // Invalid backend value is rejected.
+        let bad = "[sandbox]\nbackend = \"firecracker\"\n";
+        assert!(toml::from_str::<MycelConfig>(bad).is_err());
+    }
+
+    #[test]
+    fn test_org_policy_section_and_load_enforces_floor() {
+        let dir = std::env::temp_dir().join(format!("mycel-cfg-pol-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bundle_path = dir.join("org-policy.json");
+        let key_path = dir.join("org.key");
+        let cfg_path = dir.join("config.toml");
+
+        let hex_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        std::fs::write(&key_path, hex_key).unwrap();
+        let key_bytes = crate::policy::resolve_key_bytes(hex_key).unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let bundle = crate::policy::OrgPolicyBundle {
+            version: 1,
+            org_id: "acme-corp".to_string(),
+            issued_at_unix: now - 60,
+            expires_at_unix: Some(now + 3600),
+            max_daily_budget_usd: Some(15.0),
+            max_monthly_budget_usd: Some(120.0),
+            max_single_call_usd: Some(0.50),
+            min_dlp_action: Some(crate::policy::DlpAction::Block),
+            allowed_providers: Some(vec!["anthropic".to_string()]),
+            denied_models: vec!["gpt-3.5-turbo".to_string()],
+            denied_commands: vec!["rm -rf /".to_string()],
+        };
+        let signed = crate::policy::sign_bundle(&bundle, &key_bytes, "org-k1").unwrap();
+        std::fs::write(&bundle_path, serde_json::to_string(&signed).unwrap()).unwrap();
+
+        let toml_cfg = format!(
+            r#"
+[router]
+cloud_budget_daily_usd = 100.0
+single_call_confirm_usd = 5.0
+
+[dlp]
+enabled = false
+action = "redact"
+
+[policy]
+bundle_path = "{}"
+key_path = "{}"
+monthly_budget_usd = 500.0
+"#,
+            bundle_path.to_string_lossy().replace('\\', "\\\\"),
+            key_path.to_string_lossy().replace('\\', "\\\\")
+        );
+        std::fs::write(&cfg_path, toml_cfg).unwrap();
+
+        let loaded = MycelConfig::load(&cfg_path.to_string_lossy(), false).unwrap();
+        assert_eq!(loaded.router.cloud_budget_daily_usd, 15.0);
+        assert_eq!(loaded.router.single_call_confirm_usd, 0.50);
+        assert_eq!(loaded.policy.monthly_budget_usd, 120.0);
+        assert!(loaded.dlp.enabled);
+        assert_eq!(loaded.dlp.action, crate::policy::DlpAction::Block);
+        assert_eq!(loaded.policy.active_org_id.as_deref(), Some("acme-corp"));
+
+        // Tampered bundle causes MycelConfig::load to fail closed
+        let mut tampered = signed;
+        tampered.payload_json = tampered.payload_json.replace("15.0", "9999.0");
+        std::fs::write(&bundle_path, serde_json::to_string(&tampered).unwrap()).unwrap();
+        assert!(MycelConfig::load(&cfg_path.to_string_lossy(), false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

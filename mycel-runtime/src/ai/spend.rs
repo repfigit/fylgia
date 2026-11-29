@@ -6,8 +6,9 @@
 //! `0600` permissions so budgets survive restarts.
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,8 @@ const FRONTIER_BASELINE_MODEL: &str = "anthropic/claude-3.5-sonnet";
 #[serde(rename_all = "lowercase")]
 pub enum ModelTier {
     Local,
+    #[serde(rename = "peer_local", alias = "peer-local", alias = "peerlocal")]
+    PeerLocal,
     Cheap,
     Frontier,
 }
@@ -31,6 +34,7 @@ impl ModelTier {
     pub fn as_str(&self) -> &'static str {
         match self {
             ModelTier::Local => "local",
+            ModelTier::PeerLocal => "peer_local",
             ModelTier::Cheap => "cheap",
             ModelTier::Frontier => "frontier",
         }
@@ -121,13 +125,96 @@ pub struct TierStats {
     pub cost_usd: f64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+}
+
+/// Detailed token usage reported by an upstream provider, including prompt cache hits/writes.
+///
+/// `input_tokens` represents **uncached** input tokens billed at 1.0x input price.
+/// OpenAI-style `prompt_tokens` (which includes `cached_tokens`) should be normalized
+/// by subtracting `cached_tokens` before constructing `TokenUsage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn total_prompt_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_creation_tokens == 0
+    }
+}
+
+/// Per-client accumulated spend and token usage.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClientSpendSummary {
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+impl ClientSpendSummary {
+    fn record_usage(&mut self, usage: TokenUsage, cost_usd: f64) {
+        self.requests += 1;
+        // input_tokens + cached_tokens == total_prompt_tokens()
+        self.input_tokens += usage
+            .input_tokens
+            .saturating_add(usage.cache_creation_tokens);
+        self.cached_tokens += usage.cache_read_tokens;
+        self.output_tokens += usage.output_tokens;
+        self.cost_usd += cost_usd;
+    }
+}
+
+/// Optional per-client daily and monthly spend ceilings (0.0 = unlimited).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClientSpendCeiling {
+    pub daily_usd: f64,
+    pub monthly_usd: f64,
+}
+
+/// Normalize a client identifier, defaulting to `"default"` when unspecified.
+pub fn normalize_client_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Structured spend report for status/IPC/proxy endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpendReportData {
     pub date: String,
+    #[serde(default)]
+    pub month: String,
     pub spent_today_usd: f64,
+    #[serde(default)]
+    pub spent_month_usd: f64,
+    #[serde(default)]
+    pub monthly_budget_usd: f64,
     pub in_flight_usd: f64,
     pub velocity_5m_usd: f64,
     pub budget_state: BudgetPacingState,
@@ -137,21 +224,36 @@ pub struct SpendReportData {
     pub active_grants_usd: f64,
     pub consecutive_failures: u32,
     pub tiers: HashMap<String, TierStats>,
+    #[serde(default)]
+    pub by_client: BTreeMap<String, ClientSpendSummary>,
     pub estimated_frontier_baseline_usd: f64,
     pub estimated_savings_usd: f64,
 }
+
+/// Alias for structured spend report used by audit/telemetry modules.
+#[allow(dead_code)]
+pub type SpendReport = SpendReportData;
 
 /// Per-model pricing in USD per 1M tokens.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ModelPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
+    pub cache_read_per_million: f64,
+    pub cache_write_per_million: f64,
 }
 
 impl ModelPricing {
     fn cost_usd(&self, prompt_tokens: u64, completion_tokens: u64) -> f64 {
         (prompt_tokens as f64 / 1_000_000.0) * self.input_per_million
             + (completion_tokens as f64 / 1_000_000.0) * self.output_per_million
+    }
+
+    pub fn cost_usd_usage(&self, usage: TokenUsage) -> f64 {
+        (usage.input_tokens as f64 / 1_000_000.0) * self.input_per_million
+            + (usage.cache_read_tokens as f64 / 1_000_000.0) * self.cache_read_per_million
+            + (usage.cache_creation_tokens as f64 / 1_000_000.0) * self.cache_write_per_million
+            + (usage.output_tokens as f64 / 1_000_000.0) * self.output_per_million
     }
 }
 
@@ -160,61 +262,69 @@ impl ModelPricing {
 /// back to a conservative mid-tier estimate for unknown models so budgets still bind.
 pub fn pricing_for(model: &str) -> ModelPricing {
     let m = model.to_ascii_lowercase();
-    let (input, output) = match m.as_str() {
-        // Anthropic Claude
-        s if s.contains("claude-opus-4") || s.contains("claude-opus") => (15.0, 75.0),
+    let (input, output, cache_read_mult, cache_write_mult) = match m.as_str() {
+        // Anthropic Claude (prompt cache read = 0.1x, 5m write = 1.25x)
+        s if s.contains("claude-opus-4") || s.contains("claude-opus") => (15.0, 75.0, 0.10, 1.25),
         s if s.contains("claude-3.5-sonnet")
             || s.contains("claude-3-5-sonnet")
             || s.contains("claude-sonnet-4") =>
         {
-            (3.0, 15.0)
+            (3.0, 15.0, 0.10, 1.25)
         }
         s if s.contains("claude-3.5-haiku")
             || s.contains("claude-3-5-haiku")
             || s.contains("claude-haiku") =>
         {
-            (0.8, 4.0)
+            (0.8, 4.0, 0.10, 1.25)
         }
-        // OpenAI
-        s if s.contains("gpt-4o-mini") => (0.15, 0.60),
-        s if s.contains("gpt-4o") => (2.50, 10.0),
-        s if s.contains("gpt-4.1-nano") => (0.10, 0.40),
-        s if s.contains("gpt-4.1-mini") => (0.40, 1.60),
-        s if s.contains("gpt-4.1") => (2.00, 8.00),
-        s if s.contains("gpt-4-turbo") => (10.0, 30.0),
-        s if s.contains("o3-mini") || s.contains("o4-mini") => (1.10, 4.40),
-        s if s.contains("gpt-5") => (1.25, 10.0),
-        s if s.contains("gpt-oss-120b") => (0.15, 0.60),
+        // OpenAI (GPT-4o/4.1 = 0.5x cached, o-series = 0.25x, GPT-5 = 0.1x)
+        s if s.contains("gpt-4o-mini") => (0.15, 0.60, 0.50, 1.0),
+        s if s.contains("gpt-4o") => (2.50, 10.0, 0.50, 1.0),
+        s if s.contains("gpt-4.1-nano") => (0.10, 0.40, 0.25, 1.0),
+        s if s.contains("gpt-4.1-mini") => (0.40, 1.60, 0.25, 1.0),
+        s if s.contains("gpt-4.1") => (2.00, 8.00, 0.25, 1.0),
+        s if s.contains("gpt-4-turbo") => (10.0, 30.0, 0.50, 1.0),
+        s if s.contains("o3-mini") || s.contains("o4-mini") => (1.10, 4.40, 0.25, 1.0),
+        s if s.contains("gpt-5") => (1.25, 10.0, 0.10, 1.0),
+        s if s.contains("gpt-oss-120b") => (0.15, 0.60, 0.50, 1.0),
         // Google Gemini
-        s if s.contains("gemini-2.5-pro") || s.contains("gemini-1.5-pro") => (1.25, 10.0),
-        s if s.contains("gemini-2.5-flash") || s.contains("gemini-2.0-flash") => (0.15, 0.60),
-        s if s.contains("gemini") => (0.30, 1.20),
+        s if s.contains("gemini-2.5-pro") || s.contains("gemini-1.5-pro") => {
+            (1.25, 10.0, 0.25, 1.0)
+        }
+        s if s.contains("gemini-2.5-flash") || s.contains("gemini-2.0-flash") => {
+            (0.15, 0.60, 0.25, 1.0)
+        }
+        s if s.contains("gemini") => (0.30, 1.20, 0.25, 1.0),
         // xAI Grok
-        s if s.contains("grok-4") || s.contains("grok-3-mini") => (0.30, 0.50),
-        s if s.contains("grok-3") || s.contains("grok") => (3.00, 15.0),
-        // DeepSeek
-        s if s.contains("deepseek-r1") || s.contains("deepseek-reasoner") => (0.55, 2.19),
-        s if s.contains("deepseek") => (0.14, 0.28),
+        s if s.contains("grok-4") || s.contains("grok-3-mini") => (0.30, 0.50, 0.25, 1.0),
+        s if s.contains("grok-3") || s.contains("grok") => (3.00, 15.0, 0.25, 1.0),
+        // DeepSeek (0.1x cache hit)
+        s if s.contains("deepseek-r1") || s.contains("deepseek-reasoner") => {
+            (0.55, 2.19, 0.10, 1.0)
+        }
+        s if s.contains("deepseek") => (0.14, 0.28, 0.10, 1.0),
         // MiniMax & Kimi / Moonshot
-        s if s.contains("minimax") => (0.30, 1.20),
-        s if s.contains("kimi") || s.contains("moonshot") => (0.60, 2.50),
+        s if s.contains("minimax") => (0.30, 1.20, 0.10, 1.25),
+        s if s.contains("kimi") || s.contains("moonshot") => (0.60, 2.50, 0.25, 1.0),
         // Amazon Bedrock Nova
-        s if s.contains("nova-pro") => (0.80, 3.20),
-        s if s.contains("nova-lite") => (0.06, 0.24),
-        s if s.contains("nova-micro") => (0.035, 0.14),
+        s if s.contains("nova-pro") => (0.80, 3.20, 0.25, 1.0),
+        s if s.contains("nova-lite") => (0.06, 0.24, 0.25, 1.0),
+        s if s.contains("nova-micro") => (0.035, 0.14, 0.25, 1.0),
         // Venice / Llama / Qwen / Mistral
-        s if s.contains("venice-uncensored") => (0.20, 0.90),
-        s if s.contains("llama-3.1-405b") || s.contains("llama-4") => (2.70, 2.70),
-        s if s.contains("llama-3.3-70b") || s.contains("llama-3.1-70b") => (0.35, 0.40),
-        s if s.contains("llama") => (0.20, 0.40),
-        s if s.contains("qwen") => (0.30, 0.60),
-        s if s.contains("mistral-large") => (2.0, 6.0),
+        s if s.contains("venice-uncensored") => (0.20, 0.90, 0.50, 1.0),
+        s if s.contains("llama-3.1-405b") || s.contains("llama-4") => (2.70, 2.70, 0.50, 1.0),
+        s if s.contains("llama-3.3-70b") || s.contains("llama-3.1-70b") => (0.35, 0.40, 0.50, 1.0),
+        s if s.contains("llama") => (0.20, 0.40, 0.50, 1.0),
+        s if s.contains("qwen") => (0.30, 0.60, 0.50, 1.0),
+        s if s.contains("mistral-large") => (2.0, 6.0, 0.50, 1.0),
         // Conservative default: assume a mid-tier paid model.
-        _ => (1.0, 4.0),
+        _ => (1.0, 4.0, 0.50, 1.0),
     };
     ModelPricing {
         input_per_million: input,
         output_per_million: output,
+        cache_read_per_million: input * cache_read_mult,
+        cache_write_per_million: input * cache_write_mult,
     }
 }
 
@@ -226,6 +336,10 @@ struct DaySpend {
     /// Token totals (for observability / debugging).
     prompt_tokens: u64,
     completion_tokens: u64,
+    #[serde(default)]
+    cache_read_tokens: u64,
+    #[serde(default)]
+    cache_creation_tokens: u64,
     /// Number of cloud calls.
     calls: u64,
     /// Per-tier breakdown.
@@ -234,18 +348,79 @@ struct DaySpend {
     /// What these calls would have cost at frontier baseline pricing.
     #[serde(default)]
     estimated_frontier_baseline_usd: f64,
+    /// Per-client spend attribution for this UTC day.
+    #[serde(default)]
+    by_client: BTreeMap<String, ClientSpendSummary>,
 }
 
-/// On-disk record. Keyed by ISO date (YYYY-MM-DD, UTC).
+/// A single UTC month's (`YYYY-MM`) accumulated spend.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct MonthSpend {
+    #[serde(default)]
+    cost_usd: f64,
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    cache_read_tokens: u64,
+    #[serde(default)]
+    cache_creation_tokens: u64,
+    #[serde(default)]
+    calls: u64,
+    #[serde(default)]
+    by_client: BTreeMap<String, ClientSpendSummary>,
+}
+
+/// On-disk record. Keyed by ISO date (YYYY-MM-DD, UTC) and UTC month (YYYY-MM).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SpendRecord {
+    #[serde(default)]
     days: HashMap<String, DaySpend>,
+    #[serde(default)]
+    months: HashMap<String, MonthSpend>,
+}
+
+impl SpendRecord {
+    /// Backfill missing `months` buckets from legacy `days` entries loaded from
+    /// older ledger JSON files so monthly budgets reflect prior days in the month.
+    fn backfill_missing_months(&mut self) {
+        let mut derived: HashMap<String, MonthSpend> = HashMap::new();
+        for (day_key, day) in &self.days {
+            if day_key.len() < 7 {
+                continue;
+            }
+            let month_key = &day_key[..7];
+            if self.months.contains_key(month_key) {
+                continue;
+            }
+            let m = derived.entry(month_key.to_string()).or_default();
+            m.cost_usd += day.cost_usd;
+            m.prompt_tokens += day.prompt_tokens;
+            m.completion_tokens += day.completion_tokens;
+            m.cache_read_tokens += day.cache_read_tokens;
+            m.cache_creation_tokens += day.cache_creation_tokens;
+            m.calls += day.calls;
+            for (cid, summary) in &day.by_client {
+                let entry = m.by_client.entry(cid.clone()).or_default();
+                entry.requests += summary.requests;
+                entry.input_tokens += summary.input_tokens;
+                entry.cached_tokens += summary.cached_tokens;
+                entry.output_tokens += summary.output_tokens;
+                entry.cost_usd += summary.cost_usd;
+            }
+        }
+        for (month_key, month_spend) in derived {
+            self.months.insert(month_key, month_spend);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct InFlightReservation {
     worst_case_usd: f64,
     created_at: Instant,
+    client_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -269,9 +444,21 @@ struct SpendInner {
     recent_settled: VecDeque<VelocitySample>,
     grants: Vec<SpendGrant>,
     consecutive_failures: u32,
+    monthly_budget_usd: f64,
+    client_ceilings: HashMap<String, ClientSpendCeiling>,
+    #[cfg(test)]
+    clock_override: Option<DateTime<Utc>>,
 }
 
 impl SpendInner {
+    fn now_utc(&self) -> DateTime<Utc> {
+        #[cfg(test)]
+        if let Some(dt) = self.clock_override {
+            return dt;
+        }
+        Utc::now()
+    }
+
     fn prune(&mut self, now: Instant) {
         while let Some(front) = self.recent_settled.front() {
             if now.saturating_duration_since(front.at) >= VELOCITY_WINDOW {
@@ -285,6 +472,14 @@ impl SpendInner {
 
     fn in_flight_total_usd(&self) -> f64 {
         self.in_flight.values().map(|r| r.worst_case_usd).sum()
+    }
+
+    fn in_flight_for_client_usd(&self, client_id: &str) -> f64 {
+        self.in_flight
+            .values()
+            .filter(|r| r.client_id == client_id)
+            .map(|r| r.worst_case_usd)
+            .sum()
     }
 
     fn velocity_5m_usd(&self, now: Instant) -> f64 {
@@ -318,6 +513,32 @@ impl SpendInner {
             .map(|d| d.cost_usd)
             .unwrap_or(0.0)
     }
+
+    fn spent_month_usd(&self, month: &str) -> f64 {
+        self.record
+            .months
+            .get(month)
+            .map(|m| m.cost_usd)
+            .unwrap_or(0.0)
+    }
+
+    fn client_spent_today_usd(&self, today: &str, client_id: &str) -> f64 {
+        self.record
+            .days
+            .get(today)
+            .and_then(|d| d.by_client.get(client_id))
+            .map(|c| c.cost_usd)
+            .unwrap_or(0.0)
+    }
+
+    fn client_spent_month_usd(&self, month: &str, client_id: &str) -> f64 {
+        self.record
+            .months
+            .get(month)
+            .and_then(|m| m.by_client.get(client_id))
+            .map(|c| c.cost_usd)
+            .unwrap_or(0.0)
+    }
 }
 
 /// RAII handle for an atomic pre-flight spend reservation.
@@ -330,6 +551,7 @@ pub struct SpendReservation {
     id: u64,
     model: String,
     tier: ModelTier,
+    client_id: String,
     worst_case_usd: f64,
     tracker: SpendTracker,
     reconciled: bool,
@@ -350,20 +572,33 @@ impl SpendReservation {
     ///
     /// If `prompt_tokens == 0 && completion_tokens == 0` (e.g. provider omitted
     /// usage), `worst_case_usd` is retained conservatively.
-    pub fn reconcile(mut self, prompt_tokens: u64, completion_tokens: u64) -> Result<f64> {
+    pub fn reconcile(self, prompt_tokens: u64, completion_tokens: u64) -> Result<f64> {
+        self.reconcile_usage(TokenUsage {
+            input_tokens: prompt_tokens,
+            output_tokens: completion_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        })
+    }
+
+    /// Settle the reservation with detailed cache-aware [`TokenUsage`] and persist atomically.
+    ///
+    /// If all token counts are zero (e.g. provider omitted usage), `worst_case_usd`
+    /// is retained conservatively.
+    pub fn reconcile_usage(mut self, usage: TokenUsage) -> Result<f64> {
         self.reconciled = true;
-        let actual_cost = if prompt_tokens == 0 && completion_tokens == 0 {
+        let actual_cost = if usage.is_empty() {
             self.worst_case_usd
         } else {
-            pricing_for(&self.model).cost_usd(prompt_tokens, completion_tokens)
+            pricing_for(&self.model).cost_usd_usage(usage)
         };
 
         let json = self.tracker.settle_reservation(
             self.id,
             self.tier,
+            &self.client_id,
             actual_cost,
-            prompt_tokens,
-            completion_tokens,
+            usage,
             true,
         )?;
 
@@ -372,8 +607,13 @@ impl SpendReservation {
         }
 
         debug!(
-            "Reconciled cloud call: {} ({}+{} tokens) = ${:.6}",
-            self.model, prompt_tokens, completion_tokens, actual_cost
+            "Reconciled cloud call: {} ({} in + {} cache_read + {} cache_write + {} out) = ${:.6}",
+            self.model,
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.cache_creation_tokens,
+            usage.output_tokens,
+            actual_cost
         );
         Ok(actual_cost)
     }
@@ -388,9 +628,9 @@ impl Drop for SpendReservation {
         let json = match self.tracker.settle_reservation(
             self.id,
             self.tier,
+            &self.client_id,
             self.worst_case_usd,
-            0,
-            0,
+            TokenUsage::default(),
             false,
         ) {
             Ok(j) => j,
@@ -418,13 +658,14 @@ pub struct SpendTracker {
 impl SpendTracker {
     /// Load (or create) the tracker at `path` (a JSON file).
     pub async fn load(path: PathBuf) -> Self {
-        let record = match tokio::fs::read_to_string(&path).await {
+        let mut record = match tokio::fs::read_to_string(&path).await {
             Ok(content) => serde_json::from_str(&content).unwrap_or_else(|e| {
                 warn!("Corrupt spend record at {:?}, starting fresh: {}", path, e);
                 SpendRecord::default()
             }),
             Err(_) => SpendRecord::default(),
         };
+        record.backfill_missing_months();
         Self {
             inner: Arc::new(Mutex::new(SpendInner {
                 record,
@@ -443,8 +684,78 @@ impl SpendTracker {
         }
     }
 
-    fn today_key() -> String {
-        chrono::Utc::now().format("%Y-%m-%d").to_string()
+    /// Configure the UTC monthly spend ceiling (`0.0` = unlimited).
+    #[allow(dead_code)]
+    pub fn set_monthly_budget_usd(&self, usd: f64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.monthly_budget_usd = if usd.is_finite() && usd > 0.0 {
+            usd
+        } else {
+            0.0
+        };
+    }
+
+    /// Builder convenience for setting the monthly spend ceiling (`0.0` = unlimited).
+    #[allow(dead_code)]
+    pub fn with_monthly_budget_usd(self, usd: f64) -> Self {
+        self.set_monthly_budget_usd(usd);
+        self
+    }
+
+    /// Current monthly spend ceiling in USD (`0.0` = unlimited).
+    #[allow(dead_code)]
+    pub fn monthly_budget_usd(&self) -> f64 {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.monthly_budget_usd
+    }
+
+    /// Configure optional per-client daily and monthly spend ceilings (`0.0` = unlimited).
+    #[allow(dead_code)]
+    pub fn set_client_ceiling(&self, client_id: &str, daily_usd: f64, monthly_usd: f64) {
+        let key = normalize_client_id(client_id);
+        let ceiling = ClientSpendCeiling {
+            daily_usd: if daily_usd.is_finite() && daily_usd > 0.0 {
+                daily_usd
+            } else {
+                0.0
+            },
+            monthly_usd: if monthly_usd.is_finite() && monthly_usd > 0.0 {
+                monthly_usd
+            } else {
+                0.0
+            },
+        };
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ceiling.daily_usd == 0.0 && ceiling.monthly_usd == 0.0 {
+            inner.client_ceilings.remove(&key);
+        } else {
+            inner.client_ceilings.insert(key, ceiling);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_utc(&self, dt: Option<DateTime<Utc>>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.clock_override = dt;
+    }
+
+    fn day_and_month_keys(dt: DateTime<Utc>) -> (String, String) {
+        (
+            dt.format("%Y-%m-%d").to_string(),
+            dt.format("%Y-%m").to_string(),
+        )
     }
 
     /// Conservative worst-case USD estimate for pre-flight reservation.
@@ -470,12 +781,13 @@ impl SpendTracker {
         let worst_case_usd =
             Self::estimate_worst_case_usd(model, prompt_tokens, max_completion_tokens);
         let now = Instant::now();
-        let today = Self::today_key();
+        let client_id = normalize_client_id(&limits.client_scope);
 
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (today, month) = Self::day_and_month_keys(inner.now_utc());
         inner.prune(now);
 
         if limits.runaway_max_repeat_failures > 0
@@ -509,6 +821,41 @@ impl SpendTracker {
             });
         }
 
+        let spent_month = inner.spent_month_usd(&month);
+        let projected_month_usd = spent_month + in_flight + worst_case_usd;
+        if inner.monthly_budget_usd > 0.0 && projected_month_usd > inner.monthly_budget_usd {
+            return Err(SpendBlockReason::HardCeilingExceeded {
+                projected_usd: projected_month_usd,
+                hard_ceiling_usd: inner.monthly_budget_usd,
+            });
+        }
+
+        if let Some(client_limit) = inner.client_ceilings.get(&client_id).copied() {
+            let client_in_flight = inner.in_flight_for_client_usd(&client_id);
+            if client_limit.daily_usd > 0.0 {
+                let projected_client_day = inner.client_spent_today_usd(&today, &client_id)
+                    + client_in_flight
+                    + worst_case_usd;
+                if projected_client_day > client_limit.daily_usd {
+                    return Err(SpendBlockReason::HardCeilingExceeded {
+                        projected_usd: projected_client_day,
+                        hard_ceiling_usd: client_limit.daily_usd,
+                    });
+                }
+            }
+            if client_limit.monthly_usd > 0.0 {
+                let projected_client_month = inner.client_spent_month_usd(&month, &client_id)
+                    + client_in_flight
+                    + worst_case_usd;
+                if projected_client_month > client_limit.monthly_usd {
+                    return Err(SpendBlockReason::HardCeilingExceeded {
+                        projected_usd: projected_client_month,
+                        hard_ceiling_usd: client_limit.monthly_usd,
+                    });
+                }
+            }
+        }
+
         if limits.single_call_confirm_usd > 0.0 && worst_case_usd > limits.single_call_confirm_usd {
             return Err(SpendBlockReason::SingleCallThreshold {
                 worst_case_usd,
@@ -534,6 +881,7 @@ impl SpendTracker {
             InFlightReservation {
                 worst_case_usd,
                 created_at: now,
+                client_id: client_id.clone(),
             },
         );
 
@@ -541,6 +889,7 @@ impl SpendTracker {
             id,
             model: model.to_string(),
             tier,
+            client_id,
             worst_case_usd,
             tracker: self.clone(),
             reconciled: false,
@@ -551,36 +900,61 @@ impl SpendTracker {
         &self,
         id: u64,
         tier: ModelTier,
+        client_id: &str,
         actual_cost: f64,
-        prompt_tokens: u64,
-        completion_tokens: u64,
+        usage: TokenUsage,
         reset_failures: bool,
     ) -> Result<Option<String>> {
         let now = Instant::now();
-        let today = Self::today_key();
-        let baseline_cost =
-            pricing_for(FRONTIER_BASELINE_MODEL).cost_usd(prompt_tokens, completion_tokens);
+        let total_prompt = usage.total_prompt_tokens();
+        let baseline_cost = pricing_for(FRONTIER_BASELINE_MODEL).cost_usd_usage(usage);
+        let client_key = normalize_client_id(client_id);
 
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (today, month) = Self::day_and_month_keys(inner.now_utc());
         inner.in_flight.remove(&id);
         inner.prune(now);
 
         {
             let day = inner.record.days.entry(today).or_default();
             day.cost_usd += actual_cost;
-            day.prompt_tokens += prompt_tokens;
-            day.completion_tokens += completion_tokens;
+            day.prompt_tokens += total_prompt;
+            day.completion_tokens += usage.output_tokens;
+            day.cache_read_tokens += usage.cache_read_tokens;
+            day.cache_creation_tokens += usage.cache_creation_tokens;
             day.calls += 1;
             day.estimated_frontier_baseline_usd += baseline_cost;
 
             let tier_stats = day.tiers.entry(tier.as_str().to_string()).or_default();
             tier_stats.calls += 1;
             tier_stats.cost_usd += actual_cost;
-            tier_stats.prompt_tokens += prompt_tokens;
-            tier_stats.completion_tokens += completion_tokens;
+            tier_stats.prompt_tokens += total_prompt;
+            tier_stats.completion_tokens += usage.output_tokens;
+            tier_stats.cache_read_tokens += usage.cache_read_tokens;
+            tier_stats.cache_creation_tokens += usage.cache_creation_tokens;
+
+            day.by_client
+                .entry(client_key.clone())
+                .or_default()
+                .record_usage(usage, actual_cost);
+        }
+
+        {
+            let month_entry = inner.record.months.entry(month).or_default();
+            month_entry.cost_usd += actual_cost;
+            month_entry.prompt_tokens += total_prompt;
+            month_entry.completion_tokens += usage.output_tokens;
+            month_entry.cache_read_tokens += usage.cache_read_tokens;
+            month_entry.cache_creation_tokens += usage.cache_creation_tokens;
+            month_entry.calls += 1;
+            month_entry
+                .by_client
+                .entry(client_key)
+                .or_default()
+                .record_usage(usage, actual_cost);
         }
 
         inner.recent_settled.push_back(VelocitySample {
@@ -599,29 +973,96 @@ impl SpendTracker {
     }
 
     /// Record a local inference call (zero USD cost, tracks frontier baseline savings).
+    #[allow(dead_code)]
     pub async fn record_local_call(
         &self,
         prompt_tokens: u64,
         completion_tokens: u64,
     ) -> Result<()> {
-        let today = Self::today_key();
+        self.record_local_call_for_client("default", prompt_tokens, completion_tokens)
+            .await
+    }
+
+    /// Record a local inference call attributed to `client_id` (zero USD cost).
+    #[allow(dead_code)]
+    pub async fn record_local_call_for_client(
+        &self,
+        client_id: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) -> Result<()> {
+        self.record_zero_cost_call_for_client(
+            ModelTier::Local,
+            client_id,
+            prompt_tokens,
+            completion_tokens,
+        )
+        .await
+    }
+
+    /// Record a peer-local (`mesh-llm` / Tailscale GPU) inference call (zero USD cost).
+    #[allow(dead_code)]
+    pub async fn record_peer_local_call(
+        &self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) -> Result<()> {
+        self.record_zero_cost_call_for_client(
+            ModelTier::PeerLocal,
+            "default",
+            prompt_tokens,
+            completion_tokens,
+        )
+        .await
+    }
+
+    /// Record a zero-USD-cost inference call under `tier` (`Local` or `PeerLocal`).
+    pub async fn record_zero_cost_call_for_client(
+        &self,
+        tier: ModelTier,
+        client_id: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) -> Result<()> {
         let baseline_cost =
             pricing_for(FRONTIER_BASELINE_MODEL).cost_usd(prompt_tokens, completion_tokens);
+        let client_key = normalize_client_id(client_id);
+        let usage = TokenUsage {
+            input_tokens: prompt_tokens,
+            output_tokens: completion_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        };
 
         let json = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let day = inner.record.days.entry(today).or_default();
-            day.estimated_frontier_baseline_usd += baseline_cost;
-            let tier_stats = day
-                .tiers
-                .entry(ModelTier::Local.as_str().to_string())
-                .or_default();
-            tier_stats.calls += 1;
-            tier_stats.prompt_tokens += prompt_tokens;
-            tier_stats.completion_tokens += completion_tokens;
+            let (today, month) = Self::day_and_month_keys(inner.now_utc());
+            {
+                let day = inner.record.days.entry(today).or_default();
+                day.estimated_frontier_baseline_usd += baseline_cost;
+                let tier_stats = day.tiers.entry(tier.as_str().to_string()).or_default();
+                tier_stats.calls += 1;
+                tier_stats.prompt_tokens += prompt_tokens;
+                tier_stats.completion_tokens += completion_tokens;
+                day.by_client
+                    .entry(client_key.clone())
+                    .or_default()
+                    .record_usage(usage, 0.0);
+            }
+            {
+                let month_entry = inner.record.months.entry(month).or_default();
+                month_entry.prompt_tokens += prompt_tokens;
+                month_entry.completion_tokens += completion_tokens;
+                month_entry.calls += 1;
+                month_entry
+                    .by_client
+                    .entry(client_key)
+                    .or_default()
+                    .record_usage(usage, 0.0);
+            }
 
             if self.path.is_some() {
                 Some(serde_json::to_string_pretty(&inner.record)?)
@@ -674,18 +1115,19 @@ impl SpendTracker {
     /// Compute current budget pacing state under `limits`.
     pub fn pacing_state(&self, limits: &SpendLimits) -> BudgetPacingState {
         let now = Instant::now();
-        let today = Self::today_key();
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (today, month) = Self::day_and_month_keys(inner.now_utc());
         inner.prune(now);
-        Self::compute_pacing(&inner, &today, now, limits)
+        Self::compute_pacing(&inner, &today, &month, now, limits)
     }
 
     fn compute_pacing(
         inner: &SpendInner,
         today: &str,
+        month: &str,
         now: Instant,
         limits: &SpendLimits,
     ) -> BudgetPacingState {
@@ -700,9 +1142,33 @@ impl SpendTracker {
             return BudgetPacingState::RunawayPaused;
         }
 
-        let projected = inner.spent_today_usd(today) + inner.in_flight_total_usd();
+        let in_flight = inner.in_flight_total_usd();
+        let projected = inner.spent_today_usd(today) + in_flight;
         if limits.hard_ceiling_daily_usd > 0.0 && projected >= limits.hard_ceiling_daily_usd {
             return BudgetPacingState::HardCeiling;
+        }
+
+        if inner.monthly_budget_usd > 0.0
+            && inner.spent_month_usd(month) + in_flight >= inner.monthly_budget_usd
+        {
+            return BudgetPacingState::HardCeiling;
+        }
+
+        let client_id = normalize_client_id(&limits.client_scope);
+        if let Some(client_limit) = inner.client_ceilings.get(&client_id) {
+            let client_in_flight = inner.in_flight_for_client_usd(&client_id);
+            if client_limit.daily_usd > 0.0
+                && inner.client_spent_today_usd(today, &client_id) + client_in_flight
+                    >= client_limit.daily_usd
+            {
+                return BudgetPacingState::HardCeiling;
+            }
+            if client_limit.monthly_usd > 0.0
+                && inner.client_spent_month_usd(month, &client_id) + client_in_flight
+                    >= client_limit.monthly_usd
+            {
+                return BudgetPacingState::HardCeiling;
+            }
         }
 
         if limits.soft_target_daily_usd > 0.0 {
@@ -725,14 +1191,16 @@ impl SpendTracker {
     /// Generate a full spend report snapshot under `limits`.
     pub fn report(&self, limits: &SpendLimits) -> SpendReportData {
         let now = Instant::now();
-        let today = Self::today_key();
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (today, month) = Self::day_and_month_keys(inner.now_utc());
         inner.prune(now);
 
         let spent_today_usd = inner.spent_today_usd(&today);
+        let spent_month_usd = inner.spent_month_usd(&month);
+        let monthly_budget_usd = inner.monthly_budget_usd;
         let in_flight_usd = inner.in_flight_total_usd();
         let velocity_5m_usd = inner.velocity_5m_usd(now);
         let active_grants_usd = inner.active_grants_usd(&limits.client_scope, now);
@@ -741,17 +1209,26 @@ impl SpendTracker {
         } else {
             0.0
         };
-        let budget_state = Self::compute_pacing(&inner, &today, now, limits);
+        let budget_state = Self::compute_pacing(&inner, &today, &month, now, limits);
 
         let (tiers, estimated_frontier_baseline_usd) = match inner.record.days.get(&today) {
             Some(day) => (day.tiers.clone(), day.estimated_frontier_baseline_usd),
             None => (HashMap::new(), 0.0),
         };
+        let by_client = inner
+            .record
+            .months
+            .get(&month)
+            .map(|m| m.by_client.clone())
+            .unwrap_or_default();
         let estimated_savings_usd = (estimated_frontier_baseline_usd - spent_today_usd).max(0.0);
 
         SpendReportData {
             date: today,
+            month,
             spent_today_usd,
+            spent_month_usd,
+            monthly_budget_usd,
             in_flight_usd,
             velocity_5m_usd,
             budget_state,
@@ -761,6 +1238,7 @@ impl SpendTracker {
             active_grants_usd,
             consecutive_failures: inner.consecutive_failures,
             tiers,
+            by_client,
             estimated_frontier_baseline_usd,
             estimated_savings_usd,
         }
@@ -774,24 +1252,62 @@ impl SpendTracker {
         prompt_tokens: u64,
         completion_tokens: u64,
     ) -> Result<()> {
+        self.record_for_client("default", model, prompt_tokens, completion_tokens)
+            .await
+    }
+
+    /// Record a completed cloud call attributed to `client_id` and persist.
+    #[allow(dead_code)]
+    pub async fn record_for_client(
+        &self,
+        client_id: &str,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    ) -> Result<()> {
         let cost = pricing_for(model).cost_usd(prompt_tokens, completion_tokens);
         let baseline =
             pricing_for(FRONTIER_BASELINE_MODEL).cost_usd(prompt_tokens, completion_tokens);
-        let key = Self::today_key();
         let now = Instant::now();
+        let client_key = normalize_client_id(client_id);
+        let usage = TokenUsage {
+            input_tokens: prompt_tokens,
+            output_tokens: completion_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        };
 
         let json = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (today, month) = Self::day_and_month_keys(inner.now_utc());
             inner.prune(now);
-            let day = inner.record.days.entry(key).or_default();
-            day.cost_usd += cost;
-            day.prompt_tokens += prompt_tokens;
-            day.completion_tokens += completion_tokens;
-            day.calls += 1;
-            day.estimated_frontier_baseline_usd += baseline;
+            {
+                let day = inner.record.days.entry(today).or_default();
+                day.cost_usd += cost;
+                day.prompt_tokens += prompt_tokens;
+                day.completion_tokens += completion_tokens;
+                day.calls += 1;
+                day.estimated_frontier_baseline_usd += baseline;
+                day.by_client
+                    .entry(client_key.clone())
+                    .or_default()
+                    .record_usage(usage, cost);
+            }
+            {
+                let month_entry = inner.record.months.entry(month).or_default();
+                month_entry.cost_usd += cost;
+                month_entry.prompt_tokens += prompt_tokens;
+                month_entry.completion_tokens += completion_tokens;
+                month_entry.calls += 1;
+                month_entry
+                    .by_client
+                    .entry(client_key)
+                    .or_default()
+                    .record_usage(usage, cost);
+            }
             inner.recent_settled.push_back(VelocitySample {
                 at: now,
                 cost_usd: cost,
@@ -823,7 +1339,19 @@ impl SpendTracker {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.spent_today_usd(&Self::today_key())
+        let (today, _) = Self::day_and_month_keys(inner.now_utc());
+        inner.spent_today_usd(&today)
+    }
+
+    /// Estimated USD spent in the current UTC month (`YYYY-MM`).
+    #[allow(dead_code)]
+    pub async fn spent_month_usd(&self) -> f64 {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_, month) = Self::day_and_month_keys(inner.now_utc());
+        inner.spent_month_usd(&month)
     }
 
     /// Human-readable summary of today's usage (for status/observability).
@@ -832,7 +1360,8 @@ impl SpendTracker {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match inner.record.days.get(&Self::today_key()) {
+        let (today, _) = Self::day_and_month_keys(inner.now_utc());
+        match inner.record.days.get(&today) {
             Some(d) => format!(
                 "${:.4} ({} calls, {} prompt + {} completion tokens)",
                 d.cost_usd, d.calls, d.prompt_tokens, d.completion_tokens
@@ -1121,5 +1650,295 @@ mod tests {
             .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits)
             .unwrap();
         r2.reconcile(0, 250_000).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_cache_token_accounting_reduces_cost_and_tracks_stats() {
+        let tracker = SpendTracker::in_memory();
+        let limits = test_limits();
+
+        // claude-sonnet-4: input=$3/M, output=$15/M, cache_read=$0.30/M (0.1x), cache_write=$3.75/M (1.25x)
+        let res = tracker
+            .reserve_spend(
+                "claude-sonnet-4-20250514",
+                ModelTier::Frontier,
+                1_000_000,
+                100_000,
+                &limits,
+            )
+            .unwrap();
+
+        let settled = res
+            .reconcile_usage(TokenUsage {
+                input_tokens: 100_000,
+                cache_read_tokens: 800_000,
+                cache_creation_tokens: 100_000,
+                output_tokens: 10_000,
+            })
+            .unwrap();
+
+        // 0.1 * $3.00 + 0.8 * $0.30 + 0.1 * $3.75 + 0.01 * $15.00
+        // = $0.30 + $0.24 + $0.375 + $0.15 = $1.065
+        assert!(
+            (settled - 1.065).abs() < 1e-6,
+            "expected $1.065 with cache pricing, got {}",
+            settled
+        );
+
+        let report = tracker.report(&limits);
+        assert!((report.spent_today_usd - 1.065).abs() < 1e-6);
+        let frontier_stats = report.tiers.get("frontier").expect("frontier tier stats");
+        assert_eq!(frontier_stats.prompt_tokens, 1_000_000);
+        assert_eq!(frontier_stats.completion_tokens, 10_000);
+        assert_eq!(frontier_stats.cache_read_tokens, 800_000);
+        assert_eq!(frontier_stats.cache_creation_tokens, 100_000);
+
+        // OpenAI cached_tokens: gpt-4o input=$2.50/M, cache_read=$1.25/M (0.5x), output=$10/M
+        let res2 = tracker
+            .reserve_spend("gpt-4o", ModelTier::Cheap, 1_000_000, 10_000, &limits)
+            .unwrap();
+        let settled2 = res2
+            .reconcile_usage(TokenUsage {
+                input_tokens: 200_000, // 1_000_000 total - 800_000 cached
+                cache_read_tokens: 800_000,
+                cache_creation_tokens: 0,
+                output_tokens: 10_000,
+            })
+            .unwrap();
+        // 0.2 * $2.50 + 0.8 * $1.25 + 0.01 * $10.00 = $0.50 + $1.00 + $0.10 = $1.60
+        assert!(
+            (settled2 - 1.60).abs() < 1e-6,
+            "expected $1.60 for OpenAI cached tokens, got {}",
+            settled2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_monthly_ceiling_enforcement_and_utc_rollover() {
+        use chrono::TimeZone;
+
+        let tracker = SpendTracker::in_memory().with_monthly_budget_usd(0.40);
+        assert_eq!(tracker.monthly_budget_usd(), 0.40);
+
+        let mut limits = test_limits();
+        limits.soft_target_daily_usd = 0.0;
+        limits.hard_ceiling_daily_usd = 0.0;
+        limits.runaway_velocity_usd_5m = 0.0;
+        limits.single_call_confirm_usd = 0.0;
+
+        // April 30, 2026 23:59:00 UTC
+        let apr30 = Utc.with_ymd_and_hms(2026, 4, 30, 23, 59, 0).unwrap();
+        tracker.set_test_utc(Some(apr30));
+
+        // Each call: gpt-4o-mini with 0 prompt, 250_000 max completion => $0.15
+        let r1 = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits)
+            .unwrap();
+        r1.reconcile(0, 250_000).unwrap();
+
+        let r2 = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits)
+            .unwrap();
+        r2.reconcile(0, 250_000).unwrap();
+
+        // Now $0.30 spent in 2026-04; third call ($0.15) would project $0.45 > $0.40 monthly ceiling.
+        let err = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits)
+            .err()
+            .expect("monthly ceiling should block 3rd call");
+        assert!(matches!(
+            err,
+            SpendBlockReason::HardCeilingExceeded {
+                hard_ceiling_usd,
+                ..
+            } if (hard_ceiling_usd - 0.40).abs() < 1e-9
+        ));
+
+        // If another $0.10 settles so month spend hits $0.40 exactly, pacing becomes HardCeiling (fail-closed to local-only).
+        tracker
+            .record_for_client("sess-1", "gpt-4o-mini", 0, 166_667)
+            .await
+            .unwrap();
+        assert_eq!(
+            tracker.pacing_state(&limits),
+            BudgetPacingState::HardCeiling
+        );
+
+        let apr_report = tracker.report(&limits);
+        assert_eq!(apr_report.month, "2026-04");
+        assert!(apr_report.spent_month_usd >= 0.40 - 1e-4);
+        assert_eq!(apr_report.monthly_budget_usd, 0.40);
+
+        // Roll over to May 1, 2026 00:00:05 UTC -> monthly bucket resets!
+        let may01 = Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 5).unwrap();
+        tracker.set_test_utc(Some(may01));
+
+        assert_eq!(tracker.pacing_state(&limits), BudgetPacingState::Normal);
+        assert_eq!(tracker.spent_month_usd().await, 0.0);
+
+        let may_report = tracker.report(&limits);
+        assert_eq!(may_report.month, "2026-05");
+        assert_eq!(may_report.spent_month_usd, 0.0);
+        assert!(may_report.by_client.is_empty());
+
+        let r_may = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits)
+            .unwrap();
+        r_may.reconcile(0, 250_000).unwrap();
+        assert!((tracker.spent_month_usd().await - 0.15).abs() < 1e-6);
+
+        // Unlimited monthly ceiling (default 0.0) never triggers HardCeiling on monthly spend.
+        tracker.set_monthly_budget_usd(0.0);
+        assert_eq!(tracker.monthly_budget_usd(), 0.0);
+        assert_eq!(tracker.pacing_state(&limits), BudgetPacingState::Normal);
+    }
+
+    #[tokio::test]
+    async fn test_per_client_attribution_and_client_ceilings() {
+        let tracker = SpendTracker::in_memory();
+        let mut limits_a = test_limits();
+        limits_a.client_scope = "opencode".to_string();
+        limits_a.soft_target_daily_usd = 0.0;
+        limits_a.hard_ceiling_daily_usd = 0.0;
+        limits_a.runaway_velocity_usd_5m = 0.0;
+
+        let mut limits_blank = limits_a.clone();
+        limits_blank.client_scope = "   ".to_string();
+
+        // Client "opencode" makes 1 cached cloud call
+        let res_a = tracker
+            .reserve_spend("gpt-4o", ModelTier::Cheap, 1_000_000, 10_000, &limits_a)
+            .unwrap();
+        res_a
+            .reconcile_usage(TokenUsage {
+                input_tokens: 200_000,
+                cache_read_tokens: 800_000,
+                cache_creation_tokens: 0,
+                output_tokens: 10_000,
+            })
+            .unwrap();
+
+        // Unspecified/whitespace client_scope attributes to "default"
+        let res_def = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits_blank)
+            .unwrap();
+        res_def.reconcile(100_000, 250_000).unwrap();
+
+        // Local call for "opencode" adds tokens & request count with $0 cost
+        tracker
+            .record_local_call_for_client("opencode", 500, 100)
+            .await
+            .unwrap();
+
+        let report = tracker.report(&limits_a);
+        assert_eq!(report.by_client.len(), 2);
+
+        let oc = report.by_client.get("opencode").expect("opencode client");
+        assert_eq!(oc.requests, 2);
+        assert_eq!(oc.input_tokens, 200_500);
+        assert_eq!(oc.cached_tokens, 800_000);
+        assert_eq!(oc.output_tokens, 10_100);
+        assert!((oc.cost_usd - 1.60).abs() < 1e-6);
+
+        let def = report.by_client.get("default").expect("default client");
+        assert_eq!(def.requests, 1);
+        assert_eq!(def.input_tokens, 100_000);
+        assert_eq!(def.cached_tokens, 0);
+        assert_eq!(def.output_tokens, 250_000);
+        assert!((def.cost_usd - 0.165).abs() < 1e-6);
+
+        // Per-client ceiling ($1.65) blocks "opencode" ($1.60 + $0.15 > $1.65) while leaving "default" unblocked.
+        tracker.set_client_ceiling("opencode", 1.65, 0.0);
+        let blocked = tracker.reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits_a);
+        assert!(matches!(
+            blocked,
+            Err(SpendBlockReason::HardCeilingExceeded { .. })
+        ));
+        // Once client spend reaches/exceeds the client ceiling ($1.60 >= $1.60), pacing fails closed to HardCeiling.
+        tracker.set_client_ceiling("opencode", 1.60, 0.0);
+        assert_eq!(
+            tracker.pacing_state(&limits_a),
+            BudgetPacingState::HardCeiling
+        );
+
+        assert_eq!(
+            tracker.pacing_state(&limits_blank),
+            BudgetPacingState::Normal
+        );
+        let ok_default = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits_blank)
+            .unwrap();
+        ok_default.reconcile(0, 10_000).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_backwards_compatible_legacy_ledger_deserialization() {
+        use chrono::TimeZone;
+
+        let dir = std::env::temp_dir().join(format!("mycel-spend-legacy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spend.json");
+
+        // Legacy spend.json without `months` or `by_client`
+        let legacy_json = r#"{
+  "days": {
+    "2026-04-02": {
+      "cost_usd": 1.25,
+      "prompt_tokens": 1000,
+      "completion_tokens": 500,
+      "calls": 3,
+      "tiers": {
+        "cheap": {
+          "calls": 3,
+          "cost_usd": 1.25,
+          "prompt_tokens": 1000,
+          "completion_tokens": 500
+        }
+      },
+      "estimated_frontier_baseline_usd": 3.50
+    }
+  }
+}"#;
+        std::fs::write(&path, legacy_json).unwrap();
+
+        let tracker = SpendTracker::load(path.clone())
+            .await
+            .with_monthly_budget_usd(2.0);
+        let apr14 = Utc.with_ymd_and_hms(2026, 4, 14, 12, 0, 0).unwrap();
+        tracker.set_test_utc(Some(apr14));
+
+        // Legacy day in April 2026 is backfilled into 2026-04 monthly bucket
+        assert!((tracker.spent_month_usd().await - 1.25).abs() < 1e-6);
+        assert_eq!(tracker.spent_today_usd().await, 0.0);
+
+        let limits = SpendLimits {
+            soft_target_daily_usd: 0.0,
+            hard_ceiling_daily_usd: 0.0,
+            runaway_velocity_usd_5m: 0.0,
+            single_call_confirm_usd: 0.0,
+            client_scope: "legacy-client".to_string(),
+            ..Default::default()
+        };
+
+        // Calling $0.90 would project $1.25 + $0.90 = $2.15 > $2.00 monthly ceiling -> blocked!
+        let err = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 1_500_000, &limits)
+            .err()
+            .unwrap();
+        assert!(matches!(err, SpendBlockReason::HardCeilingExceeded { .. }));
+
+        // Smaller call ($0.15) fits under $2.00 and persists new fields
+        let res = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits)
+            .unwrap();
+        res.reconcile(0, 250_000).unwrap();
+
+        let reloaded = SpendTracker::load(path.clone()).await;
+        reloaded.set_test_utc(Some(apr14));
+        assert!((reloaded.spent_month_usd().await - 1.40).abs() < 1e-6);
+        let report = reloaded.report(&limits);
+        assert_eq!(report.by_client["legacy-client"].requests, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

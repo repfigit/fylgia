@@ -18,10 +18,12 @@ use crate::config::{LocalBackend, MycelConfig};
 use crate::context::Context;
 
 pub mod providers;
+pub mod queue;
 pub mod router;
 pub mod spend;
 use crate::intent::{ActionType, Intent};
 use crate::mcp::{self, McpManager};
+pub use queue::{InferencePriority, LocalGpuPermit, LocalGpuQueue, QueueStats};
 use router::{looks_inadequate, AutoRouter, Route};
 use spend::SpendTracker;
 
@@ -162,6 +164,7 @@ pub struct AiRouter {
     config: MycelConfig,
     http_client: Client,
     active_local: Option<ActiveLocalBackend>,
+    local_gpu_queue: LocalGpuQueue,
     spend_tracker: SpendTracker,
     spend_approvals: crate::policy::SpendApprovalStore,
     event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
@@ -252,6 +255,7 @@ impl AiRouter {
             config: config.clone(),
             http_client,
             active_local,
+            local_gpu_queue: LocalGpuQueue::new(config.router.local_max_concurrent),
             spend_tracker,
             spend_approvals: crate::policy::SpendApprovalStore::new(),
             event_bus: None,
@@ -317,6 +321,7 @@ impl AiRouter {
             config: config.clone(),
             http_client,
             active_local: None,
+            local_gpu_queue: LocalGpuQueue::new(config.router.local_max_concurrent),
             spend_tracker: SpendTracker::load(Self::spend_path(config)).await,
             spend_approvals: crate::policy::SpendApprovalStore::new(),
             event_bus: None,
@@ -324,6 +329,17 @@ impl AiRouter {
             provider_registry,
             active_cloud,
         })
+    }
+
+    /// Access the local GPU priority queue.
+    #[allow(dead_code)]
+    pub fn local_gpu_queue(&self) -> &LocalGpuQueue {
+        &self.local_gpu_queue
+    }
+
+    /// Snapshot current local GPU queue stats.
+    pub fn local_queue_stats(&self) -> QueueStats {
+        self.local_gpu_queue.stats()
     }
 
     /// Attach a system event bus for emitting spend/pacing events.
@@ -406,6 +422,34 @@ impl AiRouter {
             &self.last_pacing,
             limits,
         );
+    }
+
+    /// Resolve the effective DLP policy configuration for this router.
+    pub fn effective_dlp_config(&self) -> crate::policy::dlp::DlpConfig {
+        self.config.effective_dlp_config()
+    }
+
+    fn apply_text_dlp(
+        &self,
+        text: &str,
+    ) -> (
+        String,
+        crate::policy::dlp::DlpRedactionMap,
+        usize,
+        crate::policy::dlp::DlpAction,
+    ) {
+        let cfg = self.effective_dlp_config();
+        if !cfg.enabled {
+            return (
+                text.to_string(),
+                crate::policy::dlp::DlpRedactionMap::new(),
+                0,
+                cfg.action,
+            );
+        }
+        let scan = crate::policy::dlp::DlpScanner::new(cfg.clone()).scan_str(text);
+        let hit_count = scan.hits.len();
+        (scan.redacted_text, scan.map, hit_count, cfg.action)
     }
 
     async fn probe_ollama(client: &Client, base_url: &str) -> bool {
@@ -492,25 +536,63 @@ impl AiRouter {
         prompt: &str,
         force_cloud: bool,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
-        if router::is_sensitive(prompt) {
-            if self.is_local_available() {
-                return self.local_generate_stream(prompt).await;
+        use crate::policy::dlp::DlpAction;
+
+        let est_tokens = router::estimate_tokens(prompt);
+        let local_fits = est_tokens <= self.config.router.local_ctx_safe_tokens;
+        let peer_available = self.has_peer_local();
+
+        let (redacted_prompt, _map, hits, action) = self.apply_text_dlp(prompt);
+        if hits > 0 {
+            match action {
+                DlpAction::Block => {
+                    return Err(anyhow!(
+                        "Privacy policy refused: outbound DLP blocked request ({hits} secret(s) detected)"
+                    ));
+                }
+                DlpAction::LocalOnly => {
+                    if self.is_local_available() && local_fits {
+                        return self.local_generate_stream(prompt).await;
+                    }
+                    if self.config.router.allow_peer_local_for_sensitive && peer_available {
+                        return self.peer_local_generate_stream(prompt).await;
+                    }
+                    if self.is_local_available() {
+                        return self.local_generate_stream(prompt).await;
+                    }
+                    return Err(anyhow!(
+                        "Privacy policy refused: sensitive prompt cannot be sent to cloud and local LLM is unavailable"
+                    ));
+                }
+                DlpAction::Redact => {}
             }
-            return Err(anyhow!(
-                "Privacy policy refused: sensitive prompt cannot be sent to cloud and local LLM is unavailable"
-            ));
         }
 
-        if self.is_local_available() && !force_cloud {
-            match self.local_generate_stream(prompt).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => {
-                    warn!("Local LLM streaming failed, escalating to cloud: {}", e);
+        if !force_cloud {
+            if self.is_local_available() && local_fits {
+                match self.local_generate_stream(prompt).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => {
+                        warn!("Local LLM streaming failed, checking fallback: {}", e);
+                    }
+                }
+            }
+            if peer_available {
+                match self.peer_local_generate_stream(prompt).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => {
+                        warn!("PeerLocal streaming failed, escalating to cloud: {}", e);
+                    }
                 }
             }
         }
 
-        let stream = self.cloud_generate_stream(prompt).await?;
+        let cloud_input = if hits > 0 && action == DlpAction::Redact {
+            &redacted_prompt
+        } else {
+            prompt
+        };
+        let stream = self.cloud_generate_stream(cloud_input).await?;
         Ok(Box::pin(stream))
     }
 
@@ -615,16 +697,49 @@ Provide a helpful response based on these results. Include relevant details, com
             .await
     }
 
-    /// Generate using the active local LLM backend with streaming.
+    /// Generate using the active local LLM backend with streaming, holding a
+    /// local GPU priority permit for the lifetime of the stream.
     async fn local_generate_stream(
         &self,
         prompt: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
-        match self.active_local {
-            Some(ActiveLocalBackend::LlamaCpp) => self.llama_cpp_generate_stream(prompt).await,
-            Some(ActiveLocalBackend::Ollama) => self.ollama_generate_stream(prompt).await,
-            None => Err(anyhow!("Local LLM is not available")),
-        }
+        self.local_generate_stream_with_priority(prompt, InferencePriority::Normal)
+            .await
+    }
+
+    async fn local_generate_stream_with_priority(
+        &self,
+        prompt: &str,
+        priority: InferencePriority,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
+        let permit = self.local_gpu_queue.acquire(priority).await;
+        let inner = match self.active_local {
+            Some(ActiveLocalBackend::LlamaCpp) => self.llama_cpp_generate_stream(prompt).await?,
+            Some(ActiveLocalBackend::Ollama) => self.ollama_generate_stream(prompt).await?,
+            None => return Err(anyhow!("Local LLM is not available")),
+        };
+        Ok(Box::pin(PermittedTextStream {
+            inner,
+            _permit: permit,
+        }))
+    }
+
+    async fn peer_local_generate_stream(
+        &self,
+        prompt: &str,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
+        let base_url = self
+            .config
+            .router
+            .effective_peer_local_url()
+            .ok_or_else(|| anyhow!("PeerLocal URL is not configured"))?;
+        let model = self.config.router.effective_peer_local_model();
+        debug!(
+            "🌐 Streaming with PeerLocal ({}) model '{}'",
+            base_url, model
+        );
+        self.openai_compat_generate_stream(base_url, model, prompt)
+            .await
     }
 
     async fn ollama_generate_stream(
@@ -682,23 +797,37 @@ Provide a helpful response based on these results. Include relevant details, com
         prompt: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
         debug!("🧠 Streaming with local llama.cpp (kernel brain)");
+        self.openai_compat_generate_stream(
+            &self.config.llama_cpp_url,
+            &self.config.local_model,
+            prompt,
+        )
+        .await
+    }
 
+    async fn openai_compat_generate_stream(
+        &self,
+        base_url: &str,
+        model: &str,
+        prompt: &str,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
         let body = serde_json::json!({
-            "model": self.config.local_model,
+            "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": self.config.local_max_tokens,
             "stream": true,
         });
 
-        let url = format!(
-            "{}/chat/completions",
-            self.config.llama_cpp_url.trim_end_matches('/')
-        );
+        let url = openai_compat_chat_completions_url(base_url);
         let response = self.http_client.post(&url).json(&body).send().await?;
         let status = response.status();
         if !status.is_success() {
             let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow!("llama.cpp API error ({}): {}", status, error_text));
+            return Err(anyhow!(
+                "OpenAI-compat API error ({}): {}",
+                status,
+                error_text
+            ));
         }
 
         struct SseState<S> {
@@ -751,7 +880,7 @@ Provide a helpful response based on these results. Include relevant details, com
                     Some(Ok(bytes)) => st.buf.extend_from_slice(&bytes),
                     Some(Err(e)) => {
                         st.done = true;
-                        return Some((Err(anyhow!("llama.cpp stream error: {}", e)), st));
+                        return Some((Err(anyhow!("OpenAI-compat stream error: {}", e)), st));
                     }
                     None => {
                         st.done = true;
@@ -783,18 +912,28 @@ Provide a helpful response based on these results. Include relevant details, com
         &self,
         prompt: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
-        if router::is_sensitive(prompt) {
-            return Err(anyhow!(
-                "Privacy policy refused: sensitive prompt cannot be sent to cloud"
-            ));
-        }
+        use crate::policy::dlp::DlpAction;
+
+        let (redacted_prompt, _map, hits, action) = self.apply_text_dlp(prompt);
+        let outbound_prompt = if hits > 0 {
+            match action {
+                DlpAction::Block | DlpAction::LocalOnly => {
+                    return Err(anyhow!(
+                        "Privacy policy refused: sensitive prompt cannot be sent to cloud"
+                    ));
+                }
+                DlpAction::Redact => redacted_prompt.as_str(),
+            }
+        } else {
+            prompt
+        };
 
         let (provider_id, model) = self
             .active_cloud_selection()
             .await
             .ok_or_else(|| anyhow!("No cloud provider configured"))?;
 
-        let est_prompt = router::estimate_tokens(prompt) as u64;
+        let est_prompt = router::estimate_tokens(outbound_prompt) as u64;
         let max_comp = self.config.local_max_tokens.max(1024) as u64;
         let limits = self.spend_limits("default", false, None);
         let reservation = self
@@ -811,7 +950,7 @@ Provide a helpful response based on these results. Include relevant details, com
         debug!("☁️  Streaming with cloud LLM: {}/{}", provider_id, model);
         let chunk_stream = match self
             .provider_registry
-            .generate_stream_with_usage(&self.http_client, &provider_id, &model, prompt)
+            .generate_stream_with_usage(&self.http_client, &provider_id, &model, outbound_prompt)
             .await
         {
             Ok(s) => s,
@@ -1290,8 +1429,10 @@ Reply (1-2 sentences max):"#,
         context_text: &str,
     ) -> Result<String> {
         let start = std::time::Instant::now();
-        let router = AutoRouter::new(
+        let dlp_cfg = self.effective_dlp_config();
+        let router = AutoRouter::with_dlp(
             self.config.router.clone(),
+            dlp_cfg,
             self.is_local_available(),
             self.has_cloud_api().await,
         );
@@ -1306,6 +1447,20 @@ Reply (1-2 sentences max):"#,
         let result = match route {
             Route::Cloud => self.cloud_generate(prompt).await,
             Route::LocalOnly => self.local_generate(prompt).await,
+            Route::PeerLocal => match self.peer_local_generate(prompt).await {
+                Ok(answer) => Ok(answer),
+                Err(e) => {
+                    let (_, _, hits, action) = self.apply_text_dlp(prompt);
+                    let sensitive_local_only =
+                        hits > 0 && action == crate::policy::dlp::DlpAction::LocalOnly;
+                    if !sensitive_local_only && self.has_cloud_api().await {
+                        warn!("PeerLocal failed, escalating to cloud: {}", e);
+                        self.cloud_generate(prompt).await
+                    } else {
+                        Err(e)
+                    }
+                }
+            },
             Route::LocalWithEscalation => match self.local_generate(prompt).await {
                 Ok(answer) => {
                     if looks_inadequate(&answer) && self.has_cloud_api().await {
@@ -1322,7 +1477,10 @@ Reply (1-2 sentences max):"#,
                     }
                 }
                 Err(e) => {
-                    if self.has_cloud_api().await {
+                    if self.has_peer_local() {
+                        warn!("Local LLM failed, falling back to PeerLocal: {}", e);
+                        self.peer_local_generate(prompt).await
+                    } else if self.has_cloud_api().await {
                         warn!("Local LLM failed, escalating to cloud: {}", e);
                         self.cloud_generate(prompt).await
                     } else {
@@ -1342,11 +1500,37 @@ Reply (1-2 sentences max):"#,
 
     /// Generate using the active local LLM backend - the primary brain of Mycel OS
     async fn local_generate(&self, prompt: &str) -> Result<String> {
+        self.local_generate_with_priority(prompt, InferencePriority::Normal)
+            .await
+    }
+
+    /// Generate using the active local LLM backend with an explicit queue priority.
+    async fn local_generate_with_priority(
+        &self,
+        prompt: &str,
+        priority: InferencePriority,
+    ) -> Result<String> {
+        let _permit = self.local_gpu_queue.acquire(priority).await;
         match self.active_local {
             Some(ActiveLocalBackend::LlamaCpp) => self.llama_cpp_generate(prompt).await,
             Some(ActiveLocalBackend::Ollama) => self.ollama_generate(prompt).await,
             None => Err(anyhow!("Local LLM is not available")),
         }
+    }
+
+    /// Generate using the configured `PeerLocal` (`mesh-llm` / Tailscale GPU) endpoint.
+    async fn peer_local_generate(&self, prompt: &str) -> Result<String> {
+        let base_url = self
+            .config
+            .router
+            .effective_peer_local_url()
+            .ok_or_else(|| anyhow!("PeerLocal URL is not configured"))?;
+        let model = self.config.router.effective_peer_local_model();
+        debug!(
+            "🌐 Generating with PeerLocal ({}) model '{}'",
+            base_url, model
+        );
+        self.openai_compat_generate(base_url, model, prompt).await
     }
 
     async fn ollama_generate(&self, prompt: &str) -> Result<String> {
@@ -1391,23 +1575,33 @@ Reply (1-2 sentences max):"#,
 
     async fn llama_cpp_generate(&self, prompt: &str) -> Result<String> {
         debug!("🧠 Generating with local llama.cpp (kernel brain)");
+        self.openai_compat_generate(&self.config.llama_cpp_url, &self.config.local_model, prompt)
+            .await
+    }
 
+    async fn openai_compat_generate(
+        &self,
+        base_url: &str,
+        model: &str,
+        prompt: &str,
+    ) -> Result<String> {
         let body = serde_json::json!({
-            "model": self.config.local_model,
+            "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": self.config.local_max_tokens,
             "stream": false,
         });
 
-        let url = format!(
-            "{}/chat/completions",
-            self.config.llama_cpp_url.trim_end_matches('/')
-        );
+        let url = openai_compat_chat_completions_url(base_url);
         let response = self.http_client.post(&url).json(&body).send().await?;
         let status = response.status();
         if !status.is_success() {
             let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow!("llama.cpp API error ({}): {}", status, error_text));
+            return Err(anyhow!(
+                "OpenAI-compat API error ({}): {}",
+                status,
+                error_text
+            ));
         }
 
         let payload: serde_json::Value = response.json().await?;
@@ -1421,20 +1615,31 @@ Reply (1-2 sentences max):"#,
 
         match content {
             Some(text) if !text.is_empty() => Ok(text),
-            Some(_) => Err(anyhow!("llama.cpp returned empty content")),
+            Some(_) => Err(anyhow!("OpenAI-compat backend returned empty content")),
             None => Err(anyhow!(
-                "llama.cpp response missing choices[0].message.content"
+                "OpenAI-compat response missing choices[0].message.content"
             )),
         }
     }
 
     /// Generate using the active cloud provider with atomic spend reservation
     async fn cloud_generate(&self, prompt: &str) -> Result<String> {
-        if router::is_sensitive(prompt) {
-            return Err(anyhow!(
-                "Privacy policy refused: sensitive prompt cannot be sent to cloud"
-            ));
-        }
+        use crate::policy::dlp::DlpAction;
+
+        let dlp_cfg = self.effective_dlp_config();
+        let (redacted_prompt, map, hits, action) = self.apply_text_dlp(prompt);
+        let outbound_prompt = if hits > 0 {
+            match action {
+                DlpAction::Block | DlpAction::LocalOnly => {
+                    return Err(anyhow!(
+                        "Privacy policy refused: sensitive prompt cannot be sent to cloud"
+                    ));
+                }
+                DlpAction::Redact => redacted_prompt.as_str(),
+            }
+        } else {
+            prompt
+        };
 
         let (provider_id, model) = self
             .active_cloud_selection()
@@ -1445,7 +1650,7 @@ Reply (1-2 sentences max):"#,
                 )
             })?;
 
-        let est_prompt = router::estimate_tokens(prompt) as u64;
+        let est_prompt = router::estimate_tokens(outbound_prompt) as u64;
         let max_comp = self.config.local_max_tokens.max(1024) as u64;
         let limits = self.spend_limits("default", false, None);
         let reservation = self
@@ -1462,7 +1667,7 @@ Reply (1-2 sentences max):"#,
         info!("☁️  Generating with cloud LLM: {}/{}", provider_id, model);
         let out = match self
             .provider_registry
-            .generate(&self.http_client, &provider_id, &model, prompt)
+            .generate(&self.http_client, &provider_id, &model, outbound_prompt)
             .await
         {
             Ok(out) => out,
@@ -1478,7 +1683,11 @@ Reply (1-2 sentences max):"#,
         }
         self.maybe_emit_pacing_change(&limits);
 
-        Ok(out.text)
+        if dlp_cfg.rehydrate_responses && action == DlpAction::Redact && !map.is_empty() {
+            Ok(map.rehydrate(&out.text))
+        } else {
+            Ok(out.text)
+        }
     }
 
     /// Return the active `(provider_id, model)` cloud selection, if any.
@@ -1559,15 +1768,57 @@ Reply (1-2 sentences max):"#,
         result
     }
 
-    /// Execute a request arriving via the authenticated loopback OpenAI-compatible proxy.
+    /// Execute a request arriving via the authenticated loopback multi-protocol proxy.
     pub async fn execute_proxy_request(
         &self,
-        req: crate::proxy::ProxyRequest,
+        mut req: crate::proxy::ProxyRequest,
     ) -> crate::proxy::ProxyExecutionOutcome {
+        use crate::policy::dlp::{DlpAction, DlpScanner};
+        use crate::proxy::protocol::{
+            anthropic_to_openai_chat_request, anthropic_to_openai_chat_response,
+            extract_anthropic_usage, extract_openai_chat_usage, extract_openai_responses_usage,
+            extract_routing_text, openai_chat_to_anthropic_request,
+            openai_chat_to_anthropic_response, openai_chat_to_responses_response,
+            prepare_passthrough_body, responses_to_openai_chat_request, text_to_protocol_response,
+            ProxyProtocol,
+        };
         use crate::proxy::{ClientMode, ProxyExecutionOutcome, ProxyMetadata};
-        use spend::{ModelTier, SpendBlockReason};
+        use providers::ProviderApi;
+        use spend::{ModelTier, SpendBlockReason, TokenUsage};
 
-        let prompt = format_proxy_messages(&req.messages);
+        let mut dlp_cfg = self.effective_dlp_config();
+        if let Some(action) = req.dlp_action {
+            dlp_cfg.action = action;
+        }
+
+        let mut direct_dlp_hits = 0usize;
+        if dlp_cfg.enabled {
+            let scanner = DlpScanner::new(dlp_cfg.clone());
+            let mut scrubbed = req.raw_payload.clone();
+            let (hits, _) = scanner.scan_and_redact_json(&mut scrubbed);
+            if !hits.is_empty() {
+                direct_dlp_hits = hits.len();
+                match dlp_cfg.action {
+                    DlpAction::Block => {
+                        return ProxyExecutionOutcome::ServiceError {
+                            status_code: 403,
+                            message: format!(
+                                "Privacy policy refused: outbound DLP blocked request ({direct_dlp_hits} secret(s) detected)"
+                            ),
+                        };
+                    }
+                    DlpAction::Redact => {
+                        req.raw_payload = scrubbed;
+                        let (q, ctx, est) = extract_routing_text(req.protocol, &req.raw_payload);
+                        req.routing_query = q;
+                        req.routing_context = ctx;
+                        req.estimated_prompt_tokens = est;
+                    }
+                    DlpAction::LocalOnly => {}
+                }
+            }
+        }
+
         let unattended = req.client_mode == ClientMode::Unattended;
         let limits = self.spend_limits(&req.client_name, unattended, req.client_hard_ceiling_usd);
         let pacing = self.spend_tracker.pacing_state(&limits);
@@ -1576,6 +1827,7 @@ Reply (1-2 sentences max):"#,
         let (requested_tier, explicit_spec) = match requested {
             "" | "mycel/auto" => (None, None),
             "mycel/local" => (Some(ModelTier::Local), None),
+            "mycel/peer-local" | "mycel/peer_local" => (Some(ModelTier::PeerLocal), None),
             "mycel/cheap" => (Some(ModelTier::Cheap), None),
             "mycel/frontier" => (Some(ModelTier::Frontier), None),
             other => {
@@ -1590,14 +1842,21 @@ Reply (1-2 sentences max):"#,
         };
 
         let has_cloud = self.has_cloud_api().await;
-        let selection = AutoRouter::new(
+        let mut selection = AutoRouter::with_dlp(
             self.config.router.clone(),
+            dlp_cfg,
             self.is_local_available(),
             has_cloud,
         )
-        .select_tier(&prompt, "", requested_tier, pacing, req.has_tools);
+        .select_tier(
+            &req.routing_query,
+            &req.routing_context,
+            requested_tier,
+            pacing,
+            req.has_tools,
+        );
 
-        // 1. Privacy FIRST: refuse if sensitive and local is unavailable — ZERO outbound HTTP!
+        // 1. Privacy FIRST: refuse if sensitive and local is unavailable (or Block) — ZERO outbound HTTP!
         if selection.sensitive_blocked {
             return ProxyExecutionOutcome::ServiceError {
                 status_code: 403,
@@ -1605,72 +1864,91 @@ Reply (1-2 sentences max):"#,
             };
         }
 
-        let est_prompt = router::estimate_tokens(&prompt) as u64;
+        // 1b. Enforce scoped client `allowed_tiers` if configured.
+        if let Some(ref allowed) = req.allowed_tiers {
+            let tier_allowed = |tier: ModelTier| -> bool {
+                allowed.iter().any(|t| {
+                    let t = t.trim();
+                    t.eq_ignore_ascii_case(tier.as_str())
+                        || (tier == ModelTier::PeerLocal && t.eq_ignore_ascii_case("peer-local"))
+                })
+            };
+            if !tier_allowed(selection.tier) {
+                if requested_tier.is_some() || direct_dlp_hits > 0 {
+                    return ProxyExecutionOutcome::ServiceError {
+                        status_code: 403,
+                        message: format!(
+                            "Client '{}' is not permitted to use tier '{}'",
+                            req.client_name,
+                            selection.tier.as_str()
+                        ),
+                    };
+                }
+                if self.has_peer_local() && tier_allowed(ModelTier::PeerLocal) {
+                    selection.tier = ModelTier::PeerLocal;
+                    selection.downshifted = true;
+                } else if has_cloud && tier_allowed(ModelTier::Cheap) {
+                    selection.tier = ModelTier::Cheap;
+                    selection.downshifted = true;
+                } else if self.is_local_available() && tier_allowed(ModelTier::Local) {
+                    selection.tier = ModelTier::Local;
+                    selection.downshifted = true;
+                } else {
+                    return ProxyExecutionOutcome::ServiceError {
+                        status_code: 403,
+                        message: format!(
+                            "Client '{}' has no allowed tier available for this request",
+                            req.client_name
+                        ),
+                    };
+                }
+            }
+        }
+
+        let est_prompt = (req.estimated_prompt_tokens.max(1)) as u64;
 
         // 2. Local tier
         if selection.tier == ModelTier::Local {
-            if !self.is_local_available() {
-                return ProxyExecutionOutcome::ServiceError {
-                    status_code: 503,
-                    message: "Local LLM is not available".to_string(),
-                };
-            }
-            let report = self.spend_tracker.report(&limits);
-            let meta = ProxyMetadata {
-                tier: ModelTier::Local.as_str().to_string(),
-                model: self.config.local_model.clone(),
-                budget_state: report.budget_state.as_str().to_string(),
-                spend_today_usd: report.spent_today_usd,
-                downshifted: selection.downshifted,
-            };
+            return self
+                .execute_local_proxy_request(
+                    req,
+                    selection.downshifted,
+                    direct_dlp_hits,
+                    est_prompt,
+                    &limits,
+                )
+                .await;
+        }
 
-            if req.stream {
-                match self.local_generate_stream(&prompt).await {
-                    Ok(stream) => {
-                        return ProxyExecutionOutcome::Stream {
-                            meta,
-                            stream: Box::pin(LocalAccountedProxyStream::new(
-                                stream,
-                                self.spend_tracker.clone(),
-                                est_prompt,
-                            )),
-                        };
-                    }
-                    Err(e) => {
-                        return ProxyExecutionOutcome::ServiceError {
-                            status_code: 502,
-                            message: e.to_string(),
-                        };
-                    }
-                }
-            }
-
-            return match self.local_generate(&prompt).await {
-                Ok(content) => {
-                    let est_comp = router::estimate_tokens(&content) as u64;
-                    let _ = self
-                        .spend_tracker
-                        .record_local_call(est_prompt, est_comp)
-                        .await;
-                    ProxyExecutionOutcome::Complete {
-                        meta,
-                        content,
-                        prompt_tokens: est_prompt,
-                        completion_tokens: est_comp,
-                    }
-                }
-                Err(e) => ProxyExecutionOutcome::ServiceError {
-                    status_code: 502,
-                    message: e.to_string(),
-                },
-            };
+        // 2b. PeerLocal tier (mesh-llm / trusted Tailscale/WG GPU host)
+        if selection.tier == ModelTier::PeerLocal {
+            return self
+                .execute_peer_local_proxy_request(
+                    req,
+                    selection.downshifted,
+                    direct_dlp_hits,
+                    est_prompt,
+                    &limits,
+                )
+                .await;
         }
 
         // 3. Paid tiers (Cheap / Frontier): resolve provider + model
+        let is_claude_model =
+            explicit_spec.is_some_and(|s| s.to_ascii_lowercase().starts_with("claude-"));
+        let explicit_cloud_provider = !self.config.cloud_provider.trim().is_empty()
+            || !self.config.router.frontier_provider.trim().is_empty();
+
         let resolved = if !selection.downshifted {
             if let Some(spec) = explicit_spec {
                 if let Ok(pair) = self.provider_registry.validate_selection(spec, None) {
                     Some(pair)
+                } else if req.protocol == ProxyProtocol::AnthropicMessages
+                    && is_claude_model
+                    && !explicit_cloud_provider
+                    && self.provider_registry.is_provider_configured("anthropic")
+                {
+                    Some(("anthropic".to_string(), spec.to_string()))
                 } else if let Some((active_prov, _)) = self.active_cloud_selection().await {
                     self.provider_registry
                         .validate_selection(&active_prov, Some(spec))
@@ -1689,11 +1967,22 @@ Reply (1-2 sentences max):"#,
                 &self.config.router.cheap_provider,
                 &self.config.router.cheap_model,
             ),
-            ModelTier::Frontier => self.provider_registry.resolve_tier_provider(
-                &self.config.router.frontier_provider,
-                &self.config.router.frontier_model,
-            ),
-            ModelTier::Local => None,
+            ModelTier::Frontier => {
+                if req.protocol == ProxyProtocol::AnthropicMessages
+                    && !explicit_cloud_provider
+                    && self.provider_registry.is_provider_configured("anthropic")
+                {
+                    self.provider_registry
+                        .validate_selection("anthropic", None)
+                        .ok()
+                } else {
+                    self.provider_registry.resolve_tier_provider(
+                        &self.config.router.frontier_provider,
+                        &self.config.router.frontier_model,
+                    )
+                }
+            }
+            ModelTier::Local | ModelTier::PeerLocal => None,
         });
 
         let Some((provider_id, model)) = resolved else {
@@ -1783,27 +2072,580 @@ Reply (1-2 sentences max):"#,
             }
         };
 
-        // 5. Execute upstream (streaming or non-streaming)
+        // 5. Determine upstream wire protocol and execute (passthrough or translated)
+        let default_api = self
+            .provider_registry
+            .provider_api(&provider_id)
+            .unwrap_or(ProviderApi::OpenAiCompletions);
+        let upstream_api = if req.protocol == ProxyProtocol::OpenAiResponses
+            && self.provider_registry.supports_responses_api(&provider_id)
+        {
+            ProviderApi::OpenAiResponses
+        } else {
+            default_api
+        };
+
+        // Fallback for Google / Bedrock providers via text generation
+        if matches!(
+            upstream_api,
+            ProviderApi::GoogleGenerativeAi | ProviderApi::BedrockConverse
+        ) {
+            let prompt = if req.routing_context.is_empty() {
+                req.routing_query.clone()
+            } else {
+                format!("{}\n\n{}", req.routing_context, req.routing_query)
+            };
+            return self
+                .execute_fallback_cloud_proxy(
+                    &provider_id,
+                    &model,
+                    selection.tier,
+                    selection.downshifted,
+                    direct_dlp_hits,
+                    req.protocol,
+                    req.stream,
+                    &prompt,
+                    reservation,
+                    limits,
+                )
+                .await;
+        }
+
+        let is_passthrough = matches!(
+            (req.protocol, upstream_api),
+            (ProxyProtocol::OpenAiChat, ProviderApi::OpenAiCompletions)
+                | (ProxyProtocol::OpenAiResponses, ProviderApi::OpenAiResponses)
+                | (
+                    ProxyProtocol::AnthropicMessages,
+                    ProviderApi::AnthropicMessages
+                )
+        );
+
+        let body_bytes = if is_passthrough {
+            match prepare_passthrough_body(req.protocol, &req.raw_payload, &model, req.stream) {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(reservation);
+                    return ProxyExecutionOutcome::ServiceError {
+                        status_code: 400,
+                        message: e.to_string(),
+                    };
+                }
+            }
+        } else {
+            let translated_json = match (req.protocol, upstream_api) {
+                (ProxyProtocol::OpenAiChat, ProviderApi::AnthropicMessages) => {
+                    openai_chat_to_anthropic_request(&req.raw_payload, &model, req.stream)
+                }
+                (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiCompletions) => {
+                    anthropic_to_openai_chat_request(&req.raw_payload, &model, req.stream)
+                }
+                (ProxyProtocol::OpenAiResponses, ProviderApi::OpenAiCompletions) => {
+                    responses_to_openai_chat_request(&req.raw_payload, &model, req.stream)
+                }
+                (ProxyProtocol::OpenAiResponses, ProviderApi::AnthropicMessages) => {
+                    let chat =
+                        responses_to_openai_chat_request(&req.raw_payload, &model, req.stream);
+                    openai_chat_to_anthropic_request(&chat, &model, req.stream)
+                }
+                (ProxyProtocol::OpenAiChat, ProviderApi::OpenAiResponses)
+                | (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiResponses) => {
+                    let prompt = if req.routing_context.is_empty() {
+                        req.routing_query.clone()
+                    } else {
+                        format!("{}\n\n{}", req.routing_context, req.routing_query)
+                    };
+                    return self
+                        .execute_fallback_cloud_proxy(
+                            &provider_id,
+                            &model,
+                            selection.tier,
+                            selection.downshifted,
+                            direct_dlp_hits,
+                            req.protocol,
+                            req.stream,
+                            &prompt,
+                            reservation,
+                            limits,
+                        )
+                        .await;
+                }
+                _ => req.raw_payload.clone(),
+            };
+            match serde_json::to_vec(&translated_json) {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(reservation);
+                    return ProxyExecutionOutcome::ServiceError {
+                        status_code: 500,
+                        message: e.to_string(),
+                    };
+                }
+            }
+        };
+
+        let resp = match self
+            .provider_registry
+            .send_raw_json(
+                &self.http_client,
+                &provider_id,
+                Some(upstream_api),
+                &model,
+                body_bytes,
+                &req.passthrough_headers,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.spend_tracker.record_upstream_failure();
+                drop(reservation);
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 502,
+                    message: e.to_string(),
+                };
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let status_code = status.as_u16();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let err_bytes = resp.bytes().await.unwrap_or_default().to_vec();
+            if status.is_server_error() || status_code == 429 {
+                self.spend_tracker.record_upstream_failure();
+            }
+            drop(reservation);
+            let report = self.spend_tracker.report(&limits);
+            let meta = ProxyMetadata {
+                tier: selection.tier.as_str().to_string(),
+                model,
+                budget_state: report.budget_state.as_str().to_string(),
+                spend_today_usd: report.spent_today_usd,
+                downshifted: selection.downshifted,
+                dlp_hits: direct_dlp_hits,
+            };
+            if err_bytes.is_empty() {
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: if status.is_server_error() {
+                        502
+                    } else {
+                        status_code
+                    },
+                    message: format!(
+                        "Upstream provider '{}' returned HTTP {}",
+                        provider_id, status
+                    ),
+                };
+            }
+            return ProxyExecutionOutcome::Complete {
+                meta,
+                status_code,
+                content_type,
+                body: err_bytes,
+            };
+        }
+
         if req.stream {
+            self.maybe_emit_pacing_change(&limits);
+            let report = self.spend_tracker.report(&limits);
+            let meta = ProxyMetadata {
+                tier: selection.tier.as_str().to_string(),
+                model: model.clone(),
+                budget_state: report.budget_state.as_str().to_string(),
+                spend_today_usd: report.spent_today_usd,
+                downshifted: selection.downshifted,
+                dlp_hits: direct_dlp_hits,
+            };
+            let mode = if is_passthrough {
+                ProxySseMode::Passthrough(upstream_api)
+            } else {
+                match (req.protocol, upstream_api) {
+                    (ProxyProtocol::OpenAiChat, ProviderApi::AnthropicMessages) => {
+                        ProxySseMode::AnthropicToOpenAi(
+                            crate::proxy::protocol::AnthropicToOpenAiSseTranslator::new(model),
+                        )
+                    }
+                    (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiCompletions) => {
+                        ProxySseMode::OpenAiToAnthropic(
+                            crate::proxy::protocol::OpenAiToAnthropicSseTranslator::new(model),
+                        )
+                    }
+                    (ProxyProtocol::OpenAiResponses, ProviderApi::OpenAiCompletions) => {
+                        ProxySseMode::OpenAiChatToResponses(
+                            crate::proxy::protocol::OpenAiChatToResponsesSseTranslator::new(model),
+                        )
+                    }
+                    _ => ProxySseMode::Passthrough(upstream_api),
+                }
+            };
+            return ProxyExecutionOutcome::Stream {
+                meta,
+                content_type: "text/event-stream".to_string(),
+                stream: Box::pin(RawSseProxyStream::new(
+                    resp.bytes_stream(),
+                    mode,
+                    reservation,
+                    self.spend_tracker.clone(),
+                    self.event_bus.clone(),
+                    limits,
+                    self.last_pacing.clone(),
+                )),
+            };
+        }
+
+        // Non-streaming 2xx response
+        let raw_bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => {
+                self.spend_tracker.record_upstream_failure();
+                drop(reservation);
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 502,
+                    message: format!("Failed reading upstream response: {e}"),
+                };
+            }
+        };
+
+        let parsed_json: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap_or_default();
+        let usage = match upstream_api {
+            ProviderApi::OpenAiCompletions => extract_openai_chat_usage(&parsed_json),
+            ProviderApi::OpenAiResponses => extract_openai_responses_usage(&parsed_json),
+            ProviderApi::AnthropicMessages => extract_anthropic_usage(&parsed_json),
+            _ => None,
+        }
+        .unwrap_or(TokenUsage::default());
+
+        self.spend_tracker.record_upstream_success();
+        let _ = reservation.reconcile_usage(usage);
+        self.maybe_emit_pacing_change(&limits);
+        let report = self.spend_tracker.report(&limits);
+        let meta = ProxyMetadata {
+            tier: selection.tier.as_str().to_string(),
+            model: model.clone(),
+            budget_state: report.budget_state.as_str().to_string(),
+            spend_today_usd: report.spent_today_usd,
+            downshifted: selection.downshifted,
+            dlp_hits: direct_dlp_hits,
+        };
+
+        let out_bytes = if is_passthrough {
+            raw_bytes
+        } else {
+            let translated = match (req.protocol, upstream_api) {
+                (ProxyProtocol::OpenAiChat, ProviderApi::AnthropicMessages) => {
+                    anthropic_to_openai_chat_response(&parsed_json, &model)
+                }
+                (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiCompletions) => {
+                    openai_chat_to_anthropic_response(&parsed_json, &model)
+                }
+                (ProxyProtocol::OpenAiResponses, ProviderApi::OpenAiCompletions) => {
+                    openai_chat_to_responses_response(&parsed_json, &model)
+                }
+                (ProxyProtocol::OpenAiResponses, ProviderApi::AnthropicMessages) => {
+                    let chat = anthropic_to_openai_chat_response(&parsed_json, &model);
+                    openai_chat_to_responses_response(&chat, &model)
+                }
+                _ => text_to_protocol_response(req.protocol, "", &model, usage),
+            };
+            serde_json::to_vec(&translated).unwrap_or(raw_bytes)
+        };
+
+        ProxyExecutionOutcome::Complete {
+            meta,
+            status_code: 200,
+            content_type: "application/json".to_string(),
+            body: out_bytes,
+        }
+    }
+
+    async fn execute_local_proxy_request(
+        &self,
+        req: crate::proxy::ProxyRequest,
+        downshifted: bool,
+        dlp_hits: usize,
+        est_prompt: u64,
+        limits: &spend::SpendLimits,
+    ) -> crate::proxy::ProxyExecutionOutcome {
+        use crate::proxy::ClientMode;
+
+        let Some(backend) = self.active_local else {
+            return crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code: 503,
+                message: "Local LLM is not available".to_string(),
+            };
+        };
+
+        let priority = match req.client_mode {
+            ClientMode::Interactive => InferencePriority::Interactive,
+            ClientMode::Unattended => InferencePriority::Background,
+        };
+        let permit = self.local_gpu_queue.acquire(priority).await;
+
+        let model = self.config.local_model.clone();
+        let url = match backend {
+            ActiveLocalBackend::LlamaCpp => {
+                openai_compat_chat_completions_url(&self.config.llama_cpp_url)
+            }
+            ActiveLocalBackend::Ollama => format!(
+                "{}/v1/chat/completions",
+                self.config.ollama_url.trim_end_matches('/')
+            ),
+        };
+        let label = format!("Local backend ({})", backend.as_str());
+
+        self.execute_openai_compat_proxy_request(
+            req,
+            spend::ModelTier::Local,
+            &url,
+            &model,
+            &label,
+            downshifted,
+            dlp_hits,
+            est_prompt,
+            limits,
+            Some(permit),
+        )
+        .await
+    }
+
+    async fn execute_peer_local_proxy_request(
+        &self,
+        req: crate::proxy::ProxyRequest,
+        downshifted: bool,
+        dlp_hits: usize,
+        est_prompt: u64,
+        limits: &spend::SpendLimits,
+    ) -> crate::proxy::ProxyExecutionOutcome {
+        let Some(base_url) = self.config.router.effective_peer_local_url() else {
+            return crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code: 503,
+                message: "PeerLocal endpoint is not configured".to_string(),
+            };
+        };
+
+        let model = self.config.router.effective_peer_local_model().to_string();
+        let url = openai_compat_chat_completions_url(base_url);
+
+        self.execute_openai_compat_proxy_request(
+            req,
+            spend::ModelTier::PeerLocal,
+            &url,
+            &model,
+            "PeerLocal backend",
+            downshifted,
+            dlp_hits,
+            est_prompt,
+            limits,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_openai_compat_proxy_request(
+        &self,
+        req: crate::proxy::ProxyRequest,
+        tier: spend::ModelTier,
+        url: &str,
+        model: &str,
+        backend_label: &str,
+        downshifted: bool,
+        dlp_hits: usize,
+        est_prompt: u64,
+        limits: &spend::SpendLimits,
+        permit: Option<LocalGpuPermit>,
+    ) -> crate::proxy::ProxyExecutionOutcome {
+        use crate::proxy::protocol::{
+            anthropic_to_openai_chat_request, extract_openai_chat_usage,
+            openai_chat_to_anthropic_response, openai_chat_to_responses_response,
+            prepare_passthrough_body, responses_to_openai_chat_request, ProxyProtocol,
+        };
+        use crate::proxy::{ProxyExecutionOutcome, ProxyMetadata};
+
+        let _held_permit = permit;
+        let report = self.spend_tracker.report(limits);
+        let model = model.to_string();
+        let meta = ProxyMetadata {
+            tier: tier.as_str().to_string(),
+            model: model.clone(),
+            budget_state: report.budget_state.as_str().to_string(),
+            spend_today_usd: report.spent_today_usd,
+            downshifted,
+            dlp_hits,
+        };
+
+        let body_bytes = match req.protocol {
+            ProxyProtocol::OpenAiChat => {
+                match prepare_passthrough_body(
+                    ProxyProtocol::OpenAiChat,
+                    &req.raw_payload,
+                    &model,
+                    req.stream,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return ProxyExecutionOutcome::ServiceError {
+                            status_code: 400,
+                            message: e.to_string(),
+                        }
+                    }
+                }
+            }
+            ProxyProtocol::OpenAiResponses => {
+                let converted =
+                    responses_to_openai_chat_request(&req.raw_payload, &model, req.stream);
+                serde_json::to_vec(&converted).unwrap_or_default()
+            }
+            ProxyProtocol::AnthropicMessages => {
+                let converted =
+                    anthropic_to_openai_chat_request(&req.raw_payload, &model, req.stream);
+                serde_json::to_vec(&converted).unwrap_or_default()
+            }
+        };
+
+        let resp = match self
+            .http_client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 502,
+                    message: format!("{backend_label} request failed: {e}"),
+                };
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            return ProxyExecutionOutcome::ServiceError {
+                status_code: 502,
+                message: format!("{backend_label} returned {status}: {err_text}"),
+            };
+        }
+
+        if req.stream {
+            let mode = match req.protocol {
+                ProxyProtocol::OpenAiChat => {
+                    ProxySseMode::Passthrough(providers::ProviderApi::OpenAiCompletions)
+                }
+                ProxyProtocol::AnthropicMessages => ProxySseMode::OpenAiToAnthropic(
+                    crate::proxy::protocol::OpenAiToAnthropicSseTranslator::new(model),
+                ),
+                ProxyProtocol::OpenAiResponses => ProxySseMode::OpenAiChatToResponses(
+                    crate::proxy::protocol::OpenAiChatToResponsesSseTranslator::new(model),
+                ),
+            };
+            return ProxyExecutionOutcome::Stream {
+                meta,
+                content_type: "text/event-stream".to_string(),
+                stream: Box::pin(LocalRawSseProxyStream::new(
+                    resp.bytes_stream(),
+                    mode,
+                    self.spend_tracker.clone(),
+                    tier,
+                    est_prompt,
+                    _held_permit,
+                )),
+            };
+        }
+
+        let raw_bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => {
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 502,
+                    message: format!("Failed reading {backend_label} response: {e}"),
+                };
+            }
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap_or_default();
+        let est_comp = extract_openai_chat_usage(&parsed)
+            .map(|u| u.output_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                let text = parsed["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("");
+                (router::estimate_tokens(text) as u64).max(1)
+            });
+        let _ = self
+            .spend_tracker
+            .record_zero_cost_call_for_client(tier, &req.client_name, est_prompt, est_comp)
+            .await;
+
+        let out_bytes = match req.protocol {
+            ProxyProtocol::OpenAiChat => raw_bytes,
+            ProxyProtocol::AnthropicMessages => {
+                serde_json::to_vec(&openai_chat_to_anthropic_response(&parsed, &model))
+                    .unwrap_or(raw_bytes)
+            }
+            ProxyProtocol::OpenAiResponses => {
+                serde_json::to_vec(&openai_chat_to_responses_response(&parsed, &model))
+                    .unwrap_or(raw_bytes)
+            }
+        };
+
+        ProxyExecutionOutcome::Complete {
+            meta,
+            status_code: 200,
+            content_type: "application/json".to_string(),
+            body: out_bytes,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_fallback_cloud_proxy(
+        &self,
+        provider_id: &str,
+        model: &str,
+        tier: spend::ModelTier,
+        downshifted: bool,
+        dlp_hits: usize,
+        protocol: crate::proxy::ProxyProtocol,
+        stream: bool,
+        prompt: &str,
+        reservation: spend::SpendReservation,
+        limits: spend::SpendLimits,
+    ) -> crate::proxy::ProxyExecutionOutcome {
+        use crate::proxy::protocol::text_to_protocol_response;
+        use crate::proxy::{ProxyExecutionOutcome, ProxyMetadata};
+
+        if stream {
             match self
                 .provider_registry
-                .generate_stream_with_usage(&self.http_client, &provider_id, &model, &prompt)
+                .generate_stream_with_usage(&self.http_client, provider_id, model, prompt)
                 .await
             {
                 Ok(chunk_stream) => {
                     self.maybe_emit_pacing_change(&limits);
                     let report = self.spend_tracker.report(&limits);
                     let meta = ProxyMetadata {
-                        tier: selection.tier.as_str().to_string(),
-                        model,
+                        tier: tier.as_str().to_string(),
+                        model: model.to_string(),
                         budget_state: report.budget_state.as_str().to_string(),
                         spend_today_usd: report.spent_today_usd,
-                        downshifted: selection.downshifted,
+                        downshifted,
+                        dlp_hits,
                     };
                     ProxyExecutionOutcome::Stream {
                         meta,
-                        stream: Box::pin(AccountedProxyStream::new(
+                        content_type: "text/event-stream".to_string(),
+                        stream: Box::pin(FallbackAccountedProxyStream::new(
                             chunk_stream,
+                            protocol,
+                            model.to_string(),
                             reservation,
                             self.spend_tracker.clone(),
                             self.event_bus.clone(),
@@ -1824,7 +2666,7 @@ Reply (1-2 sentences max):"#,
         } else {
             match self
                 .provider_registry
-                .generate(&self.http_client, &provider_id, &model, &prompt)
+                .generate(&self.http_client, provider_id, model, prompt)
                 .await
             {
                 Ok(out) => {
@@ -1833,17 +2675,30 @@ Reply (1-2 sentences max):"#,
                     self.maybe_emit_pacing_change(&limits);
                     let report = self.spend_tracker.report(&limits);
                     let meta = ProxyMetadata {
-                        tier: selection.tier.as_str().to_string(),
-                        model,
+                        tier: tier.as_str().to_string(),
+                        model: model.to_string(),
                         budget_state: report.budget_state.as_str().to_string(),
                         spend_today_usd: report.spent_today_usd,
-                        downshifted: selection.downshifted,
+                        downshifted,
+                        dlp_hits,
                     };
+                    let body = serde_json::to_vec(&text_to_protocol_response(
+                        protocol,
+                        &out.text,
+                        model,
+                        spend::TokenUsage {
+                            input_tokens: out.prompt_tokens,
+                            output_tokens: out.completion_tokens,
+                            cache_read_tokens: 0,
+                            cache_creation_tokens: 0,
+                        },
+                    ))
+                    .unwrap_or_default();
                     ProxyExecutionOutcome::Complete {
                         meta,
-                        content: out.text,
-                        prompt_tokens: out.prompt_tokens,
-                        completion_tokens: out.completion_tokens,
+                        status_code: 200,
+                        content_type: "application/json".to_string(),
+                        body,
                     }
                 }
                 Err(e) => {
@@ -1951,6 +2806,11 @@ Provide a concise final response based on these tool results."#,
         self.active_local.is_some()
     }
 
+    /// Check if a PeerLocal (`mesh-llm` / remote GPU) endpoint is configured.
+    pub fn has_peer_local(&self) -> bool {
+        self.config.router.effective_peer_local_url().is_some()
+    }
+
     /// Name of the active local LLM backend, if any (`"ollama"` or `"llama-cpp"`).
     pub fn active_local_backend(&self) -> Option<&'static str> {
         self.active_local.map(ActiveLocalBackend::as_str)
@@ -1959,6 +2819,31 @@ Provide a concise final response based on these tool results."#,
     /// Check if cloud API is available
     async fn has_cloud_api(&self) -> bool {
         self.active_cloud.read().await.is_some()
+    }
+}
+
+fn openai_compat_chat_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else {
+        format!("{}/chat/completions", trimmed)
+    }
+}
+
+struct PermittedTextStream {
+    inner: Pin<Box<dyn Stream<Item = Result<String>> + Send>>,
+    _permit: LocalGpuPermit,
+}
+
+impl Stream for PermittedTextStream {
+    type Item = Result<String>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
     }
 }
 
@@ -2024,17 +2909,6 @@ pub struct UiSpec {
     pub interactive: bool,
     #[serde(default)]
     pub data_bindings: Vec<String>,
-}
-
-fn format_proxy_messages(messages: &[crate::proxy::ProxyMessage]) -> String {
-    if messages.len() == 1 {
-        return messages[0].content.clone();
-    }
-    messages
-        .iter()
-        .map(|m| format!("{}: {}", m.role, m.content))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn emit_pacing_if_changed(
@@ -2153,14 +3027,95 @@ impl Stream for AccountedStream {
     }
 }
 
-struct AccountedProxyStream {
-    inner: AccountedInner,
-    done_emitted: bool,
+enum ProxySseMode {
+    Passthrough(providers::ProviderApi),
+    AnthropicToOpenAi(crate::proxy::protocol::AnthropicToOpenAiSseTranslator),
+    OpenAiToAnthropic(crate::proxy::protocol::OpenAiToAnthropicSseTranslator),
+    OpenAiChatToResponses(crate::proxy::protocol::OpenAiChatToResponsesSseTranslator),
 }
 
-impl AccountedProxyStream {
+impl ProxySseMode {
+    fn process_line(&mut self, line_bytes: &[u8], usage: &mut spend::TokenUsage) -> Vec<Vec<u8>> {
+        let line_str = String::from_utf8_lossy(line_bytes);
+        let trimmed = line_str.trim_end_matches(['\r', '\n']);
+
+        match self {
+            ProxySseMode::Passthrough(api) => {
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    crate::proxy::protocol::tap_sse_usage(*api, data.trim_start(), usage);
+                }
+                vec![line_bytes.to_vec()]
+            }
+            ProxySseMode::AnthropicToOpenAi(t) => {
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    let out = t.process_data_line(data.trim_start());
+                    *usage = t.usage();
+                    out
+                } else {
+                    Vec::new()
+                }
+            }
+            ProxySseMode::OpenAiToAnthropic(t) => {
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    let out = t.process_data_line(data.trim_start());
+                    *usage = t.usage();
+                    out
+                } else {
+                    Vec::new()
+                }
+            }
+            ProxySseMode::OpenAiChatToResponses(t) => {
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    let out = t.process_data_line(data.trim_start());
+                    *usage = t.usage();
+                    out
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, usage: &mut spend::TokenUsage) -> Vec<Vec<u8>> {
+        match self {
+            ProxySseMode::Passthrough(_) => Vec::new(),
+            ProxySseMode::AnthropicToOpenAi(t) => {
+                let out = t.finish();
+                *usage = t.usage();
+                out
+            }
+            ProxySseMode::OpenAiToAnthropic(t) => {
+                let out = t.finish();
+                *usage = t.usage();
+                out
+            }
+            ProxySseMode::OpenAiChatToResponses(t) => {
+                let out = t.finish();
+                *usage = t.usage();
+                out
+            }
+        }
+    }
+}
+
+struct RawSseProxyStream<S> {
+    inner: S,
+    buf: Vec<u8>,
+    pending: std::collections::VecDeque<Vec<u8>>,
+    mode: ProxySseMode,
+    usage: spend::TokenUsage,
+    reservation: Option<spend::SpendReservation>,
+    tracker: SpendTracker,
+    event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+    limits: spend::SpendLimits,
+    last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+    done: bool,
+}
+
+impl<S> RawSseProxyStream<S> {
     fn new(
-        inner: Pin<Box<dyn Stream<Item = Result<providers::ProviderStreamChunk>> + Send>>,
+        inner: S,
+        mode: ProxySseMode,
         reservation: spend::SpendReservation,
         tracker: SpendTracker,
         event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
@@ -2168,28 +3123,286 @@ impl AccountedProxyStream {
         last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
     ) -> Self {
         Self {
-            inner: AccountedInner {
-                inner,
-                reservation: Some(reservation),
-                tracker,
-                event_bus,
-                limits,
-                last_pacing,
-                usage: None,
-            },
-            done_emitted: false,
+            inner,
+            buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            mode,
+            usage: spend::TokenUsage::default(),
+            reservation: Some(reservation),
+            tracker,
+            event_bus,
+            limits,
+            last_pacing,
+            done: false,
         }
+    }
+
+    fn reconcile_on_end(&mut self) {
+        if let Some(res) = self.reservation.take() {
+            self.tracker.record_upstream_success();
+            let _ = res.reconcile_usage(self.usage);
+            emit_pacing_if_changed(
+                &self.tracker,
+                &self.event_bus,
+                &self.last_pacing,
+                &self.limits,
+            );
+        }
+    }
+
+    fn abort_on_error(&mut self) {
+        self.tracker.record_upstream_failure();
+        let _ = self.reservation.take();
     }
 }
 
-impl Stream for AccountedProxyStream {
-    type Item = Result<crate::proxy::ProxyStreamEvent>;
+impl<S, B> Stream for RawSseProxyStream<S>
+where
+    B: AsRef<[u8]>,
+    S: Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
+{
+    type Item = Result<Vec<u8>>;
 
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        use crate::proxy::ProxyStreamEvent;
+        use std::task::Poll;
+
+        let this = &mut *self;
+        loop {
+            if let Some(chunk) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            while let Some(pos) = this.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = this.buf.drain(..=pos).collect();
+                for out in this.mode.process_line(&line, &mut this.usage) {
+                    if !out.is_empty() {
+                        this.pending.push_back(out);
+                    }
+                }
+            }
+
+            if let Some(chunk) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
+
+            match Pin::new(&mut this.inner).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(bytes))) => {
+                    this.buf.extend_from_slice(bytes.as_ref());
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.abort_on_error();
+                    this.done = true;
+                    return Poll::Ready(Some(Err(anyhow!("Stream read error: {e}"))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    if !this.buf.is_empty() {
+                        let tail = std::mem::take(&mut this.buf);
+                        for out in this.mode.process_line(&tail, &mut this.usage) {
+                            if !out.is_empty() {
+                                this.pending.push_back(out);
+                            }
+                        }
+                    }
+                    for out in this.mode.finish(&mut this.usage) {
+                        if !out.is_empty() {
+                            this.pending.push_back(out);
+                        }
+                    }
+                    this.reconcile_on_end();
+                    if let Some(chunk) = this.pending.pop_front() {
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+}
+
+struct LocalRawSseProxyStream<S> {
+    inner: S,
+    buf: Vec<u8>,
+    pending: std::collections::VecDeque<Vec<u8>>,
+    mode: ProxySseMode,
+    usage: spend::TokenUsage,
+    tracker: SpendTracker,
+    tier: spend::ModelTier,
+    prompt_tokens: u64,
+    completion_chars: usize,
+    permit: Option<LocalGpuPermit>,
+    done: bool,
+}
+
+impl<S> LocalRawSseProxyStream<S> {
+    fn new(
+        inner: S,
+        mode: ProxySseMode,
+        tracker: SpendTracker,
+        tier: spend::ModelTier,
+        prompt_tokens: u64,
+        permit: Option<LocalGpuPermit>,
+    ) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            mode,
+            usage: spend::TokenUsage::default(),
+            tracker,
+            tier,
+            prompt_tokens,
+            completion_chars: 0,
+            permit,
+            done: false,
+        }
+    }
+}
+
+impl<S, B> Stream for LocalRawSseProxyStream<S>
+where
+    B: AsRef<[u8]>,
+    S: Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
+{
+    type Item = Result<Vec<u8>>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+
+        let this = &mut *self;
+        loop {
+            if let Some(chunk) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            while let Some(pos) = this.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = this.buf.drain(..=pos).collect();
+                this.completion_chars += line.len();
+                for out in this.mode.process_line(&line, &mut this.usage) {
+                    if !out.is_empty() {
+                        this.pending.push_back(out);
+                    }
+                }
+            }
+
+            if let Some(chunk) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
+
+            match Pin::new(&mut this.inner).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(bytes))) => {
+                    this.buf.extend_from_slice(bytes.as_ref());
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.done = true;
+                    this.permit.take();
+                    return Poll::Ready(Some(Err(anyhow!("Local stream error: {e}"))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    this.permit.take();
+                    if !this.buf.is_empty() {
+                        let tail = std::mem::take(&mut this.buf);
+                        for out in this.mode.process_line(&tail, &mut this.usage) {
+                            if !out.is_empty() {
+                                this.pending.push_back(out);
+                            }
+                        }
+                    }
+                    for out in this.mode.finish(&mut this.usage) {
+                        if !out.is_empty() {
+                            this.pending.push_back(out);
+                        }
+                    }
+                    let comp = if this.usage.output_tokens > 0 {
+                        this.usage.output_tokens
+                    } else {
+                        (this.completion_chars.div_ceil(16)).max(1) as u64
+                    };
+                    let tracker = this.tracker.clone();
+                    let tier = this.tier;
+                    let prompt_tokens = this.prompt_tokens;
+                    tokio::spawn(async move {
+                        let _ = tracker
+                            .record_zero_cost_call_for_client(tier, "default", prompt_tokens, comp)
+                            .await;
+                    });
+                    if let Some(chunk) = this.pending.pop_front() {
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+}
+
+struct FallbackAccountedProxyStream {
+    inner: Pin<Box<dyn Stream<Item = Result<providers::ProviderStreamChunk>> + Send>>,
+    protocol: crate::proxy::ProxyProtocol,
+    model: String,
+    id: String,
+    started: bool,
+    reservation: Option<spend::SpendReservation>,
+    tracker: SpendTracker,
+    event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+    limits: spend::SpendLimits,
+    last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+    usage: Option<(u64, u64)>,
+    done_emitted: bool,
+}
+
+impl FallbackAccountedProxyStream {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        inner: Pin<Box<dyn Stream<Item = Result<providers::ProviderStreamChunk>> + Send>>,
+        protocol: crate::proxy::ProxyProtocol,
+        model: String,
+        reservation: spend::SpendReservation,
+        tracker: SpendTracker,
+        event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
+        limits: spend::SpendLimits,
+        last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+    ) -> Self {
+        Self {
+            inner,
+            protocol,
+            model,
+            id: format!("mycel-{}", uuid::Uuid::new_v4().simple()),
+            started: false,
+            reservation: Some(reservation),
+            tracker,
+            event_bus,
+            limits,
+            last_pacing,
+            usage: None,
+            done_emitted: false,
+        }
+    }
+}
+
+impl Stream for FallbackAccountedProxyStream {
+    type Item = Result<Vec<u8>>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use crate::proxy::ProxyProtocol;
         use providers::ProviderStreamChunk;
         use std::task::Poll;
 
@@ -2198,97 +3411,117 @@ impl Stream for AccountedProxyStream {
         }
 
         loop {
-            match self.inner.inner.as_mut().poll_next(cx) {
+            match self.inner.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(ProviderStreamChunk::Delta(text)))) => {
-                    return Poll::Ready(Some(Ok(ProxyStreamEvent::Delta(text))));
+                    let bytes = match self.protocol {
+                        ProxyProtocol::OpenAiChat => {
+                            let chunk = serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }]
+                            });
+                            format!("data: {chunk}\n\n").into_bytes()
+                        }
+                        ProxyProtocol::OpenAiResponses => {
+                            let ev = serde_json::json!({
+                                "type": "response.output_text.delta",
+                                "delta": text,
+                            });
+                            format!("event: response.output_text.delta\ndata: {ev}\n\n")
+                                .into_bytes()
+                        }
+                        ProxyProtocol::AnthropicMessages => {
+                            let mut buf = Vec::new();
+                            if !self.started {
+                                self.started = true;
+                                let ms = serde_json::json!({
+                                    "type": "message_start",
+                                    "message": { "id": self.id, "type": "message", "role": "assistant", "content": [], "model": self.model }
+                                });
+                                let cbs = serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": 0,
+                                    "content_block": { "type": "text", "text": "" }
+                                });
+                                buf.extend_from_slice(
+                                    format!("event: message_start\ndata: {ms}\n\nevent: content_block_start\ndata: {cbs}\n\n").as_bytes(),
+                                );
+                            }
+                            let cbd = serde_json::json!({
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": { "type": "text_delta", "text": text }
+                            });
+                            buf.extend_from_slice(
+                                format!("event: content_block_delta\ndata: {cbd}\n\n").as_bytes(),
+                            );
+                            buf
+                        }
+                    };
+                    return Poll::Ready(Some(Ok(bytes)));
                 }
                 Poll::Ready(Some(Ok(ProviderStreamChunk::Usage {
                     prompt_tokens,
                     completion_tokens,
                 }))) => {
-                    self.inner.usage = Some((prompt_tokens, completion_tokens));
+                    self.usage = Some((prompt_tokens, completion_tokens));
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    self.inner.abort_on_error();
+                    self.tracker.record_upstream_failure();
+                    let _ = self.reservation.take();
                     self.done_emitted = true;
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Ready(None) => {
-                    let (prompt_tokens, completion_tokens) = self.inner.reconcile_on_end();
                     self.done_emitted = true;
-                    return Poll::Ready(Some(Ok(ProxyStreamEvent::Done {
-                        prompt_tokens,
-                        completion_tokens,
-                    })));
+                    let (prompt_tokens, completion_tokens) = self.usage.unwrap_or((0, 0));
+                    if let Some(res) = self.reservation.take() {
+                        self.tracker.record_upstream_success();
+                        let _ = res.reconcile(prompt_tokens, completion_tokens);
+                        emit_pacing_if_changed(
+                            &self.tracker,
+                            &self.event_bus,
+                            &self.last_pacing,
+                            &self.limits,
+                        );
+                    }
+                    let tail = match self.protocol {
+                        ProxyProtocol::OpenAiChat => {
+                            let chunk = serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                                "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens }
+                            });
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n").into_bytes()
+                        }
+                        ProxyProtocol::OpenAiResponses => {
+                            let ev = serde_json::json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": self.id,
+                                    "object": "response",
+                                    "status": "completed",
+                                    "model": self.model,
+                                    "usage": { "input_tokens": prompt_tokens, "output_tokens": completion_tokens }
+                                }
+                            });
+                            format!("event: response.completed\ndata: {ev}\n\n").into_bytes()
+                        }
+                        ProxyProtocol::AnthropicMessages => {
+                            let md = serde_json::json!({
+                                "type": "message_delta",
+                                "delta": { "stop_reason": "end_turn" },
+                                "usage": { "output_tokens": completion_tokens }
+                            });
+                            format!("event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {md}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n").into_bytes()
+                        }
+                    };
+                    return Poll::Ready(Some(Ok(tail)));
                 }
-            }
-        }
-    }
-}
-
-struct LocalAccountedProxyStream {
-    inner: Pin<Box<dyn Stream<Item = Result<String>> + Send>>,
-    tracker: SpendTracker,
-    prompt_tokens: u64,
-    completion_chars: usize,
-    done_emitted: bool,
-}
-
-impl LocalAccountedProxyStream {
-    fn new(
-        inner: Pin<Box<dyn Stream<Item = Result<String>> + Send>>,
-        tracker: SpendTracker,
-        prompt_tokens: u64,
-    ) -> Self {
-        Self {
-            inner,
-            tracker,
-            prompt_tokens,
-            completion_chars: 0,
-            done_emitted: false,
-        }
-    }
-}
-
-impl Stream for LocalAccountedProxyStream {
-    type Item = Result<crate::proxy::ProxyStreamEvent>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        use crate::proxy::ProxyStreamEvent;
-        use std::task::Poll;
-
-        if self.done_emitted {
-            return Poll::Ready(None);
-        }
-
-        match self.inner.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(text))) => {
-                self.completion_chars += text.len();
-                Poll::Ready(Some(Ok(ProxyStreamEvent::Delta(text))))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                self.done_emitted = true;
-                Poll::Ready(Some(Err(e)))
-            }
-            Poll::Ready(None) => {
-                self.done_emitted = true;
-                let completion_tokens = (self.completion_chars.div_ceil(4)).max(1) as u64;
-                let tracker = self.tracker.clone();
-                let prompt_tokens = self.prompt_tokens;
-                tokio::spawn(async move {
-                    let _ = tracker
-                        .record_local_call(prompt_tokens, completion_tokens)
-                        .await;
-                });
-                Poll::Ready(Some(Ok(ProxyStreamEvent::Done {
-                    prompt_tokens: self.prompt_tokens,
-                    completion_tokens,
-                })))
             }
         }
     }
@@ -2734,35 +3967,46 @@ mod tests {
     async fn test_privacy_refusal_makes_zero_outbound_http_when_local_unavailable() {
         let (url, hits, handle) = spawn_counting_mock_openai(
             "data: [DONE]\n\n",
-            r#"{"choices":[{"message":{"content":"should never happen"}}]}"#,
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
         )
         .await;
-        let (cfg, dir) = cloud_test_config(url, "gpt-4o");
+        let (mut cfg, dir) = cloud_test_config(url, "gpt-4o");
+        cfg.dlp.action = crate::policy::dlp::DlpAction::LocalOnly;
         let router = AiRouter::cloud_only(&cfg).await.unwrap();
         assert!(!router.is_local_available());
 
-        // smart_generate_stream must refuse with zero outbound HTTP
+        // Real secret under LocalOnly with local unavailable -> refused with zero outbound HTTP
         let err1 = router
-            .smart_generate_stream("my password is supersecret", true)
+            .smart_generate_stream(
+                "deploy with sk-ant-api03-AbCdEf1234567890GhIjKlMnOpQr",
+                true,
+            )
             .await
             .err()
-            .expect("sensitive prompt must be refused");
+            .expect("sensitive prompt must be refused under LocalOnly");
         assert!(err1.to_string().to_lowercase().contains("privacy"));
 
-        // execute_proxy_request must also refuse with 403 and zero outbound HTTP
+        // execute_proxy_request with real secret under LocalOnly -> 403 and zero outbound HTTP
         let outcome = router
             .execute_proxy_request(crate::proxy::ProxyRequest {
                 client_name: "test-client".to_string(),
                 client_mode: crate::proxy::ClientMode::Interactive,
                 client_hard_ceiling_usd: None,
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
                 requested_model: "mycel/frontier".to_string(),
-                messages: vec![crate::proxy::ProxyMessage {
-                    role: "user".to_string(),
-                    content: "cat ~/.ssh/id_rsa".to_string(),
-                }],
+                raw_payload: serde_json::json!({
+                    "model": "mycel/frontier",
+                    "messages": [{"role": "user", "content": "aws key AKIAIOSFODNN7EXAMPLE"}],
+                    "max_tokens": 128
+                }),
+                passthrough_headers: std::collections::HashMap::new(),
+                routing_query: "aws key AKIAIOSFODNN7EXAMPLE".to_string(),
+                routing_context: String::new(),
+                estimated_prompt_tokens: 5,
                 max_tokens: 128,
                 stream: false,
                 has_tools: false,
+                ..Default::default()
             })
             .await;
         match outcome {
@@ -2772,11 +4016,63 @@ mod tests {
             _ => panic!("expected 403 ServiceError for sensitive prompt"),
         }
 
+        // Block mode also refuses with zero outbound HTTP
+        let outcome_block = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "test-client".to_string(),
+                dlp_action: Some(crate::policy::dlp::DlpAction::Block),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "mycel/frontier".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "mycel/frontier",
+                    "messages": [{"role": "user", "content": "ghp_1234567890abcdefABCDEF1234567890abcd"}],
+                    "max_tokens": 128
+                }),
+                routing_query: "ghp_1234567890abcdefABCDEF1234567890abcd".to_string(),
+                estimated_prompt_tokens: 5,
+                max_tokens: 128,
+                ..Default::default()
+            })
+            .await;
+        match outcome_block {
+            crate::proxy::ProxyExecutionOutcome::ServiceError { status_code, .. } => {
+                assert_eq!(status_code, 403);
+            }
+            _ => panic!("expected 403 ServiceError for Block action"),
+        }
+
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "privacy refusal must make ZERO outbound HTTP connections"
         );
+
+        // Ordinary coding prose mentioning "password" or ".env" is NOT blocked.
+        let outcome_prose = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "test-client".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "mycel/frontier".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "mycel/frontier",
+                    "messages": [{"role": "user", "content": "How do I read my password from .env in Rust?"}],
+                    "max_tokens": 128
+                }),
+                routing_query: "How do I read my password from .env in Rust?".to_string(),
+                estimated_prompt_tokens: 12,
+                max_tokens: 128,
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(
+            outcome_prose,
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                status_code: 200,
+                ..
+            }
+        ));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2837,14 +4133,17 @@ mod tests {
             enabled: true,
             listen_addr: "127.0.0.1:0".to_string(),
             allow_non_loopback: false,
-            clients: vec![crate::proxy::ProxyClientConfig {
-                name: "opencode".to_string(),
-                key: "client-secret-token".to_string(),
-                key_env: String::new(),
-                mode: crate::proxy::ClientMode::Interactive,
-                hard_ceiling_daily_usd: None,
-            }],
+            ..crate::proxy::ProxyConfig::default()
         };
+        let mut proxy_cfg = proxy_cfg;
+        proxy_cfg.clients = vec![crate::proxy::ProxyClientConfig {
+            name: "opencode".to_string(),
+            key: "client-secret-token".to_string(),
+            key_env: String::new(),
+            mode: crate::proxy::ClientMode::Interactive,
+            hard_ceiling_daily_usd: None,
+            ..Default::default()
+        }];
 
         let server = Arc::new(
             crate::proxy::ProxyServer::bind(proxy_cfg, router.clone())
@@ -2958,6 +4257,973 @@ mod tests {
         server.shutdown();
         let _ = server_join.await;
         upstream_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone)]
+    struct CapturedRequest {
+        path: String,
+        headers: String,
+        body: String,
+    }
+
+    async fn spawn_recording_mock_server(
+        handler: impl Fn(CapturedRequest) -> (u16, &'static str, String) + Send + Sync + 'static,
+    ) -> (
+        String,
+        Arc<tokio::sync::Mutex<Vec<CapturedRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured_clone);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let hdr_end = loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos;
+                                }
+                            }
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let path = hdr_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < hdr_end + 4 + content_len {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[hdr_end + 4..buf.len().min(hdr_end + 4 + content_len)],
+                    )
+                    .to_string();
+
+                    let req = CapturedRequest {
+                        path,
+                        headers: hdr_str,
+                        body,
+                    };
+                    captured.lock().await.push(req.clone());
+                    let (status, ctype, resp_body) = handler(req);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{}", addr), captured, handle)
+    }
+
+    #[tokio::test]
+    async fn test_proxy_openai_tool_calls_responses_and_chunked_1mib_plus() {
+        let (base_url, captured, upstream_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+            if req.path.ends_with("/responses") {
+                if stream {
+                    let sse = concat!(
+                        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"resp-stream\"}\n\n",
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":800}}}}\n\n"
+                    );
+                    (200, "text/event-stream", sse.to_string())
+                } else {
+                    let body = serde_json::json!({
+                        "id": "resp_1",
+                        "object": "response",
+                        "output_text": "resp-ok",
+                        "usage": {
+                            "input_tokens": 1000,
+                            "output_tokens": 20,
+                            "input_tokens_details": { "cached_tokens": 800 }
+                        }
+                    });
+                    (200, "application/json", body.to_string())
+                }
+            } else if stream {
+                let sse = concat!(
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (200, "text/event-stream", sse.to_string())
+            } else {
+                let body = serde_json::json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_42",
+                                "type": "function",
+                                "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 100000,
+                        "completion_tokens": 1000,
+                        "prompt_tokens_details": { "cached_tokens": 80000 }
+                    }
+                });
+                (200, "application/json", body.to_string())
+            }
+        })
+        .await;
+
+        let (mut cfg, dir) = cloud_test_config(format!("{base_url}/v1"), "gpt-4o");
+        cfg.router.soft_target_daily_usd = 10.0;
+        cfg.router.single_call_confirm_usd = 5.0;
+        cfg.router.runaway_velocity_usd_5m = 10.0;
+
+        let router = AiRouter::cloud_only(&cfg).await.unwrap();
+        let proxy_cfg = crate::proxy::ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            clients: vec![crate::proxy::ProxyClientConfig {
+                name: "pi".to_string(),
+                key: "pi-token".to_string(),
+                key_env: String::new(),
+                mode: crate::proxy::ClientMode::Interactive,
+                hard_ceiling_daily_usd: None,
+                ..Default::default()
+            }],
+            ..crate::proxy::ProxyConfig::default()
+        };
+        let server = Arc::new(
+            crate::proxy::ProxyServer::bind(proxy_cfg, router.clone())
+                .await
+                .unwrap(),
+        );
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let sj = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        // 1. > 1 MiB chunked request with tools, tool_calls, tool_call_id, multimodal, response_format
+        let big_pad = "x".repeat(1_200_000);
+        let chat_payload = serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": big_pad },
+                        { "type": "image_url", "image_url": { "url": "https://example.com/a.png" } }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_prev",
+                        "type": "function",
+                        "function": { "name": "ls", "arguments": "{}" }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_prev",
+                    "content": "Cargo.toml"
+                }
+            ],
+            "tools": [{
+                "type": "function",
+                "function": { "name": "read_file", "parameters": { "type": "object" } }
+            }],
+            "tool_choice": "auto",
+            "response_format": { "type": "json_object" },
+            "max_tokens": 50
+        })
+        .to_string();
+
+        // Send via HTTP/1.1 Transfer-Encoding: chunked
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpStream;
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer pi-token\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            for chunk in chat_payload.as_bytes().chunks(262_144) {
+                let hdr = format!("{:x}\r\n", chunk.len());
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&raw);
+            assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "got: {resp_str}");
+            let (_, body) = resp_str.split_once("\r\n\r\n").unwrap();
+            let resp_json: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                resp_json["choices"][0]["message"]["tool_calls"][0]["id"],
+                "call_42"
+            );
+            assert_eq!(resp_json["choices"][0]["finish_reason"], "tool_calls");
+        }
+
+        // Verify upstream received lossless fields
+        {
+            let reqs = captured.lock().await;
+            let sent: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+            assert_eq!(sent["tools"][0]["function"]["name"], "read_file");
+            assert_eq!(sent["tool_choice"], "auto");
+            assert_eq!(sent["response_format"]["type"], "json_object");
+            assert_eq!(sent["messages"][0]["content"][1]["type"], "image_url");
+            assert_eq!(sent["messages"][1]["tool_calls"][0]["id"], "call_prev");
+            assert_eq!(sent["messages"][2]["tool_call_id"], "call_prev");
+        }
+
+        // Verify cached_tokens discount for gpt-4o:
+        // 20,000 uncached * $2.50/M ($0.05) + 80,000 cached * $1.25/M ($0.10) + 1,000 out * $10/M ($0.01) = $0.16
+        let spent_after_1 = router.cloud_spend_today().await;
+        assert!(
+            (spent_after_1 - 0.16).abs() < 1e-6,
+            "expected $0.16 with cached_tokens discount, got {}",
+            spent_after_1
+        );
+
+        // 2. Streaming OpenAI Chat tool_calls delta passthrough
+        let stream_req =
+            r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        let (s_stream, _, b_stream) =
+            http_post_raw(addr, "/v1/chat/completions", Some("pi-token"), stream_req).await;
+        assert_eq!(s_stream, 200);
+        assert!(b_stream.contains("\"tool_calls\""));
+        assert!(b_stream.contains("call_42"));
+        assert!(b_stream.contains("data: [DONE]"));
+
+        // 3. OpenAI /v1/responses non-streaming and streaming passthrough
+        let resp_req = r#"{"model":"gpt-4o","instructions":"be terse","input":"ping","tools":[{"type":"function","name":"ls","parameters":{"type":"object"}}]}"#;
+        let (s_r1, _, b_r1) =
+            http_post_raw(addr, "/v1/responses", Some("pi-token"), resp_req).await;
+        assert_eq!(s_r1, 200, "responses body: {b_r1}");
+        assert!(b_r1.contains("resp-ok"));
+
+        let resp_stream_req = r#"{"model":"gpt-4o","input":"ping","stream":true}"#;
+        let (s_r2, h_r2, b_r2) =
+            http_post_raw(addr, "/v1/responses", Some("pi-token"), resp_stream_req).await;
+        assert_eq!(s_r2, 200);
+        assert!(h_r2.to_ascii_lowercase().contains("text/event-stream"));
+        assert!(b_r2.contains("response.output_text.delta"));
+        assert!(b_r2.contains("resp-stream"));
+
+        {
+            let reqs = captured.lock().await;
+            assert!(reqs.iter().any(|r| r.path == "/v1/responses"));
+        }
+
+        server.shutdown();
+        let _ = sj.await;
+        upstream_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_anthropic_messages_native_and_cross_protocol() {
+        let (anth_url, anth_captured, anth_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+            if stream {
+                let sse = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-20250514\",\"usage\":{\"input_tokens\":100000,\"cache_read_input_tokens\":800000,\"cache_creation_input_tokens\":100000}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10000}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                (200, "text/event-stream", sse.to_string())
+            } else {
+                let body = serde_json::json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-20250514",
+                    "content": [{ "type": "text", "text": "claude-native-ok" }],
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 100000,
+                        "cache_read_input_tokens": 800000,
+                        "cache_creation_input_tokens": 100000,
+                        "output_tokens": 10000
+                    }
+                });
+                (200, "application/json", body.to_string())
+            }
+        })
+        .await;
+
+        let (oai_url, oai_captured, oai_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+            if stream {
+                let sse = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"cheap-translated\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n";
+                (200, "text/event-stream", sse.to_string())
+            } else {
+                let body = serde_json::json!({
+                    "id": "c1",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "cheap-translated" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
+                });
+                (200, "application/json", body.to_string())
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("mycel-anth-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            local_max_tokens: 1024,
+            ..MycelConfig::default()
+        };
+        cfg.router.soft_target_daily_usd = 10.0;
+        cfg.router.single_call_confirm_usd = 5.0;
+        cfg.router.runaway_velocity_usd_5m = 10.0;
+        cfg.router.cheap_provider = "openai".to_string();
+        cfg.router.cheap_model = "gpt-4o-mini".to_string();
+        cfg.providers.insert(
+            "anthropic".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(anth_url),
+                api_key: Some("real-anth-secret".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("{oai_url}/v1")),
+                api_key: Some("real-oai-secret".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = AiRouter::cloud_only(&cfg).await.unwrap();
+        let proxy_cfg = crate::proxy::ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            clients: vec![crate::proxy::ProxyClientConfig {
+                name: "claude-code".to_string(),
+                key: "cc-local-token".to_string(),
+                key_env: String::new(),
+                mode: crate::proxy::ClientMode::Interactive,
+                hard_ceiling_daily_usd: None,
+                ..Default::default()
+            }],
+            ..crate::proxy::ProxyConfig::default()
+        };
+        let server = Arc::new(
+            crate::proxy::ProxyServer::bind(proxy_cfg, router.clone())
+                .await
+                .unwrap(),
+        );
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let sj = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        let anth_payload = serde_json::json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 1024,
+            "system": [{ "type": "text", "text": "You are Claude Code.", "cache_control": { "type": "ephemeral" } }],
+            "tools": [{
+                "name": "bash",
+                "description": "Execute shell",
+                "input_schema": { "type": "object" },
+                "cache_control": { "type": "ephemeral" }
+            }],
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+        .to_string();
+
+        // 1. Native Anthropic /v1/messages using x-api-key + anthropic-version + anthropic-beta
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpStream;
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: cc-local-token\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                anth_payload.len(),
+                anth_payload
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            sock.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "got: {resp_str}");
+            assert!(resp_str.contains("claude-native-ok"));
+        }
+
+        // Verify upstream received real Anthropic key, headers, system, tools, cache_control
+        {
+            let reqs = anth_captured.lock().await;
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].path, "/v1/messages");
+            let hdr_lower = reqs[0].headers.to_ascii_lowercase();
+            assert!(hdr_lower.contains("x-api-key: real-anth-secret"));
+            assert!(!hdr_lower.contains("cc-local-token"));
+            assert!(hdr_lower.contains("anthropic-version: 2023-06-01"));
+            assert!(hdr_lower.contains("anthropic-beta: prompt-caching-2024-07-31"));
+            let sent: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+            assert_eq!(sent["system"][0]["cache_control"]["type"], "ephemeral");
+            assert_eq!(sent["tools"][0]["cache_control"]["type"], "ephemeral");
+        }
+
+        // Verify Anthropic cache pricing: $1.065
+        let spent = router.cloud_spend_today().await;
+        assert!(
+            (spent - 1.065).abs() < 1e-6,
+            "expected $1.065 for Anthropic cache usage, got {}",
+            spent
+        );
+
+        // 2. Streaming Anthropic /v1/messages passthrough
+        let anth_stream_payload = serde_json::json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 1024,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+        .to_string();
+        let (s_as, h_as, b_as) = http_post_raw(
+            addr,
+            "/v1/messages",
+            Some("cc-local-token"),
+            &anth_stream_payload,
+        )
+        .await;
+        assert_eq!(s_as, 200);
+        assert!(h_as.to_ascii_lowercase().contains("text/event-stream"));
+        assert!(b_as.contains("event: content_block_delta"));
+        assert!(b_as.contains("input_json_delta"));
+        assert!(b_as.contains("event: message_stop"));
+
+        // 3. Cross-protocol: Anthropic /v1/messages with model="mycel/cheap" -> OpenAI gpt-4o-mini
+        let cheap_payload = serde_json::json!({
+            "model": "mycel/cheap",
+            "max_tokens": 256,
+            "system": "Be brief.",
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+        .to_string();
+        let (s_cr, _, b_cr) =
+            http_post_raw(addr, "/v1/messages", Some("cc-local-token"), &cheap_payload).await;
+        assert_eq!(s_cr, 200, "cross-protocol body: {b_cr}");
+        let cr_json: serde_json::Value = serde_json::from_str(&b_cr).unwrap();
+        assert_eq!(cr_json["type"], "message");
+        assert_eq!(cr_json["content"][0]["text"], "cheap-translated");
+
+        {
+            let reqs = oai_captured.lock().await;
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].path, "/v1/chat/completions");
+        }
+
+        server.shutdown();
+        let _ = sj.await;
+        anth_handle.abort();
+        oai_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_dlp_redact_block_local_only_and_scoped_tier_brokering() {
+        let (oai_url, oai_captured, oai_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let user_text = v["messages"][0]["content"].as_str().unwrap_or("");
+            let body = serde_json::json!({
+                "id": "c1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("echo:{user_text}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("mycel-dlp-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            local_max_tokens: 1024,
+            ..MycelConfig::default()
+        };
+        cfg.router.soft_target_daily_usd = 10.0;
+        cfg.router.cheap_provider = "openai".to_string();
+        cfg.router.cheap_model = "gpt-4o-mini".to_string();
+        cfg.router.frontier_provider = "openai".to_string();
+        cfg.router.frontier_model = "gpt-4o".to_string();
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("{oai_url}/v1")),
+                api_key: Some("host-upstream-provider-secret".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = AiRouter::cloud_only(&cfg).await.unwrap();
+        let proxy_cfg = crate::proxy::ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            token: "global-proxy-token".to_string(),
+            clients: vec![
+                crate::proxy::ProxyClientConfig {
+                    name: "redactor".to_string(),
+                    key: "tok-redact".to_string(),
+                    dlp_action: Some(crate::policy::dlp::DlpAction::Redact),
+                    allowed_tiers: Some(vec!["cheap".to_string(), "frontier".to_string()]),
+                    ..Default::default()
+                },
+                crate::proxy::ProxyClientConfig {
+                    name: "blocker".to_string(),
+                    key: "tok-block".to_string(),
+                    dlp_action: Some(crate::policy::dlp::DlpAction::Block),
+                    ..Default::default()
+                },
+                crate::proxy::ProxyClientConfig {
+                    name: "cheap-only".to_string(),
+                    key: "tok-cheap".to_string(),
+                    dlp_action: Some(crate::policy::dlp::DlpAction::LocalOnly),
+                    allowed_tiers: Some(vec!["cheap".to_string()]),
+                    ..Default::default()
+                },
+            ],
+            ..crate::proxy::ProxyConfig::default()
+        };
+
+        let server = Arc::new(
+            crate::proxy::ProxyServer::bind(proxy_cfg, router.clone())
+                .await
+                .unwrap(),
+        );
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let sj = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        let raw_secret = "sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx";
+
+        // 1. DlpAction::Redact scrubs secret before upstream, returns X-Mycel-Dlp-Hits: 1,
+        //    and injects host-side upstream key without leaking client token.
+        let redact_payload = serde_json::json!({
+            "model": "mycel/frontier",
+            "messages": [{"role": "user", "content": format!("Check key {raw_secret}")}]
+        })
+        .to_string();
+        let (s1, h1, b1) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("tok-redact"),
+            &redact_payload,
+        )
+        .await;
+        assert_eq!(s1, 200, "body: {b1}");
+        assert!(h1.to_ascii_lowercase().contains("x-mycel-dlp-hits: 1"));
+        assert!(!b1.contains(raw_secret));
+        assert!(b1.contains("<<MYCEL_SEC_1>>"));
+
+        {
+            let reqs = oai_captured.lock().await;
+            assert_eq!(reqs.len(), 1);
+            assert!(!reqs[0].body.contains(raw_secret));
+            assert!(reqs[0].body.contains("<<MYCEL_SEC_1>>"));
+            let hdr_lower = reqs[0].headers.to_ascii_lowercase();
+            assert!(hdr_lower.contains("authorization: bearer host-upstream-provider-secret"));
+            assert!(!hdr_lower.contains("tok-redact"));
+        }
+
+        // 2. Rehydration when requested via X-Mycel-Dlp-Rehydrate: true restores original secret.
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpStream;
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-redact\r\nX-Mycel-Dlp-Rehydrate: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                redact_payload.len(),
+                redact_payload
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            sock.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+            assert!(resp_str.contains(raw_secret));
+        }
+
+        // 3. DlpAction::Block refuses with 403 + X-Mycel-Dlp-Hits: 1 and zero upstream calls.
+        let hits_before_block = oai_captured.lock().await.len();
+        let (s2, h2, _) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("tok-block"),
+            &redact_payload,
+        )
+        .await;
+        assert_eq!(s2, 403);
+        assert!(h2.to_ascii_lowercase().contains("x-mycel-dlp-hits: 1"));
+        assert_eq!(oai_captured.lock().await.len(), hits_before_block);
+
+        // 4. DlpAction::LocalOnly with local unavailable refuses with 403 + X-Mycel-Dlp-Hits: 1.
+        let (s3, h3, _) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("tok-cheap"),
+            &redact_payload,
+        )
+        .await;
+        assert_eq!(s3, 403);
+        assert!(h3.to_ascii_lowercase().contains("x-mycel-dlp-hits: 1"));
+        assert_eq!(oai_captured.lock().await.len(), hits_before_block);
+
+        // 5. Scoped allowed_tiers refuses frontier for cheap-only client (403), allows cheap (200).
+        let frontier_clean = serde_json::json!({
+            "model": "mycel/frontier",
+            "messages": [{"role": "user", "content": "How do I read a .env file?"}]
+        })
+        .to_string();
+        let (s4, _, _) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("tok-cheap"),
+            &frontier_clean,
+        )
+        .await;
+        assert_eq!(s4, 403);
+
+        let cheap_clean = serde_json::json!({
+            "model": "mycel/cheap",
+            "messages": [{"role": "user", "content": "How do I read a .env file?"}]
+        })
+        .to_string();
+        let (s5, h5, _) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("tok-cheap"),
+            &cheap_clean,
+        )
+        .await;
+        assert_eq!(s5, 200);
+        assert!(!h5.to_ascii_lowercase().contains("x-mycel-dlp-hits"));
+
+        // 6. Global proxy token also works for ordinary coding prompt.
+        let (s6, _, _) = http_post_raw(
+            addr,
+            "/v1/chat/completions",
+            Some("global-proxy-token"),
+            &frontier_clean,
+        )
+        .await;
+        assert_eq!(s6, 200);
+
+        server.shutdown();
+        let _ = sj.await;
+        oai_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_interactive_session_preempts_background_on_local_gpu() {
+        let (addr, _recorded) = spawn_mock_llama_cpp_server(true, true).await;
+        let closed_ollama = closed_localhost_url().await;
+        let mut config = offline_test_config(
+            LocalBackend::LlamaCpp,
+            format!("http://{}/v1", addr),
+            closed_ollama,
+        );
+        config.router.local_max_concurrent = 1;
+
+        let router = AiRouter::new(&config).await.unwrap();
+        assert_eq!(router.local_gpu_queue().max_concurrent(), 1);
+
+        // Hold the sole local GPU slot so subsequent requests must queue.
+        let held = router
+            .local_gpu_queue()
+            .acquire(InferencePriority::Normal)
+            .await;
+
+        let completion_order = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let bg_router = router.clone();
+        let bg_order = Arc::clone(&completion_order);
+        let bg_task = tokio::spawn(async move {
+            let outcome = bg_router
+                .execute_proxy_request(crate::proxy::ProxyRequest {
+                    client_name: "cron-agent".to_string(),
+                    client_mode: crate::proxy::ClientMode::Unattended,
+                    protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                    requested_model: "mycel/local".to_string(),
+                    raw_payload: serde_json::json!({
+                        "model": "mycel/local",
+                        "messages": [{"role": "user", "content": "cron summary"}]
+                    }),
+                    routing_query: "cron summary".to_string(),
+                    estimated_prompt_tokens: 4,
+                    max_tokens: 64,
+                    ..Default::default()
+                })
+                .await;
+            assert!(matches!(
+                outcome,
+                crate::proxy::ProxyExecutionOutcome::Complete {
+                    status_code: 200,
+                    ..
+                }
+            ));
+            bg_order.lock().unwrap().push("background");
+        });
+
+        while router.local_queue_stats().queued_background < 1 {
+            tokio::task::yield_now().await;
+        }
+
+        let int_router = router.clone();
+        let int_order = Arc::clone(&completion_order);
+        let int_task = tokio::spawn(async move {
+            let outcome = int_router
+                .execute_proxy_request(crate::proxy::ProxyRequest {
+                    client_name: "pi-tui".to_string(),
+                    client_mode: crate::proxy::ClientMode::Interactive,
+                    protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                    requested_model: "mycel/local".to_string(),
+                    raw_payload: serde_json::json!({
+                        "model": "mycel/local",
+                        "messages": [{"role": "user", "content": "interactive prompt"}]
+                    }),
+                    routing_query: "interactive prompt".to_string(),
+                    estimated_prompt_tokens: 4,
+                    max_tokens: 64,
+                    ..Default::default()
+                })
+                .await;
+            assert!(matches!(
+                outcome,
+                crate::proxy::ProxyExecutionOutcome::Complete {
+                    status_code: 200,
+                    ..
+                }
+            ));
+            int_order.lock().unwrap().push("interactive");
+        });
+
+        while router.local_queue_stats().queued_interactive < 1 {
+            tokio::task::yield_now().await;
+        }
+
+        // Release slot -> Interactive harness must run before queued Background/Unattended job.
+        drop(held);
+        int_task.await.unwrap();
+        bg_task.await.unwrap();
+
+        assert_eq!(
+            *completion_order.lock().unwrap(),
+            vec!["interactive", "background"]
+        );
+        assert_eq!(router.local_queue_stats().in_flight, 0);
+        let _ = std::fs::remove_dir_all(&config.context_path);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_peer_local_routing_and_sensitive_overflow() {
+        let (peer_url, peer_captured, peer_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let model = v["model"].as_str().unwrap_or("");
+            let body = serde_json::json!({
+                "id": "peer-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("peer-ok:{model}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let (cloud_url, cloud_captured, cloud_handle) = spawn_recording_mock_server(|_req| {
+            let body = serde_json::json!({
+                "id": "cloud-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "cloud-ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let (mut cfg, dir) = cloud_test_config(format!("{cloud_url}/v1"), "gpt-4o");
+        cfg.router.peer_local_url = Some(format!("{peer_url}/v1"));
+        cfg.router.allow_peer_local_for_sensitive = false;
+        cfg.dlp.action = crate::policy::dlp::DlpAction::LocalOnly;
+
+        // 1. Local unavailable + peer_local_url configured -> auto routes to PeerLocal (model "mesh") without touching cloud.
+        let router_strict = AiRouter::cloud_only(&cfg).await.unwrap();
+        let auto_outcome = router_strict
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "pi".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "mycel/auto".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "mycel/auto",
+                    "messages": [{"role": "user", "content": "summarize Cargo.toml"}]
+                }),
+                routing_query: "summarize Cargo.toml".to_string(),
+                estimated_prompt_tokens: 5,
+                max_tokens: 64,
+                ..Default::default()
+            })
+            .await;
+        match auto_outcome {
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                meta,
+                status_code,
+                body,
+                ..
+            } => {
+                assert_eq!(status_code, 200);
+                assert_eq!(meta.tier, "peer_local");
+                assert_eq!(meta.model, "mesh");
+                let text = String::from_utf8_lossy(&body);
+                assert!(text.contains("peer-ok:mesh"), "got {text}");
+            }
+            _ => panic!("expected Complete from PeerLocal"),
+        }
+        assert_eq!(cloud_captured.lock().await.len(), 0);
+        assert_eq!(peer_captured.lock().await.len(), 1);
+
+        // 2. Sensitive prompt with allow_peer_local_for_sensitive=false -> 403 and zero calls to peer or cloud.
+        let blocked_outcome = router_strict
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "pi".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "mycel/auto".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "mycel/auto",
+                    "messages": [{"role": "user", "content": "use sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx"}]
+                }),
+                routing_query: "use sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx".to_string(),
+                estimated_prompt_tokens: 8,
+                max_tokens: 64,
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(
+            blocked_outcome,
+            crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code: 403,
+                ..
+            }
+        ));
+        assert_eq!(cloud_captured.lock().await.len(), 0);
+        assert_eq!(peer_captured.lock().await.len(), 1);
+
+        // 3. Sensitive prompt with allow_peer_local_for_sensitive=true -> routes to trusted PeerLocal (never public cloud).
+        cfg.router.allow_peer_local_for_sensitive = true;
+        cfg.router.peer_local_model = Some("qwen3:32b".to_string());
+        let router_trusted = AiRouter::cloud_only(&cfg).await.unwrap();
+        let trusted_outcome = router_trusted
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "pi".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "mycel/frontier".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "mycel/frontier",
+                    "messages": [{"role": "user", "content": "use sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx"}]
+                }),
+                routing_query: "use sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx".to_string(),
+                estimated_prompt_tokens: 8,
+                max_tokens: 64,
+                ..Default::default()
+            })
+            .await;
+        match trusted_outcome {
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                meta,
+                status_code,
+                body,
+                ..
+            } => {
+                assert_eq!(status_code, 200);
+                assert_eq!(meta.tier, "peer_local");
+                assert_eq!(meta.model, "qwen3:32b");
+                let text = String::from_utf8_lossy(&body);
+                assert!(text.contains("peer-ok:qwen3:32b"), "got {text}");
+            }
+            _ => panic!("expected Complete from trusted PeerLocal"),
+        }
+        assert_eq!(cloud_captured.lock().await.len(), 0);
+        assert_eq!(peer_captured.lock().await.len(), 2);
+
+        peer_handle.abort();
+        cloud_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

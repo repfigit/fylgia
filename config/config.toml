@@ -163,15 +163,6 @@ bittensor_subnet = 0  # TBD
 share_patterns = false  # Opt-in to share learned patterns
 differential_privacy_epsilon = 1.0
 
-[wine]
-# Windows application compatibility via Wine (opt-in, off by default)
-enabled = false
-wine_binary = "wine"
-sandbox_with_bwrap = true
-allow_network = false
-timeout_secs = 60
-# prefix_root = "/var/lib/mycel/wine-prefixes"
-
 [mesh]
 # Personal device mesh (sync between your devices). Off by default: no UDP
 # port is opened and nothing is advertised or synced while disabled.

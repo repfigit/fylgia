@@ -17,7 +17,10 @@ use clap::Parser;
 use futures::Stream;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod agent_bus;
 mod ai;
+mod audit;
+mod cli;
 mod codegen;
 #[cfg(feature = "collective")]
 mod collective;
@@ -29,47 +32,17 @@ mod executor;
 mod intent;
 mod ipc;
 mod mcp;
+mod memory;
 mod models;
 mod policy;
 mod proxy;
 mod recovery;
 mod selfdev;
+mod service;
 mod sync;
 mod ui;
-#[cfg(feature = "wine")]
-mod wine;
 
 use crate::config::MycelConfig;
-
-#[derive(Parser, Debug)]
-#[command(name = "mycel")]
-#[command(about = "Mycel OS Runtime - The intelligent network beneath everything")]
-#[command(version)]
-struct Args {
-    /// Configuration file path
-    #[arg(short, long, default_value = "/etc/mycel/config.toml")]
-    config: String,
-
-    /// Run in development mode (no root required)
-    #[arg(long)]
-    dev: bool,
-
-    /// Verbose logging
-    #[arg(short, long)]
-    verbose: bool,
-
-    /// Skip loading the local LLM (cloud-only mode)
-    #[arg(long)]
-    no_local_llm: bool,
-
-    /// Skip collective network connection (local-only mode)
-    #[arg(long)]
-    no_collective: bool,
-
-    /// Run as daemon (no interactive CLI)
-    #[arg(long)]
-    daemon: bool,
-}
 
 fn print_banner() {
     // Minimal - the OS speaks for itself
@@ -77,7 +50,17 @@ fn print_banner() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let parsed = cli::Cli::parse();
+    let args = match parsed.mode() {
+        cli::CliMode::Client(cmd) => {
+            if let Err(e) = cli::run_client(cmd, parsed.socket.as_deref()).await {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        cli::CliMode::Daemon(daemon_args) => daemon_args,
+    };
 
     // Initialize logging - quiet by default, verbose only when requested
     // Can override with RUST_LOG env var
@@ -172,8 +155,6 @@ async fn main() -> Result<()> {
         collective::CollectiveService::new(&config, args.no_collective).await?;
     #[cfg(not(feature = "collective"))]
     let _ = args.no_collective;
-    #[cfg(feature = "wine")]
-    let wine_service = wine::WineService::new(&config);
 
     // Create the main runtime
     let runtime = MycelRuntime {
@@ -190,8 +171,6 @@ async fn main() -> Result<()> {
         command_registry,
         #[cfg(feature = "collective")]
         collective_service,
-        #[cfg(feature = "wine")]
-        wine_service,
         event_bus,
     };
 
@@ -287,8 +266,6 @@ pub struct MycelRuntime {
     pub command_registry: commands::CommandRegistry,
     #[cfg(feature = "collective")]
     pub collective_service: collective::CollectiveService,
-    #[cfg(feature = "wine")]
-    pub wine_service: wine::WineService,
     pub event_bus: tokio::sync::broadcast::Sender<events::SystemEvent>,
 }
 
@@ -406,21 +383,6 @@ impl MycelRuntime {
                             self.emit_execution_failed(&report, class);
                         }
                         return Ok(RuntimeResponse::Text(report.combined_output()));
-                    }
-                    #[cfg(feature = "wine")]
-                    policy::PendingAction::RunWindowsApp {
-                        app_name,
-                        exe_path,
-                        args,
-                    } => {
-                        let res = self
-                            .wine_service
-                            .run_windows_app(&app_name, &exe_path, &args)
-                            .await?;
-                        return Ok(RuntimeResponse::Text(format!(
-                            "wine {} exited (success={}, code={:?}):\n{}",
-                            res.app_name, res.success, res.exit_code, res.stdout
-                        )));
                     }
                 }
             }
@@ -1595,8 +1557,6 @@ mod tests {
         let collective_service = collective::CollectiveService::new(&config, false)
             .await
             .unwrap();
-        #[cfg(feature = "wine")]
-        let wine_service = wine::WineService::new(&config);
 
         MycelRuntime {
             config,
@@ -1612,8 +1572,6 @@ mod tests {
             command_registry,
             #[cfg(feature = "collective")]
             collective_service,
-            #[cfg(feature = "wine")]
-            wine_service,
             event_bus,
         }
     }

@@ -10,6 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::policy::dlp::{DlpAction, DlpConfig, DlpScanner};
+
 use super::spend::{BudgetPacingState, ModelTier};
 
 /// Where a query should be routed.
@@ -17,6 +19,8 @@ use super::spend::{BudgetPacingState, ModelTier};
 pub enum Route {
     /// Must stay on-device. Cloud is not an option (privacy).
     LocalOnly,
+    /// Route to a trusted peer GPU host (`mesh-llm` / Tailscale / WireGuard).
+    PeerLocal,
     /// Prefer local, but escalate to cloud if the answer looks inadequate.
     LocalWithEscalation,
     /// Go straight to cloud (too big, too hard, or local unavailable).
@@ -24,21 +28,25 @@ pub enum Route {
 }
 
 impl Route {
-    /// Whether this route permits cloud inference at all.
+    /// Whether this route permits public cloud inference at all.
     /// Used by callers deciding if escalation is even an option.
     #[allow(dead_code)]
     pub fn allows_cloud(self) -> bool {
-        !matches!(self, Route::LocalOnly)
+        matches!(self, Route::LocalWithEscalation | Route::Cloud)
     }
 }
 
-/// 3-tier routing decision produced by `AutoRouter::select_tier`.
+/// 4-tier routing decision produced by `AutoRouter::select_tier`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierSelection {
     pub tier: ModelTier,
     pub pacing: BudgetPacingState,
     pub downshifted: bool,
     pub sensitive_blocked: bool,
+}
+
+fn default_local_max_concurrent() -> usize {
+    1
 }
 
 /// Configuration for the router.
@@ -72,6 +80,40 @@ pub struct RouterConfig {
     pub frontier_provider: String,
     /// Configured frontier-tier model id (optional override).
     pub frontier_model: String,
+    /// Max concurrent requests dispatched to the local GPU queue (default: 1).
+    #[serde(default = "default_local_max_concurrent")]
+    pub local_max_concurrent: usize,
+    /// Optional OpenAI-compatible peer GPU endpoint (e.g. `http://127.0.0.1:9337/v1` for `mesh-llm`).
+    #[serde(default)]
+    pub peer_local_url: Option<String>,
+    /// Optional model name for `PeerLocal` requests (defaults to `"mesh"` when URL is set).
+    #[serde(default)]
+    pub peer_local_model: Option<String>,
+    /// Allow `LocalOnly` overflow to route to the trusted `PeerLocal` GPU host (never public cloud).
+    #[serde(default)]
+    pub allow_peer_local_for_sensitive: bool,
+    /// Structured outbound DLP configuration.
+    #[serde(default)]
+    pub dlp: DlpConfig,
+}
+
+impl RouterConfig {
+    /// Returns the configured `PeerLocal` base URL if non-empty.
+    pub fn effective_peer_local_url(&self) -> Option<&str> {
+        self.peer_local_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the configured `PeerLocal` model name, defaulting to `"mesh"`.
+    pub fn effective_peer_local_model(&self) -> &str {
+        self.peer_local_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mesh")
+    }
 }
 
 impl Default for RouterConfig {
@@ -90,6 +132,11 @@ impl Default for RouterConfig {
             cheap_model: String::new(),
             frontier_provider: String::new(),
             frontier_model: String::new(),
+            local_max_concurrent: default_local_max_concurrent(),
+            peer_local_url: None,
+            peer_local_model: None,
+            allow_peer_local_for_sensitive: false,
+            dlp: DlpConfig::default(),
         }
     }
 }
@@ -102,6 +149,7 @@ pub struct AutoRouter {
 }
 
 impl AutoRouter {
+    #[allow(dead_code)]
     pub fn new(config: RouterConfig, local_available: bool, cloud_available: bool) -> Self {
         Self {
             config,
@@ -110,20 +158,64 @@ impl AutoRouter {
         }
     }
 
+    pub fn with_dlp(
+        mut config: RouterConfig,
+        dlp: DlpConfig,
+        local_available: bool,
+        cloud_available: bool,
+    ) -> Self {
+        config.dlp = dlp;
+        Self::new(config, local_available, cloud_available)
+    }
+
+    fn has_dlp_hits(&self, query: &str, context: &str) -> bool {
+        if !self.config.dlp.enabled {
+            return false;
+        }
+        let scanner = DlpScanner::new(self.config.dlp.clone());
+        !scanner.scan_str(query).hits.is_empty() || !scanner.scan_str(context).hits.is_empty()
+    }
+
+    fn has_peer_local(&self) -> bool {
+        self.config.effective_peer_local_url().is_some()
+    }
+
     /// Decide where to route a query. `cloud_spent_today_usd` is the caller's
     /// running total for budget enforcement.
     pub fn route(&self, query: &str, context: &str, cloud_spent_today_usd: f64) -> Route {
-        // 1. Privacy FIRST: sensitive content NEVER leaves the device, even if local is down.
-        if is_sensitive(query) || is_sensitive(context) {
-            return Route::LocalOnly;
+        let est = estimate_tokens(query) + estimate_tokens(context);
+        let local_overflow = !self.local_available || est > self.config.local_ctx_safe_tokens;
+        let peer_available = self.has_peer_local();
+
+        // 1. Privacy FIRST: obey structured DLP policy when secrets are detected.
+        //    Under `DlpAction::Redact`, callers scrub secrets before forwarding to cloud.
+        if self.has_dlp_hits(query, context) {
+            match self.config.dlp.action {
+                DlpAction::Block => return Route::LocalOnly,
+                DlpAction::LocalOnly => {
+                    if local_overflow
+                        && self.config.allow_peer_local_for_sensitive
+                        && peer_available
+                    {
+                        return Route::PeerLocal;
+                    }
+                    return Route::LocalOnly;
+                }
+                DlpAction::Redact => {}
+            }
         }
 
-        // 2. Cloud availability.
+        // 2. PeerLocal absorbs local unavailability / context overflow before paid cloud.
+        if local_overflow && peer_available {
+            return Route::PeerLocal;
+        }
+
+        // 3. Cloud availability.
         if !self.cloud_available {
             return Route::LocalOnly;
         }
 
-        // 3. Budget / hard cap: over the daily cloud cap => stay local.
+        // 4. Budget / hard cap: over the daily cloud cap => stay local.
         if self.config.cloud_budget_daily_usd > 0.0
             && cloud_spent_today_usd >= self.config.cloud_budget_daily_usd
         {
@@ -135,18 +227,17 @@ impl AutoRouter {
             return Route::Cloud;
         }
 
-        // 4. Size: too big for the local context window.
-        let est = estimate_tokens(query) + estimate_tokens(context);
+        // 5. Size: too big for the local context window.
         if est > self.config.local_ctx_safe_tokens {
             return Route::Cloud;
         }
 
-        // 5. Task type: known-hard for small local models.
+        // 6. Task type: known-hard for small local models.
         if is_known_hard_task(query) && !self.config.prefer_fast {
             return Route::Cloud;
         }
 
-        // 6. Default: local, escalate if inadequate.
+        // 7. Default: local, escalate if inadequate.
         if self.config.escalate_on_low_confidence {
             Route::LocalWithEscalation
         } else {
@@ -154,7 +245,7 @@ impl AutoRouter {
         }
     }
 
-    /// Select a 3-tier model target (`Local`, `Cheap`, `Frontier`) with soft-pacing downshift.
+    /// Select a 4-tier model target (`Local`, `PeerLocal`, `Cheap`, `Frontier`) with soft-pacing downshift.
     pub fn select_tier(
         &self,
         query: &str,
@@ -163,31 +254,92 @@ impl AutoRouter {
         pacing: BudgetPacingState,
         has_tools: bool,
     ) -> TierSelection {
-        // 1. Privacy FIRST: never spill sensitive prompts off-host.
-        if is_sensitive(query) || is_sensitive(context) {
-            return TierSelection {
-                tier: ModelTier::Local,
-                pacing,
-                downshifted: false,
-                sensitive_blocked: !self.local_available,
-            };
+        let est = estimate_tokens(query) + estimate_tokens(context);
+        let local_overflow = !self.local_available || est > self.config.local_ctx_safe_tokens;
+        let peer_available = self.has_peer_local();
+
+        // 1. Privacy FIRST: enforce structured DLP policy when secrets are detected.
+        if self.has_dlp_hits(query, context) {
+            match self.config.dlp.action {
+                DlpAction::Block => {
+                    return TierSelection {
+                        tier: ModelTier::Local,
+                        pacing,
+                        downshifted: false,
+                        sensitive_blocked: true,
+                    };
+                }
+                DlpAction::LocalOnly => {
+                    if local_overflow
+                        && self.config.allow_peer_local_for_sensitive
+                        && peer_available
+                    {
+                        return TierSelection {
+                            tier: ModelTier::PeerLocal,
+                            pacing,
+                            downshifted: false,
+                            sensitive_blocked: false,
+                        };
+                    }
+                    return TierSelection {
+                        tier: ModelTier::Local,
+                        pacing,
+                        downshifted: false,
+                        sensitive_blocked: !self.local_available,
+                    };
+                }
+                DlpAction::Redact => {
+                    // Scrubbed before forwarding to upstream cloud.
+                }
+            }
         }
 
-        // 2. Cloud unavailable => Local.
-        if !self.cloud_available {
+        // 2. Explicit PeerLocal request when configured.
+        if requested_tier == Some(ModelTier::PeerLocal) && peer_available {
             return TierSelection {
-                tier: ModelTier::Local,
+                tier: ModelTier::PeerLocal,
                 pacing,
                 downshifted: false,
                 sensitive_blocked: false,
             };
         }
 
-        // 3. RunawayPaused / HardCeiling => Local if available, else keep requested so caller returns 402.
+        // 3. Cloud unavailable => Local (or PeerLocal on overflow when configured).
+        if !self.cloud_available {
+            let tier = if local_overflow && peer_available {
+                ModelTier::PeerLocal
+            } else {
+                ModelTier::Local
+            };
+            return TierSelection {
+                tier,
+                pacing,
+                downshifted: false,
+                sensitive_blocked: false,
+            };
+        }
+
+        // 4. RunawayPaused / HardCeiling => Local (or PeerLocal on overflow) if available, else keep requested so caller returns 402.
         if matches!(
             pacing,
             BudgetPacingState::RunawayPaused | BudgetPacingState::HardCeiling
         ) {
+            if self.local_available && est <= self.config.local_ctx_safe_tokens {
+                return TierSelection {
+                    tier: ModelTier::Local,
+                    pacing,
+                    downshifted: requested_tier.is_some_and(|t| t != ModelTier::Local),
+                    sensitive_blocked: false,
+                };
+            }
+            if peer_available {
+                return TierSelection {
+                    tier: ModelTier::PeerLocal,
+                    pacing,
+                    downshifted: requested_tier.is_some_and(|t| t != ModelTier::PeerLocal),
+                    sensitive_blocked: false,
+                };
+            }
             if self.local_available {
                 return TierSelection {
                     tier: ModelTier::Local,
@@ -204,14 +356,12 @@ impl AutoRouter {
             };
         }
 
-        let est = estimate_tokens(query) + estimate_tokens(context);
+        // 5. Normal / Conserve / OverTarget routing with PeerLocal preferred over paid tiers on local overflow.
+        let hard_task = is_known_hard_task(query) && !self.config.prefer_fast;
         let needs_frontier = match requested_tier {
             Some(ModelTier::Frontier) => true,
-            Some(ModelTier::Cheap) | Some(ModelTier::Local) => false,
-            None => {
-                (is_known_hard_task(query) && !self.config.prefer_fast)
-                    || est > self.config.local_ctx_safe_tokens
-            }
+            Some(ModelTier::Cheap) | Some(ModelTier::Local) | Some(ModelTier::PeerLocal) => false,
+            None => hard_task || (est > self.config.local_ctx_safe_tokens && !peer_available),
         };
 
         if needs_frontier {
@@ -240,10 +390,31 @@ impl AutoRouter {
             };
         }
 
-        let tier = if self.local_available {
-            ModelTier::Local
+        if let Some(ModelTier::Local) = requested_tier {
+            let tier = if self.local_available {
+                ModelTier::Local
+            } else if peer_available {
+                ModelTier::PeerLocal
+            } else {
+                ModelTier::Cheap
+            };
+            return TierSelection {
+                tier,
+                pacing,
+                downshifted: false,
+                sensitive_blocked: false,
+            };
+        }
+
+        // Auto (None) or unavailable PeerLocal fallback:
+        let tier = if !self.local_available || est > self.config.local_ctx_safe_tokens {
+            if peer_available {
+                ModelTier::PeerLocal
+            } else {
+                ModelTier::Cheap
+            }
         } else {
-            ModelTier::Cheap
+            ModelTier::Local
         };
 
         TierSelection {
@@ -261,96 +432,12 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
-/// Detect content that must not leave the device.
+/// Detect content containing structured secrets using the default DLP scanner.
 ///
-/// Checks credentials, secret keys, sensitive dotfiles (`.ssh`, `.gnupg`, `.env`),
-/// and PII patterns. Ordinary coding paths (e.g. `/home/dev/project/src/main.rs`)
-/// are allowed to route to cloud.
+/// Ordinary coding prose mentioning words like `"secret"`, `"password"`, or
+/// `".env"` does NOT trigger this check.
 pub fn is_sensitive(text: &str) -> bool {
-    let lower = text.to_lowercase();
-
-    // Credentials, secrets, and sensitive dotfiles
-    const SECRET_MARKERS: &[&str] = &[
-        "password",
-        "passwd",
-        "api_key",
-        "apikey",
-        "secret",
-        "private_key",
-        "begin rsa private key",
-        "begin openssh private key",
-        "begin pgp private key",
-        "bearer ",
-        "sk-ant-",
-        "sk-or-",
-        "sk-",   // generic API key prefix
-        "ghp_",  // GitHub PAT
-        "gho_",  // GitHub OAuth
-        "xoxb-", // Slack bot token
-        "akia",  // AWS access key id
-        "-----begin",
-        "~/.ssh",
-        "/.ssh/",
-        "~/.gnupg",
-        "/.gnupg/",
-        ".env",
-    ];
-    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
-        return true;
-    }
-
-    // PII patterns
-    if contains_email_like(text) || contains_ssn_like(text) || contains_card_like(text) {
-        return true;
-    }
-
-    false
-}
-
-fn contains_email_like(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'@' && i > 0 && i + 3 < bytes.len() {
-            let after = &text[i..];
-            if after.contains('.') && !after.chars().take(2).any(|c| c.is_whitespace()) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn contains_ssn_like(text: &str) -> bool {
-    for w in text.split_whitespace() {
-        let w = w.trim_matches(|c: char| !c.is_ascii_digit() && c != '-');
-        let parts: Vec<&str> = w.split('-').collect();
-        if parts.len() == 3
-            && parts[0].len() == 3
-            && parts[1].len() == 2
-            && parts[2].len() == 4
-            && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn contains_card_like(text: &str) -> bool {
-    let mut run = 0;
-    for c in text.chars() {
-        if c.is_ascii_digit() {
-            run += 1;
-            if run >= 15 {
-                return true;
-            }
-        } else if c == ' ' || c == '-' {
-            continue;
-        } else {
-            run = 0;
-        }
-    }
-    false
+    !DlpScanner::default().scan_str(text).hits.is_empty()
 }
 
 /// Detect task types that small local models handle poorly.
@@ -423,38 +510,106 @@ mod tests {
     }
 
     #[test]
-    fn test_sensitive_stays_local_even_when_local_unavailable() {
-        let r = router(false, true);
-        assert_eq!(r.route("my password is hunter2", "", 0.0), Route::LocalOnly);
-        assert_eq!(
-            r.route("send this to sk-or-abc123", "", 0.0),
-            Route::LocalOnly
-        );
-        assert_eq!(
-            r.route("email me at bob@example.com", "", 0.0),
-            Route::LocalOnly
-        );
-        assert_eq!(r.route("cat ~/.ssh/id_rsa", "", 0.0), Route::LocalOnly);
-        assert_eq!(r.route("read .env.production", "", 0.0), Route::LocalOnly);
+    fn test_dlp_actions_on_real_secrets_and_ordinary_prose() {
+        let secret_prompt = "deploy with sk-ant-api03-AbCdEf1234567890GhIjKlMnOpQr";
+        let coding_prose = "refactor the entire codebase to read password and secret from .env";
 
-        let sel = r.select_tier(
-            "cat ~/.ssh/id_rsa",
+        // Ordinary coding prose is never blocked or forced local under any DLP action.
+        for action in [DlpAction::Redact, DlpAction::LocalOnly, DlpAction::Block] {
+            let cfg = RouterConfig {
+                dlp: DlpConfig {
+                    action,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let r = AutoRouter::new(cfg, true, true);
+            assert_eq!(r.route(coding_prose, "", 0.0), Route::Cloud);
+            let sel = r.select_tier(
+                coding_prose,
+                "",
+                Some(ModelTier::Frontier),
+                BudgetPacingState::Normal,
+                false,
+            );
+            assert_eq!(sel.tier, ModelTier::Frontier);
+            assert!(!sel.sensitive_blocked);
+        }
+
+        // LocalOnly forces local when local is available, and blocks when local is down.
+        let local_only_cfg = RouterConfig {
+            dlp: DlpConfig {
+                action: DlpAction::LocalOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r_local_up = AutoRouter::new(local_only_cfg.clone(), true, true);
+        assert_eq!(r_local_up.route(secret_prompt, "", 0.0), Route::LocalOnly);
+        let sel_up = r_local_up.select_tier(
+            secret_prompt,
             "",
             Some(ModelTier::Frontier),
             BudgetPacingState::Normal,
             false,
         );
-        assert_eq!(sel.tier, ModelTier::Local);
-        assert!(sel.sensitive_blocked);
+        assert_eq!(sel_up.tier, ModelTier::Local);
+        assert!(!sel_up.sensitive_blocked);
+
+        let r_local_down = AutoRouter::new(local_only_cfg, false, true);
+        assert_eq!(r_local_down.route(secret_prompt, "", 0.0), Route::LocalOnly);
+        let sel_down = r_local_down.select_tier(
+            secret_prompt,
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Normal,
+            false,
+        );
+        assert_eq!(sel_down.tier, ModelTier::Local);
+        assert!(sel_down.sensitive_blocked);
+
+        // Block refuses unconditionally even when local is available.
+        let block_cfg = RouterConfig {
+            dlp: DlpConfig {
+                action: DlpAction::Block,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r_block = AutoRouter::new(block_cfg, true, true);
+        let sel_block = r_block.select_tier(
+            secret_prompt,
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Normal,
+            false,
+        );
+        assert!(sel_block.sensitive_blocked);
+
+        // Redact allows routing to cloud (callers scrub before sending).
+        let r_redact = router(false, true);
+        assert_eq!(r_redact.route(secret_prompt, "", 0.0), Route::Cloud);
+        let sel_redact = r_redact.select_tier(
+            secret_prompt,
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Normal,
+            false,
+        );
+        assert_eq!(sel_redact.tier, ModelTier::Frontier);
+        assert!(!sel_redact.sensitive_blocked);
     }
 
     #[test]
     fn test_ordinary_home_coding_paths_not_sensitive() {
         assert!(!is_sensitive("edit /home/dev/project/src/main.rs"));
         assert!(!is_sensitive(r"open C:\Users\dev\code\app.rs"));
-        assert!(is_sensitive("cat ~/.ssh/id_rsa"));
-        assert!(is_sensitive("cat /home/dev/.ssh/authorized_keys"));
-        assert!(is_sensitive("load .env"));
+        assert!(!is_sensitive("load .env and read process.env.SECRET"));
+        assert!(!is_sensitive("my password variable in config"));
+        assert!(is_sensitive(
+            "key is sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx"
+        ));
+        assert!(is_sensitive("aws key AKIAIOSFODNN7EXAMPLE"));
     }
 
     #[test]
@@ -552,5 +707,169 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens(&"x".repeat(400)), 100);
+    }
+
+    #[test]
+    fn test_router_config_toml_backwards_compatible_defaults() {
+        let empty_cfg: RouterConfig = toml::from_str("").unwrap();
+        assert_eq!(empty_cfg.local_ctx_safe_tokens, 3000);
+        assert_eq!(empty_cfg.local_max_concurrent, 1);
+        assert_eq!(empty_cfg.peer_local_url, None);
+        assert_eq!(empty_cfg.peer_local_model, None);
+        assert_eq!(empty_cfg.effective_peer_local_url(), None);
+        assert_eq!(empty_cfg.effective_peer_local_model(), "mesh");
+        assert!(!empty_cfg.allow_peer_local_for_sensitive);
+
+        let legacy_toml = r#"
+            local_ctx_safe_tokens = 2048
+            cloud_budget_daily_usd = 3.5
+            prefer_fast = true
+            cheap_provider = "openai"
+            cheap_model = "gpt-4o-mini"
+        "#;
+        let legacy_cfg: RouterConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(legacy_cfg.local_ctx_safe_tokens, 2048);
+        assert_eq!(legacy_cfg.cloud_budget_daily_usd, 3.5);
+        assert!(legacy_cfg.prefer_fast);
+        assert_eq!(legacy_cfg.local_max_concurrent, 1);
+        assert_eq!(legacy_cfg.peer_local_url, None);
+        assert!(!legacy_cfg.allow_peer_local_for_sensitive);
+
+        let peer_toml = r#"
+            peer_local_url = "http://127.0.0.1:9337/v1"
+            allow_peer_local_for_sensitive = true
+            local_max_concurrent = 2
+        "#;
+        let peer_cfg: RouterConfig = toml::from_str(peer_toml).unwrap();
+        assert_eq!(
+            peer_cfg.effective_peer_local_url(),
+            Some("http://127.0.0.1:9337/v1")
+        );
+        assert_eq!(peer_cfg.effective_peer_local_model(), "mesh");
+        assert!(peer_cfg.allow_peer_local_for_sensitive);
+        assert_eq!(peer_cfg.local_max_concurrent, 2);
+    }
+
+    #[test]
+    fn test_peer_local_routing_between_local_and_cheap() {
+        let cfg = RouterConfig {
+            local_ctx_safe_tokens: 100,
+            peer_local_url: Some("http://127.0.0.1:9337/v1".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Local available & fits -> stays Local.
+        let r_up = AutoRouter::new(cfg.clone(), true, true);
+        let sel_local = r_up.select_tier("hi", "", None, BudgetPacingState::Normal, false);
+        assert_eq!(sel_local.tier, ModelTier::Local);
+        assert_eq!(r_up.route("hi", "", 0.0), Route::LocalWithEscalation);
+
+        // 2. Local unavailable -> prefers PeerLocal over paid Cheap.
+        let r_down = AutoRouter::new(cfg.clone(), false, true);
+        let sel_peer = r_down.select_tier("hi", "", None, BudgetPacingState::Normal, false);
+        assert_eq!(sel_peer.tier, ModelTier::PeerLocal);
+        assert_eq!(r_down.route("hi", "", 0.0), Route::PeerLocal);
+        assert!(!Route::PeerLocal.allows_cloud());
+
+        // 3. Context exceeds local_ctx_safe_tokens -> prefers PeerLocal over paid Frontier/Cheap.
+        let big = "x".repeat(800); // ~200 tokens > 100
+        let sel_overflow = r_up.select_tier(&big, "", None, BudgetPacingState::Normal, false);
+        assert_eq!(sel_overflow.tier, ModelTier::PeerLocal);
+        assert_eq!(r_up.route(&big, "", 0.0), Route::PeerLocal);
+
+        // 4. Explicit Frontier request still goes to Frontier.
+        let sel_frontier = r_up.select_tier(
+            "hi",
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Normal,
+            false,
+        );
+        assert_eq!(sel_frontier.tier, ModelTier::Frontier);
+
+        // 5. When peer_local_url is unset, local unavailable falls back to Cheap / Cloud.
+        let no_peer = AutoRouter::new(
+            RouterConfig {
+                local_ctx_safe_tokens: 100,
+                ..Default::default()
+            },
+            false,
+            true,
+        );
+        assert_eq!(
+            no_peer
+                .select_tier("hi", "", None, BudgetPacingState::Normal, false)
+                .tier,
+            ModelTier::Cheap
+        );
+        assert_eq!(no_peer.route("hi", "", 0.0), Route::Cloud);
+    }
+
+    #[test]
+    fn test_allow_peer_local_for_sensitive_behavior() {
+        let secret = "deploy with sk-ant-api03-AbCdEf1234567890GhIjKlMnOpQr";
+
+        // Default (allow_peer_local_for_sensitive = false): LocalOnly with local down NEVER routes to PeerLocal or cloud.
+        let strict_cfg = RouterConfig {
+            local_ctx_safe_tokens: 100,
+            peer_local_url: Some("http://127.0.0.1:9337/v1".to_string()),
+            allow_peer_local_for_sensitive: false,
+            dlp: DlpConfig {
+                action: DlpAction::LocalOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r_strict_down = AutoRouter::new(strict_cfg.clone(), false, true);
+        let sel_blocked =
+            r_strict_down.select_tier(secret, "", None, BudgetPacingState::Normal, false);
+        assert_eq!(sel_blocked.tier, ModelTier::Local);
+        assert!(sel_blocked.sensitive_blocked);
+        assert_eq!(r_strict_down.route(secret, "", 0.0), Route::LocalOnly);
+
+        // Opt-in (allow_peer_local_for_sensitive = true): LocalOnly overflow routes to trusted PeerLocal.
+        let peer_cfg = RouterConfig {
+            allow_peer_local_for_sensitive: true,
+            ..strict_cfg
+        };
+        // Local up & fits -> stays Local.
+        let r_peer_up = AutoRouter::new(peer_cfg.clone(), true, true);
+        let sel_local = r_peer_up.select_tier(secret, "", None, BudgetPacingState::Normal, false);
+        assert_eq!(sel_local.tier, ModelTier::Local);
+        assert!(!sel_local.sensitive_blocked);
+        assert_eq!(r_peer_up.route(secret, "", 0.0), Route::LocalOnly);
+
+        // Local down -> routes to PeerLocal without blocking, never public cloud.
+        let r_peer_down = AutoRouter::new(peer_cfg.clone(), false, true);
+        let sel_peer = r_peer_down.select_tier(
+            secret,
+            "",
+            Some(ModelTier::Frontier),
+            BudgetPacingState::Normal,
+            false,
+        );
+        assert_eq!(sel_peer.tier, ModelTier::PeerLocal);
+        assert!(!sel_peer.sensitive_blocked);
+        assert_eq!(r_peer_down.route(secret, "", 0.0), Route::PeerLocal);
+
+        // Local up but context overflows -> routes to PeerLocal.
+        let big_secret = format!("{secret} {}", "x".repeat(800));
+        let sel_overflow =
+            r_peer_up.select_tier(&big_secret, "", None, BudgetPacingState::Normal, false);
+        assert_eq!(sel_overflow.tier, ModelTier::PeerLocal);
+        assert!(!sel_overflow.sensitive_blocked);
+        assert_eq!(r_peer_up.route(&big_secret, "", 0.0), Route::PeerLocal);
+
+        // DlpAction::Block still refuses unconditionally even when allow_peer_local_for_sensitive = true.
+        let block_cfg = RouterConfig {
+            dlp: DlpConfig {
+                action: DlpAction::Block,
+                ..Default::default()
+            },
+            ..peer_cfg
+        };
+        let r_block = AutoRouter::new(block_cfg, false, true);
+        let sel_block = r_block.select_tier(secret, "", None, BudgetPacingState::Normal, false);
+        assert!(sel_block.sensitive_blocked);
     }
 }

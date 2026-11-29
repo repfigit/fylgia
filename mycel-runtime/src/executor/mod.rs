@@ -34,43 +34,17 @@ use tracing::{debug, info, warn};
 
 use crate::config::{MycelConfig, SandboxConfig, SandboxMode};
 
+pub mod backend;
+#[allow(unused_imports)]
+pub use backend::{
+    backend_for, bwrap_args, bwrap_available, container_args, container_runtime_available,
+    resolve_backend, resolve_backend_for_os, seatbelt_args, seatbelt_available, seatbelt_profile,
+    BwrapBackend, ContainerBackend, SandboxBackend, SandboxBackendKind, SandboxCommand,
+    SandboxContext, SeatbeltBackend, DEFAULT_CONTAINER_IMAGE,
+};
+
 /// Maximum bytes captured from each of stdout and stderr.
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
-
-/// Where the program file is mounted inside the sandbox.
-const SANDBOX_CODE_DIR: &str = "/run/mycel-exec";
-
-/// Credential and session locations hidden from sandboxed code. Directories
-/// are replaced by an empty tmpfs, files by /dev/null. Relative to $HOME.
-const HIDDEN_HOME_PATHS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".azure",
-    ".kube",
-    ".docker",
-    ".password-store",
-    ".config/gh",
-    ".config/gcloud",
-    ".config/mycel",
-    ".local/share/keyrings",
-    ".local/share/mycel",
-    ".mozilla",
-    ".config/google-chrome",
-    ".config/chromium",
-    ".netrc",
-    ".git-credentials",
-    ".pgpass",
-    ".npmrc",
-    ".pypirc",
-    ".bash_history",
-    ".zsh_history",
-    ".python_history",
-];
-
-/// Absolute system paths hidden from sandboxed code. `/sys/class/net` is the
-/// host's sysfs view (not namespaced) and would list host interface names.
-const HIDDEN_SYSTEM_PATHS: &[&str] = &["/etc/mycel", "/var/lib/mycel", "/root", "/sys/class/net"];
 
 /// Code executor - runs AI-generated code inside the configured sandbox.
 #[derive(Clone)]
@@ -82,20 +56,30 @@ impl CodeExecutor {
     pub fn new(config: &MycelConfig) -> Result<Self> {
         match config.sandbox.mode {
             SandboxMode::Bwrap => {
-                if bwrap_available(&config.sandbox.bwrap_path) {
+                let backend = backend_for(config.sandbox.backend);
+                let resolved = backend.kind();
+                if backend.is_available(&config.sandbox) {
                     info!(
-                        "Code executor: bubblewrap sandbox (network: {})",
+                        "Code executor: {} sandbox (network: {})",
+                        resolved.as_str(),
                         if config.sandbox.allow_network {
                             "on"
                         } else {
                             "off"
                         }
                     );
-                } else {
+                } else if resolved == SandboxBackendKind::Bwrap {
                     warn!(
                         "Code executor: bubblewrap not found at '{}'; code execution will be \
                          refused. Install bubblewrap or set [sandbox] mode = \"host\".",
                         config.sandbox.bwrap_path
+                    );
+                } else {
+                    warn!(
+                        "Code executor: {} sandbox unavailable; code execution will be \
+                         refused. Install {} or set [sandbox] mode = \"host\".",
+                        resolved.as_str(),
+                        resolved.as_str()
                     );
                 }
             }
@@ -267,27 +251,51 @@ impl CodeExecutor {
         let inner = self.inner_argv(language);
         let mut cmd = match self.config.sandbox.mode {
             SandboxMode::Bwrap => {
-                if !bwrap_available(&self.config.sandbox.bwrap_path) {
+                let backend = backend_for(self.config.sandbox.backend);
+                let resolved = backend.kind();
+                if !backend.is_available(&self.config.sandbox) {
                     let mut report = self.base_report(language);
                     report.sandbox_unavailable = true;
-                    report.stderr = format!(
-                        "sandbox unavailable: bubblewrap not found at '{}'. Refusing to run \
-                         generated code on the host. Install bubblewrap, or set \
-                         [sandbox] mode = \"host\" to opt out.",
-                        self.config.sandbox.bwrap_path
-                    );
+                    report.stderr = if resolved == SandboxBackendKind::Bwrap {
+                        format!(
+                            "sandbox unavailable: bubblewrap not found at '{}'. Refusing to run \
+                             generated code on the host. Install bubblewrap, or set \
+                             [sandbox] mode = \"host\" to opt out.",
+                            self.config.sandbox.bwrap_path
+                        )
+                    } else {
+                        format!(
+                            "sandbox unavailable: {} not available on this host. Refusing to run \
+                             generated code on the host.",
+                            resolved.as_str()
+                        )
+                    };
                     report.duration_ms = start.elapsed().as_millis() as u64;
                     return Ok(report);
                 }
-                let args = bwrap_args(
-                    &self.config.sandbox,
-                    &inner,
-                    script,
-                    &dirs::home_dir(),
-                    &self.instance_hidden_paths(),
-                );
-                let mut c = Command::new(&self.config.sandbox.bwrap_path);
-                c.args(&args);
+                let home = dirs::home_dir();
+                let extra_hidden = self.instance_hidden_paths();
+                let scmd = backend.build_command(&SandboxContext {
+                    config: &self.config.sandbox,
+                    inner_argv: &inner,
+                    script_path: script,
+                    home_dir: &home,
+                    extra_hidden: &extra_hidden,
+                    memory_mb: self.config.execution_memory_mb,
+                });
+                let mut c = Command::new(&scmd.program);
+                c.args(&scmd.args);
+                if resolved == SandboxBackendKind::Seatbelt {
+                    let home_s = home
+                        .as_ref()
+                        .map(|h| h.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "/tmp".to_string());
+                    c.env_clear()
+                        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                        .env("LANG", "C.UTF-8")
+                        .env("TMPDIR", "/tmp")
+                        .env("HOME", home_s);
+                }
                 c
             }
             SandboxMode::Host => {
@@ -468,152 +476,6 @@ fn kill_group(pgid: u32) {
     if let Err(e) = killpg(Pid::from_raw(raw), Signal::SIGKILL) {
         debug!("killpg({}) failed: {}", pgid, e);
     }
-}
-
-/// Whether bwrap can be executed.
-fn bwrap_available(path: &str) -> bool {
-    std::process::Command::new(path)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// Expand a leading `~` against `home`.
-fn expand_home(p: &str, home: &Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(rest) = p.strip_prefix("~/") {
-        home.as_ref().map(|h| h.join(rest))
-    } else if p == "~" {
-        home.clone()
-    } else {
-        Some(PathBuf::from(p))
-    }
-}
-
-/// Build the bwrap argument list. `inner` is the command run inside the
-/// sandbox; the script path inside the sandbox is appended to it. Hidden
-/// paths are resolved through symlinks and skipped if they don't exist.
-fn bwrap_args(
-    cfg: &SandboxConfig,
-    inner: &[String],
-    script: &Path,
-    home: &Option<PathBuf>,
-    extra_hidden: &[PathBuf],
-) -> Vec<String> {
-    let mut a: Vec<String> = Vec::new();
-    fn push(a: &mut Vec<String>, items: &[&str]) {
-        a.extend(items.iter().map(|s| s.to_string()));
-    }
-
-    // Read-only view of the host, fresh /dev and /proc, private /run and /tmp.
-    push(
-        &mut a,
-        &["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"],
-    );
-    push(&mut a, &["--tmpfs", "/run"]);
-    let tmp_bytes = u64::from(cfg.tmp_size_mb) * 1024 * 1024;
-    a.extend([
-        "--size".to_string(),
-        tmp_bytes.to_string(),
-        "--tmpfs".to_string(),
-        "/tmp".to_string(),
-    ]);
-
-    // Explicitly writable directories (applied before hidden-path masks so
-    // masks like ~/.ssh and runtime state always win even if ~ is writable).
-    for w in cfg
-        .writable_paths
-        .iter()
-        .filter_map(|p| expand_home(p, home))
-    {
-        if let Ok(real) = std::fs::canonicalize(&w) {
-            if real.is_dir() {
-                let s = real.to_string_lossy().to_string();
-                a.extend(["--bind".to_string(), s.clone(), s]);
-            }
-        }
-    }
-
-    // Hide credential and runtime-state locations.
-    let mut hidden: Vec<PathBuf> = HIDDEN_SYSTEM_PATHS.iter().map(PathBuf::from).collect();
-    if let Some(h) = home {
-        hidden.extend(HIDDEN_HOME_PATHS.iter().map(|p| h.join(p)));
-    }
-    hidden.extend(cfg.hidden_paths.iter().filter_map(|p| expand_home(p, home)));
-    hidden.extend(extra_hidden.iter().cloned());
-    let mut seen = std::collections::HashSet::new();
-    for p in hidden {
-        // Resolve symlinks so the mount lands on the real location.
-        let Ok(real) = std::fs::canonicalize(&p) else {
-            continue; // doesn't exist: nothing to hide
-        };
-        if real == Path::new("/") || !seen.insert(real.clone()) {
-            continue;
-        }
-        let s = real.to_string_lossy().to_string();
-        if real.is_dir() {
-            a.extend(["--tmpfs".to_string(), s]);
-        } else {
-            a.extend(["--ro-bind".to_string(), "/dev/null".to_string(), s]);
-        }
-    }
-
-    // The program, read-only, under the private /run.
-    let inside = format!(
-        "{}/{}",
-        SANDBOX_CODE_DIR,
-        script
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_else(|| "program".to_string())
-    );
-    a.extend([
-        "--ro-bind".to_string(),
-        script.to_string_lossy().to_string(),
-        inside.clone(),
-    ]);
-
-    // Namespaces: everything (network only if explicitly allowed). No
-    // capabilities, no nested user namespaces, no controlling terminal.
-    push(
-        &mut a,
-        &["--unshare-all", "--unshare-user", "--disable-userns"],
-    );
-    if cfg.allow_network {
-        push(&mut a, &["--share-net"]);
-    }
-    push(
-        &mut a,
-        &["--cap-drop", "ALL", "--die-with-parent", "--new-session"],
-    );
-
-    // Minimal environment.
-    push(
-        &mut a,
-        &[
-            "--clearenv",
-            "--setenv",
-            "PATH",
-            "/usr/local/bin:/usr/bin:/bin",
-        ],
-    );
-    push(
-        &mut a,
-        &["--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp"],
-    );
-    let home_s = home
-        .as_ref()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/tmp".to_string());
-    a.extend(["--setenv".to_string(), "HOME".to_string(), home_s]);
-    push(&mut a, &["--chdir", "/tmp"]);
-
-    a.push("--".to_string());
-    a.extend(inner.iter().cloned());
-    a.push(inside);
-    a
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

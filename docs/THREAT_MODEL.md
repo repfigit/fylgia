@@ -125,7 +125,7 @@ Mycel OS is an AI-native operating system where users interact through natural l
 3. The sandbox tool (`bubblewrap` / `bwrap`) is correctly implemented
 4. The user's home directory permissions are correct
 5. Network traffic to external services is encrypted (HTTPS/TLS)
-6. Experimental subsystems (`--features wine`, `--features collective`) are quarantined behind compile-time feature flags and disabled by default
+6. Experimental subsystems (`--features collective`) are quarantined behind compile-time feature flags and disabled by default
 
 ## Out of Scope
 
