@@ -1,8 +1,8 @@
 # Mycel
 
-**A cross-OS AI agent governance, memory, and cost-routing sidecar.**
+**The single-binary Rust sidecar that stops coding agents from burning $100 in a runaway loop or leaking `.env` secrets — in 60 seconds, with zero infra.**
 
-Mycel (`mycel-runtime`) is a single-binary Rust daemon + CLI that sits between your AI agent harnesses (**OpenCode, Hermes Agent, Pi, OpenClaw, Cline, Goose, Claude Code**, and custom clients) and your host—providing **3-layer spend governance** (daily, monthly, per-client, runaway breakers), **multi-protocol loopback proxy** (OpenAI `/v1/chat/completions`, `/v1/responses`, and Anthropic `/v1/messages`), **structured outbound DLP & credential brokering**, **local-first MCP memory + Agent Bus**, **pluggable cross-OS sandboxing** (`bwrap`, macOS Seatbelt, opt-in rootless Podman/Docker), and **signed corporate policy bundles**.
+Mycel (`mycel`, also aliased as `mycel-runtime`) sits on loopback (`127.0.0.1:11435`) between your coding agents (**Claude Code, Codex, OpenCode, Hermes Agent, Pi, OpenClaw, Cline, Goose**, and custom clients) and upstream providers—delivering **3-layer spend governance** (daily/monthly/per-client ceilings + runaway breakers), **multi-protocol loopback proxy** (OpenAI `/v1/chat/completions`, `/v1/responses`, and native Anthropic `/v1/messages`), **structured outbound DLP & credential brokering**, **local-first MCP memory + Agent Bus**, **pluggable cross-OS sandboxing** (`bwrap`, macOS Seatbelt, opt-in rootless Podman/Docker), and **signed corporate policy bundles**.
 
 ---
 
@@ -35,95 +35,74 @@ Mycel (`mycel-runtime`) is a single-binary Rust daemon + CLI that sits between y
 
 ---
 
-## Quick Start
+## 60-Second Quick Start
 
-### 1. Prerequisites
-- Linux with `bubblewrap` (`sudo apt install bubblewrap` or `sudo xbps-install bubblewrap`)
-- Rust toolchain (to build from source) and Python 3.10+ (for `tools/mycel-cli.py`)
-- Optional local model server: **Ollama** (`ollama pull qwen3:8b`) or **`llama-server`** on `127.0.0.1:8080`
-
-### 2. Build & Run
+### 1. Install or Build
+- **Prebuilt binaries:** Download the tarball for Linux (`x86_64` / `aarch64` static `musl`) or macOS (`aarch64` / `x86_64`) from GitHub Releases (contains both `mycel` and the backwards-compatible `mycel-runtime` binary).
+- **Or build from source:** Requires the Rust toolchain (and `bubblewrap` on Linux for sandboxed execution: `sudo apt install bubblewrap` or `sudo xbps-install bubblewrap`). Optional local inference: **Ollama** (`ollama pull qwen3:8b`) or **`llama-server`** on `127.0.0.1:8080`.
 
 ```bash
 git clone https://github.com/repfigit/mycel-os.git
 cd mycel-os/mycel-runtime
 
-# Build the slim sidecar (default excludes experimental collective)
-cargo build --release
-
-# Run tests (353 default / 368 with --all-features)
-cargo test
-
-# Start in development daemon mode (socket: /tmp/mycel-dev.sock, token: /tmp/mycel-dev.token)
-./target/release/mycel-runtime serve --dev --daemon --config ../config/config.toml
+# Build both `mycel` and `mycel-runtime` (zero Python/Node runtime required)
+cargo build --release --bin mycel --bin mycel-runtime
+export PATH="$PWD/target/release:$PATH"
 ```
 
-In a second terminal, use the built-in Rust CLI (zero Python dependency; auto-reads `/tmp/mycel-dev.token`):
+### 2. Zero-Config Onboarding (`mycel up`)
+
+Export whichever provider key(s) you already have and a local proxy key, then run `mycel up`:
 
 ```bash
-./target/release/mycel-runtime status
-./target/release/mycel-runtime providers
-./target/release/mycel-runtime report
-./target/release/mycel-runtime memory add "Use bwrap on Linux" --scope global --tags sandbox
-./target/release/mycel-runtime memory search "bwrap"
-./target/release/mycel-runtime mcp-server       # local stdio MCP memory gateway
-./target/release/mycel-runtime service install --dry-run
-./target/release/mycel-runtime chat
-```
-
-### 3. Connect Your Agent Harness to the Loopback Proxy
-
-Add a proxy client to your `config.toml`:
-
-```toml
-[ai]
-cloud_enabled = true
-
-[router]
-soft_target_daily_usd = 5.0
-conserve_threshold_pct = 75
-single_call_confirm_usd = 0.75
-runaway_velocity_usd_5m = 2.50
-runaway_max_repeat_failures = 4
-
-[proxy]
-enabled = true
-listen_addr = "127.0.0.1:11435"
-
-[[proxy.clients]]
-name = "laptop-coding"
-key_env = "MYCEL_PROXY_API_KEY"
-mode = "interactive"
-
-[[proxy.clients]]
-name = "nightly-cron"
-key_env = "MYCEL_CRON_PROXY_KEY"
-mode = "unattended"
-hard_ceiling_daily_usd = 2.0
-```
-
-Export your provider key(s) and proxy key, then print the exact harness config snippet:
-
-```bash
-export VENICE_API_KEY="your-venice-key"       # or DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, ...
+export ANTHROPIC_API_KEY="sk-ant-..."         # or VENICE_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, OPENROUTER_API_KEY, GROQ_API_KEY, ...
 export MYCEL_PROXY_API_KEY="pick-a-local-secret"
 
-# Print ready-to-paste config for your harness:
-python3 tools/mycel-cli.py init --harness opencode   # also: hermes, pi, openclaw, cline, goose
+# Scans your env for provider keys and generates ~/.config/mycel/config.toml
+# with loopback proxy (127.0.0.1:11435), $5.00/day soft target, and DLP redact enabled:
+mycel up
 ```
 
-### 4. Monitor Spend & Handle Approvals
+Preview without writing anything using `mycel up --dry-run` (or customize with `--port`, `--daily-target`, `--config`). Existing configs are never overwritten.
+
+### 3. Start the Sidecar & Connect Your Coding Agent
 
 ```bash
-# View today's spend, per-tier breakdown, estimated savings, and pending approvals
-python3 tools/mycel-cli.py report
+# 1) Start the daemon
+mycel serve --daemon --config ~/.config/mycel/config.toml
+
+# 2) Print ready-to-paste setup for your coding agent:
+mycel init --harness claude-code   # also: codex, pi, opencode, hermes, openclaw, cline, goose
+```
+
+For example:
+- **Claude Code:** `mycel init --harness claude-code` exports `ANTHROPIC_BASE_URL=http://127.0.0.1:11435` and `ANTHROPIC_API_KEY=$MYCEL_PROXY_API_KEY`.
+- **Codex:** `mycel init --harness codex` exports `OPENAI_BASE_URL=http://127.0.0.1:11435/v1` and `OPENAI_API_KEY=$MYCEL_PROXY_API_KEY`.
+- **Pi / OpenCode / Hermes / OpenClaw / Cline / Goose:** `mycel init --harness pi|opencode|...` prints the exact drop-in config block.
+
+### 4. Monitor Spend, Handle Approvals & Use Local Memory
+
+```bash
+# Runtime status, configured providers, and spend report
+mycel status
+mycel providers
+mycel report
 
 # When a soft target or runaway breaker pauses a request (HTTP 402 with approval_id):
-python3 tools/mycel-cli.py approve-spend <approval-id> bump --usd 5.0
-python3 tools/mycel-cli.py approve-spend <approval-id> cheap
-python3 tools/mycel-cli.py approve-spend <approval-id> local
-python3 tools/mycel-cli.py approve-spend <approval-id> deny
+mycel approve-spend <approval-id> bump --usd 5.0
+mycel approve-spend <approval-id> cheap
+mycel approve-spend <approval-id> local
+mycel approve-spend <approval-id> deny
+
+# Local-first MCP memory & native service installer
+mycel memory add "Use bwrap on Linux" --scope global --tags sandbox
+mycel memory search "bwrap"
+mycel mcp-server                              # local stdio MCP memory gateway
+mycel service install --dry-run
+mycel chat
 ```
+
+*(Need per-client hard ceilings or unattended cron keys? Add `[[proxy.clients]]` entries with `mode = "unattended"` and `hard_ceiling_daily_usd = 2.0` in `~/.config/mycel/config.toml`.)*
 
 ### 5. Deploy as a Non-Root Service
 

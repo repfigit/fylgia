@@ -145,6 +145,8 @@ pub enum Command {
         #[command(subcommand)]
         action: CollectiveCommand,
     },
+    /// Zero-config onboarding: detect API keys and generate ~/.config/mycel/config.toml
+    Up(UpArgs),
     /// Print loopback OpenAI-compatible proxy setup snippet for an agent harness
     Init {
         /// Target agent harness
@@ -167,6 +169,25 @@ pub enum Command {
     Service(ServiceArgs),
     /// Inspect and verify signed organization policy bundles
     Policy(PolicyArgs),
+}
+
+#[derive(Args, Debug, PartialEq)]
+pub struct UpArgs {
+    /// Target configuration file path [default: ~/.config/mycel/config.toml]
+    #[arg(short, long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Loopback proxy listen port [default: 11435]
+    #[arg(long, default_value_t = 11435)]
+    pub port: u16,
+
+    /// Daily soft spend target in USD [default: 5.00]
+    #[arg(long, default_value_t = 5.0)]
+    pub daily_target: f64,
+
+    /// Preview detected providers and generated config without writing files
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -384,6 +405,9 @@ pub enum CollectiveCommand {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
+    #[value(name = "claude-code")]
+    ClaudeCode,
+    Codex,
     Opencode,
     Hermes,
     Pi,
@@ -395,6 +419,8 @@ pub enum Harness {
 impl Harness {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Harness::ClaudeCode => "claude-code",
+            Harness::Codex => "codex",
             Harness::Opencode => "opencode",
             Harness::Hermes => "hermes",
             Harness::Pi => "pi",
@@ -642,6 +668,7 @@ pub async fn send_request(
 /// Execute a client CLI subcommand.
 pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<()> {
     match command {
+        Command::Up(args) => return cmd_up(args),
         Command::Init { harness } => {
             print!("{}", render_init_snippet(*harness));
             return Ok(());
@@ -656,6 +683,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
     let socket_path = resolve_socket_path(cli_socket);
     match command {
         Command::Serve(_)
+        | Command::Up(_)
         | Command::Init { .. }
         | Command::Memory(_)
         | Command::McpServer(_)
@@ -1450,10 +1478,294 @@ async fn cmd_collective(socket_path: &str, action: &CollectiveCommand) -> Result
     }
 }
 
-/// Render the loopback OpenAI-compatible proxy setup snippet for a harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedEnvProvider {
+    pub id: String,
+    pub name: String,
+    pub env_var: String,
+    pub default_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpWriteStatus {
+    Created,
+    DryRunNew,
+    ExistingPreserved,
+    DryRunExisting,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpReport {
+    pub config_path: PathBuf,
+    pub status: UpWriteStatus,
+    pub port: u16,
+    pub daily_target_usd: f64,
+    pub detected_providers: Vec<DetectedEnvProvider>,
+    pub primary_selection: Option<(String, String)>,
+    pub proxy_key_set: bool,
+    pub rendered_config: String,
+}
+
+pub fn default_up_config_path() -> Result<PathBuf> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| anyhow!("Unable to determine user home directory; pass --config <PATH>"))?;
+    Ok(home.join(".config/mycel/config.toml"))
+}
+
+pub fn detect_env_providers_with<F>(env: F) -> (Vec<DetectedEnvProvider>, Option<(String, String)>)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_cfg = crate::config::MycelConfig::default();
+    let registry = crate::ai::providers::ProviderRegistry::from_config_with_env(&default_cfg, &env);
+    let mut detected = Vec::new();
+    for summary in registry.list_summaries() {
+        if !summary.configured {
+            continue;
+        }
+        // `llama-cpp` defaults to `requires_auth = false` so it always reports configured;
+        // only include it in env-detected providers when `LLAMA_CPP_API_KEY` is explicitly set.
+        if summary.id == "llama-cpp"
+            && env(&summary.env_var)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+        {
+            continue;
+        }
+        detected.push(DetectedEnvProvider {
+            id: summary.id,
+            name: summary.name,
+            env_var: summary.env_var,
+            default_model: summary.default_model,
+        });
+    }
+
+    let primary = registry.auto_select().filter(|(id, _)| {
+        id != "llama-cpp"
+            || env("LLAMA_CPP_API_KEY")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+    });
+
+    (detected, primary)
+}
+
+pub fn render_up_config(
+    port: u16,
+    daily_target_usd: f64,
+    detected_providers: &[DetectedEnvProvider],
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# Mycel configuration generated by `mycel up`");
+    if !detected_providers.is_empty() {
+        let names: Vec<&str> = detected_providers.iter().map(|p| p.id.as_str()).collect();
+        let _ = writeln!(out, "# Detected provider keys: {}", names.join(", "));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[ai]");
+    let _ = writeln!(out, "cloud_enabled = true");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[router]");
+    let _ = writeln!(out, "soft_target_daily_usd = {daily_target_usd:.2}");
+    let _ = writeln!(out, "conserve_threshold_pct = 75");
+    let _ = writeln!(out, "single_call_confirm_usd = 0.75");
+    let _ = writeln!(out, "runaway_velocity_usd_5m = 2.50");
+    let _ = writeln!(out, "runaway_max_repeat_failures = 4");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[dlp]");
+    let _ = writeln!(out, "enabled = true");
+    let _ = writeln!(out, "action = \"redact\"");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[proxy]");
+    let _ = writeln!(out, "enabled = true");
+    let _ = writeln!(out, "listen_addr = \"127.0.0.1:{port}\"");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[[proxy.clients]]");
+    let _ = writeln!(out, "name = \"default\"");
+    let _ = writeln!(out, "key_env = \"MYCEL_PROXY_API_KEY\"");
+    let _ = writeln!(out, "mode = \"interactive\"");
+    out
+}
+
+pub fn execute_up_with<F>(args: &UpArgs, default_path: PathBuf, env: F) -> Result<UpReport>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if args.port == 0 {
+        bail!("--port must be between 1 and 65535");
+    }
+    if !args.daily_target.is_finite() || args.daily_target < 0.0 {
+        bail!("--daily-target must be a non-negative finite number");
+    }
+
+    let config_path = args.config.clone().unwrap_or(default_path);
+    let (detected_providers, primary_selection) = detect_env_providers_with(&env);
+    let proxy_key_set = env("MYCEL_PROXY_API_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let rendered_config = render_up_config(args.port, args.daily_target, &detected_providers);
+
+    let exists = config_path.exists();
+    let status = if args.dry_run {
+        if exists {
+            UpWriteStatus::DryRunExisting
+        } else {
+            UpWriteStatus::DryRunNew
+        }
+    } else if exists {
+        UpWriteStatus::ExistingPreserved
+    } else {
+        if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory '{}'", parent.display())
+            })?;
+        }
+        std::fs::write(&config_path, &rendered_config)
+            .with_context(|| format!("failed to write config '{}'", config_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
+        UpWriteStatus::Created
+    };
+
+    Ok(UpReport {
+        config_path,
+        status,
+        port: args.port,
+        daily_target_usd: args.daily_target,
+        detected_providers,
+        primary_selection,
+        proxy_key_set,
+        rendered_config,
+    })
+}
+
+pub fn format_up_report(report: &UpReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Mycel 60-Second Onboarding");
+    let _ = writeln!(out, "{}", "=".repeat(40));
+
+    if report.detected_providers.is_empty() {
+        let _ = writeln!(
+            out,
+            "Provider keys: none detected in environment (export e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, VENICE_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, OPENROUTER_API_KEY, or GROQ_API_KEY)"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Detected providers ({}):",
+            report.detected_providers.len()
+        );
+        for p in &report.detected_providers {
+            let primary_tag = match &report.primary_selection {
+                Some((id, _)) if id == &p.id => " [primary]",
+                _ => "",
+            };
+            let _ = writeln!(
+                out,
+                "  - {} ({}){primary_tag} default_model={}",
+                p.id, p.env_var, p.default_model
+            );
+        }
+    }
+
+    let path_str = report.config_path.display();
+    match report.status {
+        UpWriteStatus::Created => {
+            let _ = writeln!(out, "\nConfig written: {path_str}");
+        }
+        UpWriteStatus::DryRunNew => {
+            let _ = writeln!(out, "\nDry run — would write config: {path_str}");
+        }
+        UpWriteStatus::ExistingPreserved => {
+            let _ = writeln!(
+                out,
+                "\nExisting config already exists at {path_str} — not overwritten."
+            );
+            let _ = writeln!(
+                out,
+                "Pass --config <other-path> or remove the existing file if you want to regenerate it."
+            );
+        }
+        UpWriteStatus::DryRunExisting => {
+            let _ = writeln!(
+                out,
+                "\nDry run — existing config at {path_str} would be preserved (not overwritten)."
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "Settings: proxy=127.0.0.1:{}, soft_target=${:.2}/day, dlp=redact",
+        report.port, report.daily_target_usd
+    );
+
+    if matches!(
+        report.status,
+        UpWriteStatus::DryRunNew | UpWriteStatus::DryRunExisting
+    ) {
+        let _ = writeln!(
+            out,
+            "\nGenerated config preview:\n{}",
+            report.rendered_config.trim_end()
+        );
+    }
+
+    if !report.proxy_key_set {
+        let _ = writeln!(
+            out,
+            "\nNote: MYCEL_PROXY_API_KEY is not set yet. Export one before starting:"
+        );
+        let _ = writeln!(out, "  export MYCEL_PROXY_API_KEY=\"pick-a-local-secret\"");
+    }
+
+    let _ = writeln!(out, "\nNext steps:");
+    let _ = writeln!(out, "  1) mycel serve --daemon --config {path_str}");
+    let _ = writeln!(out, "  2) mycel init --harness claude-code|pi|opencode");
+
+    out
+}
+
+fn cmd_up(args: &UpArgs) -> Result<()> {
+    let default_path = if args.config.is_some() {
+        PathBuf::new()
+    } else {
+        default_up_config_path()?
+    };
+    let report = execute_up_with(args, default_path, |k| std::env::var(k).ok())?;
+    print!("{}", format_up_report(&report));
+    Ok(())
+}
+
+/// Render the loopback proxy setup snippet for a harness.
 pub fn render_init_snippet(harness: Harness) -> String {
-    let base_url = "http://127.0.0.1:11435/v1";
+    let base_url = match harness {
+        Harness::ClaudeCode => "http://127.0.0.1:11435",
+        _ => "http://127.0.0.1:11435/v1",
+    };
     let (target_path, snippet) = match harness {
+        Harness::ClaudeCode => (
+            "your shell (or ~/.claude/settings.json env block)",
+            "export ANTHROPIC_BASE_URL=http://127.0.0.1:11435\n\
+             export ANTHROPIC_API_KEY=$MYCEL_PROXY_API_KEY\n\
+             claude"
+                .to_string(),
+        ),
+        Harness::Codex => (
+            "your shell (or ~/.codex/config.toml)",
+            format!(
+                "export OPENAI_BASE_URL={base_url}\n\
+                 export OPENAI_API_KEY=$MYCEL_PROXY_API_KEY\n\
+                 codex"
+            ),
+        ),
         Harness::Opencode => (
             "~/.config/opencode/opencode.json",
             format!(
@@ -2273,33 +2585,67 @@ mod tests {
     fn test_init_harness_snippets() {
         let cases = [
             (
+                Harness::ClaudeCode,
+                "http://127.0.0.1:11435",
+                "~/.claude/settings.json",
+                "ANTHROPIC_BASE_URL=http://127.0.0.1:11435",
+            ),
+            (
+                Harness::Codex,
+                "http://127.0.0.1:11435/v1",
+                "~/.codex/config.toml",
+                "OPENAI_BASE_URL=http://127.0.0.1:11435/v1",
+            ),
+            (
                 Harness::Opencode,
+                "http://127.0.0.1:11435/v1",
                 "~/.config/opencode/opencode.json",
                 "@ai-sdk/openai-compatible",
             ),
-            (Harness::Hermes, "~/.hermes/config.yaml", "api_key_env:"),
-            (Harness::Pi, "~/.pi/agent/models.json", "openai-completions"),
-            (Harness::Openclaw, "~/.openclaw/openclaw.json", "openclaw"),
+            (
+                Harness::Hermes,
+                "http://127.0.0.1:11435/v1",
+                "~/.hermes/config.yaml",
+                "api_key_env:",
+            ),
+            (
+                Harness::Pi,
+                "http://127.0.0.1:11435/v1",
+                "~/.pi/agent/models.json",
+                "openai-completions",
+            ),
+            (
+                Harness::Openclaw,
+                "http://127.0.0.1:11435/v1",
+                "~/.openclaw/openclaw.json",
+                "openclaw",
+            ),
             (
                 Harness::Cline,
+                "http://127.0.0.1:11435/v1",
                 "Cline Provider Settings",
                 "OpenAI Compatible",
             ),
             (
                 Harness::Goose,
+                "http://127.0.0.1:11435/v1",
                 "~/.config/goose/config.yaml",
                 "GOOSE_PROVIDER",
             ),
         ];
 
-        for (harness, expected_path, expected_marker) in cases {
+        for (harness, expected_base_url, expected_path, expected_marker) in cases {
             let out = render_init_snippet(harness);
             assert!(
                 out.contains(&format!("Mycel Proxy Setup for {}", harness.as_str())),
                 "missing header for {}",
                 harness.as_str()
             );
-            assert!(out.contains("http://127.0.0.1:11435/v1"));
+            assert!(
+                out.contains(&format!("Base URL: {expected_base_url}")),
+                "unexpected Base URL for {}: {out}",
+                harness.as_str()
+            );
             assert!(out.contains("MYCEL_PROXY_API_KEY"));
             assert!(out.contains("listen_addr = \"127.0.0.1:11435\""));
             assert!(
@@ -2313,6 +2659,152 @@ mod tests {
                 harness.as_str()
             );
         }
+
+        let cc = render_init_snippet(Harness::ClaudeCode);
+        assert!(cc.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:11435"));
+        assert!(cc.contains("ANTHROPIC_API_KEY=$MYCEL_PROXY_API_KEY"));
+        assert!(!cc.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:11435/v1"));
+
+        let codex = render_init_snippet(Harness::Codex);
+        assert!(codex.contains("OPENAI_BASE_URL=http://127.0.0.1:11435/v1"));
+        assert!(codex.contains("OPENAI_API_KEY=$MYCEL_PROXY_API_KEY"));
+
+        assert_eq!(
+            parse(&["mycel", "init", "--harness", "claude-code"]).command,
+            Some(Command::Init {
+                harness: Harness::ClaudeCode
+            })
+        );
+        assert_eq!(
+            parse(&["mycel", "init", "--harness", "codex"]).command,
+            Some(Command::Init {
+                harness: Harness::Codex
+            })
+        );
+    }
+
+    #[test]
+    fn test_up_cli_parsing_and_dry_run_config_generation() {
+        let default_up = parse(&["mycel", "up"]);
+        assert_eq!(
+            default_up.command,
+            Some(Command::Up(UpArgs {
+                config: None,
+                port: 11435,
+                daily_target: 5.0,
+                dry_run: false,
+            }))
+        );
+
+        let custom_up = parse(&[
+            "mycel",
+            "up",
+            "--config",
+            "/tmp/mycel-up-test.toml",
+            "--port",
+            "12435",
+            "--daily-target",
+            "12.5",
+            "--dry-run",
+        ]);
+        assert_eq!(
+            custom_up.command,
+            Some(Command::Up(UpArgs {
+                config: Some(PathBuf::from("/tmp/mycel-up-test.toml")),
+                port: 12435,
+                daily_target: 12.5,
+                dry_run: true,
+            }))
+        );
+
+        let dir = std::env::temp_dir().join(format!("mycel-cli-up-{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join("nested/config.toml");
+
+        let env_lookup = |key: &str| -> Option<String> {
+            match key {
+                "VENICE_API_KEY" => Some("venice-secret".to_string()),
+                "ANTHROPIC_API_KEY" => Some("sk-ant-secret".to_string()),
+                "OPENAI_API_KEY" => Some("sk-openai-secret".to_string()),
+                "GEMINI_API_KEY" => Some("gemini-secret".to_string()),
+                "DEEPSEEK_API_KEY" => Some("deepseek-secret".to_string()),
+                "OPENROUTER_API_KEY" => Some("sk-or-secret".to_string()),
+                "GROQ_API_KEY" => Some("groq-secret".to_string()),
+                _ => None,
+            }
+        };
+
+        let dry_args = UpArgs {
+            config: Some(cfg_path.clone()),
+            port: 11435,
+            daily_target: 5.0,
+            dry_run: true,
+        };
+        let dry_report = execute_up_with(&dry_args, cfg_path.clone(), env_lookup).unwrap();
+        assert_eq!(dry_report.status, UpWriteStatus::DryRunNew);
+        assert!(!cfg_path.exists(), "dry-run must not write config file");
+        for expected_id in [
+            "venice",
+            "anthropic",
+            "openai",
+            "google",
+            "deepseek",
+            "openrouter",
+            "groq",
+        ] {
+            assert!(
+                dry_report
+                    .detected_providers
+                    .iter()
+                    .any(|p| p.id == expected_id),
+                "expected provider {expected_id} to be detected"
+            );
+        }
+
+        // Generated TOML must parse cleanly into MycelConfig with proxy, daily target, and DLP redact enabled
+        let parsed_cfg: crate::config::MycelConfig =
+            toml::from_str(&dry_report.rendered_config).expect("generated config must be valid");
+        assert!(parsed_cfg.ai.cloud_enabled);
+        assert!(parsed_cfg.proxy.enabled);
+        assert_eq!(parsed_cfg.proxy.listen_addr, "127.0.0.1:11435");
+        assert_eq!(parsed_cfg.proxy.clients.len(), 1);
+        assert_eq!(parsed_cfg.proxy.clients[0].key_env, "MYCEL_PROXY_API_KEY");
+        assert!((parsed_cfg.router.soft_target_daily_usd - 5.0).abs() < f64::EPSILON);
+        assert!(parsed_cfg.dlp.enabled);
+        assert_eq!(parsed_cfg.dlp.action, crate::policy::dlp::DlpAction::Redact);
+
+        let dry_text = format_up_report(&dry_report);
+        assert!(!dry_text.contains("venice-secret"));
+        assert!(!dry_text.contains("sk-ant-secret"));
+        assert!(dry_text.contains("mycel serve --daemon"));
+        assert!(dry_text.contains("mycel init --harness claude-code|pi|opencode"));
+
+        // Writing creates the file cleanly
+        let write_args = UpArgs {
+            config: Some(cfg_path.clone()),
+            port: 12435,
+            daily_target: 7.5,
+            dry_run: false,
+        };
+        let created_report = execute_up_with(&write_args, cfg_path.clone(), env_lookup).unwrap();
+        assert_eq!(created_report.status, UpWriteStatus::Created);
+        assert!(cfg_path.exists());
+        let written_cfg: crate::config::MycelConfig =
+            toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(written_cfg.proxy.listen_addr, "127.0.0.1:12435");
+        assert!((written_cfg.router.soft_target_daily_usd - 7.5).abs() < f64::EPSILON);
+
+        // Existing config is NEVER overwritten and tells the user
+        std::fs::write(&cfg_path, "# user-custom-config\n").unwrap();
+        let preserve_report = execute_up_with(&write_args, cfg_path.clone(), env_lookup).unwrap();
+        assert_eq!(preserve_report.status, UpWriteStatus::ExistingPreserved);
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "# user-custom-config\n"
+        );
+        let preserve_text = format_up_report(&preserve_report);
+        assert!(preserve_text.contains("not overwritten"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
