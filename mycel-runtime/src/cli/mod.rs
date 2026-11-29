@@ -7,11 +7,12 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::io::{BufRead, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UnixStream};
 
 use crate::ipc::{token_path_for_socket, IpcRequest, IpcResponse, LlmProvider};
 use crate::mcp::McpGateway;
@@ -188,6 +189,22 @@ pub struct UpArgs {
     /// Preview detected providers and generated config without writing files
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Accept defaults without prompting
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
+    /// Never read from stdin
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Install and enable the native user service
+    #[arg(long)]
+    pub install_service: bool,
+
+    /// Print a tailored proxy setup snippet for the specified harness
+    #[arg(long, value_enum)]
+    pub harness: Option<Harness>,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -668,7 +685,7 @@ pub async fn send_request(
 /// Execute a client CLI subcommand.
 pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<()> {
     match command {
-        Command::Up(args) => return cmd_up(args),
+        Command::Up(args) => return cmd_up(args).await,
         Command::Init { harness } => {
             print!("{}", render_init_snippet(*harness));
             return Ok(());
@@ -1478,6 +1495,21 @@ async fn cmd_collective(socket_path: &str, action: &CollectiveCommand) -> Result
     }
 }
 
+const DEFAULT_OLLAMA_PROBE_ADDR: &str = "127.0.0.1:11434";
+const DEFAULT_LLAMA_SERVER_PROBE_ADDR: &str = "127.0.0.1:8080";
+const LOCAL_BACKEND_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const PROXY_HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
+
+const ONBOARDING_CLOUD_PROVIDERS: &[(&str, &str, &str)] = &[
+    ("anthropic", "Anthropic", "ANTHROPIC_API_KEY"),
+    ("openai", "OpenAI", "OPENAI_API_KEY"),
+    ("venice", "Venice", "VENICE_API_KEY"),
+    ("google", "Google Gemini", "GEMINI_API_KEY"),
+    ("deepseek", "DeepSeek", "DEEPSEEK_API_KEY"),
+    ("openrouter", "OpenRouter", "OPENROUTER_API_KEY"),
+    ("groq", "Groq", "GROQ_API_KEY"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedEnvProvider {
     pub id: String,
@@ -1486,30 +1518,228 @@ pub struct DetectedEnvProvider {
     pub default_model: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyTokenStatus {
+    FromEnv,
+    ReusedFile,
+    CreatedFile,
+    DryRunWouldCreate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LocalBackendsDetected {
+    pub ollama_running: bool,
+    pub llama_server_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyHealthStatus {
+    Live,
+    Unauthorized,
+    NotRunning,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpWriteStatus {
     Created,
+    Overwritten,
     DryRunNew,
     ExistingPreserved,
     DryRunExisting,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpPaths {
+    pub config_path: PathBuf,
+    pub proxy_token_path: PathBuf,
+    pub env_file_path: PathBuf,
+}
+
+impl UpPaths {
+    pub fn from_env(config_override: Option<&PathBuf>) -> Result<Self> {
+        if let Some(home) = dirs::home_dir() {
+            let mycel_dir = home.join(".config/mycel");
+            return Ok(Self {
+                config_path: config_override
+                    .cloned()
+                    .unwrap_or_else(|| mycel_dir.join("config.toml")),
+                proxy_token_path: mycel_dir.join("proxy.token"),
+                env_file_path: mycel_dir.join("env"),
+            });
+        }
+        let cfg = config_override.cloned().ok_or_else(|| {
+            anyhow!("Unable to determine user home directory; pass --config <PATH>")
+        })?;
+        let base_dir = cfg
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        Ok(Self {
+            config_path: cfg,
+            proxy_token_path: base_dir.join("proxy.token"),
+            env_file_path: base_dir.join("env"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct UpReport {
     pub config_path: PathBuf,
+    pub proxy_token_path: PathBuf,
+    pub env_file_path: PathBuf,
+    pub env_file_written: bool,
+    pub env_file_exists: bool,
     pub status: UpWriteStatus,
     pub port: u16,
     pub daily_target_usd: f64,
     pub detected_providers: Vec<DetectedEnvProvider>,
     pub primary_selection: Option<(String, String)>,
-    pub proxy_key_set: bool,
+    pub local_backends: LocalBackendsDetected,
+    pub proxy_token: String,
+    pub proxy_token_status: ProxyTokenStatus,
+    pub proxy_health: ProxyHealthStatus,
+    pub service_report: Option<service::ServiceActionReport>,
+    pub service_error: Option<String>,
+    pub harness: Option<Harness>,
     pub rendered_config: String,
 }
 
-pub fn default_up_config_path() -> Result<PathBuf> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| anyhow!("Unable to determine user home directory; pass --config <PATH>"))?;
-    Ok(home.join(".config/mycel/config.toml"))
+pub fn generate_local_proxy_token() -> String {
+    use rand::RngCore;
+    use std::fmt::Write as _;
+
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    format!("mycel_local_{hex}")
+}
+
+fn write_secret_file_0600(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to open '{}' for writing", path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
+        file.flush()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on '{}'", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn resolve_or_create_proxy_token<F>(
+    proxy_token_path: &Path,
+    dry_run: bool,
+    env: &F,
+) -> Result<(String, ProxyTokenStatus)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(tok) = env("MYCEL_PROXY_API_KEY")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok((tok, ProxyTokenStatus::FromEnv));
+    }
+
+    if proxy_token_path.exists() {
+        let existing = std::fs::read_to_string(proxy_token_path)
+            .with_context(|| format!("failed to read '{}'", proxy_token_path.display()))?;
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_string(), ProxyTokenStatus::ReusedFile));
+        }
+    }
+
+    let generated = generate_local_proxy_token();
+    if dry_run {
+        return Ok((generated, ProxyTokenStatus::DryRunWouldCreate));
+    }
+
+    write_secret_file_0600(proxy_token_path, &format!("{generated}\n"))?;
+    Ok((generated, ProxyTokenStatus::CreatedFile))
+}
+
+fn read_env_file_map(path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            || (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        let unescaped = val.replace("'\"'\"'", "'");
+        if !unescaped.is_empty() {
+            map.insert(key.to_string(), unescaped);
+        }
+    }
+    map
+}
+
+fn save_env_key_0600(path: &Path, env_var: &str, value: &str) -> Result<()> {
+    let mut lines: Vec<String> = if path.exists() {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    } else {
+        vec![
+            "# Mycel provider API keys (generated by `mycel up`)".to_string(),
+            "# Load in shell: . ~/.config/mycel/env".to_string(),
+        ]
+    };
+
+    lines.retain(|l| {
+        let trimmed = l.trim();
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        match body.split_once('=') {
+            Some((k, _)) => k.trim() != env_var,
+            None => true,
+        }
+    });
+
+    let quoted = format!("'{}'", value.replace('\'', "'\"'\"'"));
+    lines.push(format!("export {env_var}={quoted}"));
+    let mut content = lines.join("\n");
+    content.push('\n');
+    write_secret_file_0600(path, &content)
 }
 
 pub fn detect_env_providers_with<F>(env: F) -> (Vec<DetectedEnvProvider>, Option<(String, String)>)
@@ -1550,10 +1780,93 @@ where
     (detected, primary)
 }
 
+async fn probe_http_status(
+    addr: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Option<u16> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect(addr).await.ok()?;
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+            use std::fmt::Write as _;
+            let _ = write!(req, "Authorization: Bearer {tok}\r\n");
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        let header_head = String::from_utf8_lossy(&buf[..n]);
+        let status_line = header_head.lines().next()?;
+        status_line.split_whitespace().nth(1)?.parse::<u16>().ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub async fn probe_local_backends_at(
+    ollama_addr: &str,
+    llama_server_addr: &str,
+    timeout: Duration,
+) -> LocalBackendsDetected {
+    let ollama_fut = async {
+        probe_http_status(ollama_addr, "/api/tags", None, timeout)
+            .await
+            .is_some_and(|code| (200..300).contains(&code))
+    };
+
+    let llama_fut = tokio::time::timeout(timeout, async {
+        if probe_http_status(llama_server_addr, "/health", None, timeout)
+            .await
+            .is_some_and(|code| (200..300).contains(&code))
+        {
+            return true;
+        }
+        probe_http_status(llama_server_addr, "/v1/models", None, timeout)
+            .await
+            .is_some_and(|code| (200..300).contains(&code))
+    });
+
+    let (ollama_running, llama_res) = tokio::join!(ollama_fut, llama_fut);
+    LocalBackendsDetected {
+        ollama_running,
+        llama_server_running: llama_res.unwrap_or(false),
+    }
+}
+
+pub async fn probe_proxy_health_addr(
+    addr: &str,
+    token: &str,
+    timeout: Duration,
+) -> ProxyHealthStatus {
+    match probe_http_status(addr, "/v1/models", Some(token), timeout).await {
+        Some(code) if (200..300).contains(&code) => ProxyHealthStatus::Live,
+        Some(401 | 403) => ProxyHealthStatus::Unauthorized,
+        _ => ProxyHealthStatus::NotRunning,
+    }
+}
+
+pub async fn probe_proxy_health(port: u16, token: &str, timeout: Duration) -> ProxyHealthStatus {
+    probe_proxy_health_addr(&format!("127.0.0.1:{port}"), token, timeout).await
+}
+
+fn escape_toml_basic_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 pub fn render_up_config(
     port: u16,
     daily_target_usd: f64,
     detected_providers: &[DetectedEnvProvider],
+    proxy_token: Option<&str>,
+    token_from_env: bool,
 ) -> String {
     use std::fmt::Write as _;
 
@@ -1584,14 +1897,110 @@ pub fn render_up_config(
     let _ = writeln!(out);
     let _ = writeln!(out, "[[proxy.clients]]");
     let _ = writeln!(out, "name = \"default\"");
-    let _ = writeln!(out, "key_env = \"MYCEL_PROXY_API_KEY\"");
+    match proxy_token.filter(|t| !t.trim().is_empty()) {
+        Some(tok) if !token_from_env => {
+            let escaped = escape_toml_basic_string(tok.trim());
+            let _ = writeln!(out, "key = \"{escaped}\"");
+        }
+        _ => {
+            let _ = writeln!(out, "key_env = \"MYCEL_PROXY_API_KEY\"");
+        }
+    }
     let _ = writeln!(out, "mode = \"interactive\"");
     out
 }
 
-pub fn execute_up_with<F>(args: &UpArgs, default_path: PathBuf, env: F) -> Result<UpReport>
+fn prompt_line<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+) -> Result<String> {
+    write!(writer, "{prompt}")?;
+    writer.flush()?;
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    Ok(line.trim().to_string())
+}
+
+fn prompt_yes_no<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+    default_yes: bool,
+) -> Result<bool> {
+    let answer = prompt_line(reader, writer, prompt)?;
+    let lower = answer.to_ascii_lowercase();
+    if lower.is_empty() {
+        return Ok(default_yes);
+    }
+    Ok(matches!(lower.as_str(), "y" | "yes"))
+}
+
+fn prompt_provider_key<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Option<(String, String)>> {
+    writeln!(
+        writer,
+        "\nNo cloud provider API keys detected in environment."
+    )?;
+    writeln!(
+        writer,
+        "Choose a cloud provider to configure (or continue local-only):"
+    )?;
+    for (idx, (_id, display, env_var)) in ONBOARDING_CLOUD_PROVIDERS.iter().enumerate() {
+        writeln!(writer, "  {}) {} ({})", idx + 1, display, env_var)?;
+    }
+    let local_idx = ONBOARDING_CLOUD_PROVIDERS.len() + 1;
+    writeln!(writer, "  {local_idx}) Continue local-only (no cloud key)")?;
+
+    let choice = prompt_line(
+        reader,
+        writer,
+        &format!("Select [1-{local_idx}, default {local_idx}]: "),
+    )?;
+    if choice.is_empty() {
+        return Ok(None);
+    }
+    let Ok(num) = choice.parse::<usize>() else {
+        return Ok(None);
+    };
+    if num == 0 || num >= local_idx {
+        return Ok(None);
+    }
+    let (_id, display, env_var) = ONBOARDING_CLOUD_PROVIDERS[num - 1];
+    let key = prompt_line(
+        reader,
+        writer,
+        &format!("Paste {display} key ({env_var}, leave empty to skip): "),
+    )?;
+    if key.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((env_var.to_string(), key)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_up_with_options<F, R, W, S>(
+    args: &UpArgs,
+    paths: UpPaths,
+    is_tty: bool,
+    env: F,
+    reader: &mut R,
+    prompt_out: &mut W,
+    ollama_addr: &str,
+    llama_server_addr: &str,
+    proxy_probe_port: u16,
+    install_service_fn: S,
+) -> Result<UpReport>
 where
     F: Fn(&str) -> Option<String>,
+    R: BufRead,
+    W: Write,
+    S: FnOnce(bool) -> Result<service::ServiceActionReport>,
 {
     if args.port == 0 {
         bail!("--port must be between 1 and 65535");
@@ -1600,14 +2009,44 @@ where
         bail!("--daily-target must be a non-negative finite number");
     }
 
-    let config_path = args.config.clone().unwrap_or(default_path);
-    let (detected_providers, primary_selection) = detect_env_providers_with(&env);
-    let proxy_key_set = env("MYCEL_PROXY_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    let rendered_config = render_up_config(args.port, args.daily_target, &detected_providers);
+    let interactive = is_tty && !args.non_interactive && !args.yes && !args.dry_run;
 
-    let exists = config_path.exists();
+    // Step 1 — Auto-generate or load local proxy token
+    let (proxy_token, proxy_token_status) =
+        resolve_or_create_proxy_token(&paths.proxy_token_path, args.dry_run, &env)?;
+    let proxy_key_set = matches!(proxy_token_status, ProxyTokenStatus::FromEnv);
+
+    // Step 2 — Auto-detect cloud env vars, saved env file, & local backends
+    let mut env_file_map = read_env_file_map(&paths.env_file_path);
+    let mut env_file_written = false;
+
+    let (mut detected_providers, mut primary_selection) =
+        detect_env_providers_with(|k| env(k).or_else(|| env_file_map.get(k).cloned()));
+    let local_backends =
+        probe_local_backends_at(ollama_addr, llama_server_addr, LOCAL_BACKEND_PROBE_TIMEOUT).await;
+
+    if interactive && detected_providers.is_empty() {
+        if let Some((env_var, secret_key)) = prompt_provider_key(reader, prompt_out)? {
+            save_env_key_0600(&paths.env_file_path, &env_var, &secret_key)?;
+            env_file_map.insert(env_var, secret_key);
+            env_file_written = true;
+            let refreshed =
+                detect_env_providers_with(|k| env(k).or_else(|| env_file_map.get(k).cloned()));
+            detected_providers = refreshed.0;
+            primary_selection = refreshed.1;
+        }
+    }
+
+    // Step 3 — Render and write config.toml without clobbering existing config
+    let rendered_config = render_up_config(
+        args.port,
+        args.daily_target,
+        &detected_providers,
+        Some(&proxy_token),
+        proxy_key_set,
+    );
+
+    let exists = paths.config_path.exists();
     let status = if args.dry_run {
         if exists {
             UpWriteStatus::DryRunExisting
@@ -1615,51 +2054,296 @@ where
             UpWriteStatus::DryRunNew
         }
     } else if exists {
-        UpWriteStatus::ExistingPreserved
+        let should_overwrite = if interactive {
+            prompt_yes_no(
+                reader,
+                prompt_out,
+                &format!(
+                    "\nConfig already exists at {}. Overwrite? [y/N]: ",
+                    paths.config_path.display()
+                ),
+                false,
+            )?
+        } else {
+            false
+        };
+        if should_overwrite {
+            write_secret_file_0600(&paths.config_path, &rendered_config)?;
+            UpWriteStatus::Overwritten
+        } else {
+            UpWriteStatus::ExistingPreserved
+        }
     } else {
-        if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory '{}'", parent.display())
-            })?;
-        }
-        std::fs::write(&config_path, &rendered_config)
-            .with_context(|| format!("failed to write config '{}'", config_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_secret_file_0600(&paths.config_path, &rendered_config)?;
         UpWriteStatus::Created
     };
 
+    // Step 4 — Optional native user service installation
+    let should_install_service = if args.install_service {
+        true
+    } else if interactive {
+        prompt_yes_no(
+            reader,
+            prompt_out,
+            "\nInstall native user background service? [y/N]: ",
+            false,
+        )?
+    } else {
+        false
+    };
+
+    let (service_report, service_error) = if should_install_service {
+        match install_service_fn(args.dry_run) {
+            Ok(rep) => (Some(rep), None),
+            Err(err) => (None, Some(err.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+
+    // Step 5 — Live health check against proxy /v1/models
+    let proxy_health =
+        probe_proxy_health(proxy_probe_port, &proxy_token, PROXY_HEALTH_TIMEOUT).await;
+    let env_file_exists = env_file_written || paths.env_file_path.exists();
+
     Ok(UpReport {
-        config_path,
+        config_path: paths.config_path,
+        proxy_token_path: paths.proxy_token_path,
+        env_file_path: paths.env_file_path,
+        env_file_written,
+        env_file_exists,
         status,
         port: args.port,
         daily_target_usd: args.daily_target,
         detected_providers,
         primary_selection,
-        proxy_key_set,
+        local_backends,
+        proxy_token,
+        proxy_token_status,
+        proxy_health,
+        service_report,
+        service_error,
+        harness: args.harness,
         rendered_config,
     })
+}
+
+#[cfg(test)]
+pub fn execute_up_with<F>(args: &UpArgs, default_path: PathBuf, env: F) -> Result<UpReport>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let config_path = args.config.clone().unwrap_or(default_path);
+    let base_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let paths = UpPaths {
+        config_path,
+        proxy_token_path: base_dir.join("proxy.token"),
+        env_file_path: base_dir.join("env"),
+    };
+    let mut empty_in = std::io::Cursor::new(Vec::<u8>::new());
+    let mut sink = Vec::<u8>::new();
+
+    let fut = execute_up_with_options(
+        args,
+        paths,
+        false,
+        env,
+        &mut empty_in,
+        &mut sink,
+        DEFAULT_OLLAMA_PROBE_ADDR,
+        DEFAULT_LLAMA_SERVER_PROBE_ADDR,
+        args.port,
+        |dry| service::install(ServiceManagerKind::Auto, dry),
+    );
+
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
+        Err(_) => tokio::runtime::Runtime::new()?.block_on(fut),
+    }
+}
+
+pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str) -> String {
+    let base_url = match harness {
+        Harness::ClaudeCode => format!("http://127.0.0.1:{port}"),
+        _ => format!("http://127.0.0.1:{port}/v1"),
+    };
+    let token_quoted = format!("'{}'", proxy_token.replace('\'', "'\"'\"'"));
+    let (target_path, snippet) = match harness {
+        Harness::ClaudeCode => (
+            "your shell (or ~/.claude/settings.json env block)",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 export ANTHROPIC_BASE_URL={base_url}\n\
+                 export ANTHROPIC_API_KEY=\"$MYCEL_PROXY_API_KEY\"\n\
+                 claude"
+            ),
+        ),
+        Harness::Codex => (
+            "your shell (or ~/.codex/config.toml)",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 export OPENAI_BASE_URL={base_url}\n\
+                 export OPENAI_API_KEY=\"$MYCEL_PROXY_API_KEY\"\n\
+                 codex"
+            ),
+        ),
+        Harness::Opencode => (
+            "~/.config/opencode/opencode.json",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 # ~/.config/opencode/opencode.json:\n\
+                 {{\n\
+                 \x20 \"provider\": {{\n\
+                 \x20   \"mycel\": {{\n\
+                 \x20     \"npm\": \"@ai-sdk/openai-compatible\",\n\
+                 \x20     \"options\": {{\n\
+                 \x20       \"baseURL\": \"{base_url}\",\n\
+                 \x20       \"apiKey\": \"{{env:MYCEL_PROXY_API_KEY}}\"\n\
+                 \x20     }},\n\
+                 \x20     \"models\": {{ \"auto\": {{ \"name\": \"Mycel Auto\" }} }}\n\
+                 \x20   }}\n\
+                 \x20 }}\n\
+                 }}"
+            ),
+        ),
+        Harness::Hermes => (
+            "~/.hermes/config.yaml",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 # ~/.hermes/config.yaml:\n\
+                 model:\n\
+                 \x20 provider: openai\n\
+                 \x20 base_url: \"{base_url}\"\n\
+                 \x20 api_key_env: MYCEL_PROXY_API_KEY\n\
+                 \x20 name: auto"
+            ),
+        ),
+        Harness::Pi => (
+            "~/.pi/agent/models.json",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 # ~/.pi/agent/models.json:\n\
+                 {{\n\
+                 \x20 \"providers\": {{\n\
+                 \x20   \"mycel\": {{\n\
+                 \x20     \"baseUrl\": \"{base_url}\",\n\
+                 \x20     \"api\": \"openai-completions\",\n\
+                 \x20     \"apiKey\": \"env:MYCEL_PROXY_API_KEY\",\n\
+                 \x20     \"models\": [{{ \"id\": \"auto\" }}]\n\
+                 \x20   }}\n\
+                 \x20 }}\n\
+                 }}"
+            ),
+        ),
+        Harness::Openclaw => (
+            "~/.openclaw/openclaw.json",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 # ~/.openclaw/openclaw.json:\n\
+                 {{\n\
+                 \x20 \"models\": {{\n\
+                 \x20   \"providers\": {{\n\
+                 \x20     \"mycel\": {{\n\
+                 \x20       \"baseUrl\": \"{base_url}\",\n\
+                 \x20       \"apiKey\": \"${{MYCEL_PROXY_API_KEY}}\",\n\
+                 \x20       \"api\": \"openai-completions\"\n\
+                 \x20     }}\n\
+                 \x20   }}\n\
+                 \x20 }}\n\
+                 }}"
+            ),
+        ),
+        Harness::Cline => (
+            "Cline Provider Settings (VS Code)",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 API Provider: OpenAI Compatible\n\
+                 Base URL:     {base_url}\n\
+                 API Key:      $MYCEL_PROXY_API_KEY\n\
+                 Model ID:     auto"
+            ),
+        ),
+        Harness::Goose => (
+            "~/.config/goose/config.yaml",
+            format!(
+                "export MYCEL_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 GOOSE_PROVIDER: openai\n\
+                 OPENAI_HOST: \"{base_url}\"\n\
+                 OPENAI_API_KEY: \"${{MYCEL_PROXY_API_KEY}}\"\n\
+                 GOOSE_MODEL: auto"
+            ),
+        ),
+    };
+
+    format!(
+        "Harness snippet ({} -> {target_path}):\n{snippet}\n",
+        harness.as_str()
+    )
 }
 
 pub fn format_up_report(report: &UpReport) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let _ = writeln!(out, "Mycel 60-Second Onboarding");
+    let _ = writeln!(out, "Mycel Onboarding");
     let _ = writeln!(out, "{}", "=".repeat(40));
+
+    let tok_path_str = report.proxy_token_path.display();
+    match report.proxy_token_status {
+        ProxyTokenStatus::FromEnv => {
+            let _ = writeln!(
+                out,
+                "Proxy token: using MYCEL_PROXY_API_KEY from environment"
+            );
+        }
+        ProxyTokenStatus::ReusedFile => {
+            let _ = writeln!(out, "Proxy token: reusing {tok_path_str}");
+        }
+        ProxyTokenStatus::CreatedFile => {
+            let _ = writeln!(out, "Proxy token: generated {tok_path_str} (0600)");
+        }
+        ProxyTokenStatus::DryRunWouldCreate => {
+            let _ = writeln!(
+                out,
+                "Proxy token: dry run — would generate {tok_path_str} (0600)"
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "Local backends: ollama(11434)={}, llama-server(8080)={}",
+        if report.local_backends.ollama_running {
+            "detected"
+        } else {
+            "not running"
+        },
+        if report.local_backends.llama_server_running {
+            "detected"
+        } else {
+            "not running"
+        }
+    );
 
     if report.detected_providers.is_empty() {
         let _ = writeln!(
             out,
-            "Provider keys: none detected in environment (export e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, VENICE_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, OPENROUTER_API_KEY, or GROQ_API_KEY)"
+            "Cloud providers: none detected (local-only mode; export e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, VENICE_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, OPENROUTER_API_KEY, or GROQ_API_KEY)"
         );
     } else {
         let _ = writeln!(
             out,
-            "Detected providers ({}):",
+            "Cloud providers ({}):",
             report.detected_providers.len()
         );
         for p in &report.detected_providers {
@@ -1675,10 +2359,21 @@ pub fn format_up_report(report: &UpReport) -> String {
         }
     }
 
+    if report.env_file_written {
+        let _ = writeln!(
+            out,
+            "Saved provider key to {} (0600)",
+            report.env_file_path.display()
+        );
+    }
+
     let path_str = report.config_path.display();
     match report.status {
         UpWriteStatus::Created => {
             let _ = writeln!(out, "\nConfig written: {path_str}");
+        }
+        UpWriteStatus::Overwritten => {
+            let _ = writeln!(out, "\nConfig overwritten: {path_str}");
         }
         UpWriteStatus::DryRunNew => {
             let _ = writeln!(out, "\nDry run — would write config: {path_str}");
@@ -1718,28 +2413,101 @@ pub fn format_up_report(report: &UpReport) -> String {
         );
     }
 
-    if !report.proxy_key_set {
-        let _ = writeln!(
-            out,
-            "\nNote: MYCEL_PROXY_API_KEY is not set yet. Export one before starting:"
-        );
-        let _ = writeln!(out, "  export MYCEL_PROXY_API_KEY=\"pick-a-local-secret\"");
+    if let Some(svc) = &report.service_report {
+        let _ = writeln!(out, "\n{}", format_action_report(svc).trim_end());
+    }
+    if let Some(err) = &report.service_error {
+        let _ = writeln!(out, "\nService install warning: {err}");
     }
 
-    let _ = writeln!(out, "\nNext steps:");
-    let _ = writeln!(out, "  1) mycel serve --daemon --config {path_str}");
-    let _ = writeln!(out, "  2) mycel init --harness claude-code|pi|opencode");
+    let start_cmd = if report.env_file_exists {
+        format!(
+            ". {} && mycel serve --daemon --config {path_str}",
+            report.env_file_path.display()
+        )
+    } else {
+        format!("mycel serve --daemon --config {path_str}")
+    };
+
+    match report.proxy_health {
+        ProxyHealthStatus::Live => {
+            let _ = writeln!(
+                out,
+                "\n[OK] Proxy live at http://127.0.0.1:{}/v1",
+                report.port
+            );
+        }
+        ProxyHealthStatus::Unauthorized => {
+            let _ = writeln!(
+                out,
+                "\n[WARN] Proxy listening on 127.0.0.1:{} but rejected the current token (401). Restart with:\n  {start_cmd}",
+                report.port
+            );
+        }
+        ProxyHealthStatus::NotRunning => {
+            let _ = writeln!(out, "\nProxy not running yet. Start with:\n  {start_cmd}");
+        }
+    }
+
+    let _ = writeln!(out);
+    if let Some(harness) = report.harness {
+        let _ = write!(
+            out,
+            "{}",
+            render_up_harness_snippet(harness, report.port, &report.proxy_token)
+        );
+    } else {
+        let token_quoted = format!("'{}'", report.proxy_token.replace('\'', "'\"'\"'"));
+        let port = report.port;
+        let _ = writeln!(
+            out,
+            "Ready-to-copy harness exports (MYCEL_PROXY_API_KEY wired):"
+        );
+        let _ = writeln!(out, "  export MYCEL_PROXY_API_KEY={token_quoted}");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  # claude-code:");
+        let _ = writeln!(out, "  export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}");
+        let _ = writeln!(out, "  export ANTHROPIC_API_KEY=\"$MYCEL_PROXY_API_KEY\"");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  # codex:");
+        let _ = writeln!(out, "  export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1");
+        let _ = writeln!(out, "  export OPENAI_API_KEY=\"$MYCEL_PROXY_API_KEY\"");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  # opencode / pi:");
+        let _ = writeln!(
+            out,
+            "  mycel init --harness opencode   # ~/.config/opencode/opencode.json (http://127.0.0.1:{port}/v1)"
+        );
+        let _ = writeln!(
+            out,
+            "  mycel init --harness pi         # ~/.pi/agent/models.json (http://127.0.0.1:{port}/v1)"
+        );
+    }
 
     out
 }
 
-fn cmd_up(args: &UpArgs) -> Result<()> {
-    let default_path = if args.config.is_some() {
-        PathBuf::new()
-    } else {
-        default_up_config_path()?
-    };
-    let report = execute_up_with(args, default_path, |k| std::env::var(k).ok())?;
+async fn cmd_up(args: &UpArgs) -> Result<()> {
+    let paths = UpPaths::from_env(args.config.as_ref())?;
+    let is_tty = std::io::stdin().is_terminal();
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = std::io::stdout();
+
+    let report = execute_up_with_options(
+        args,
+        paths,
+        is_tty,
+        |k| std::env::var(k).ok(),
+        &mut reader,
+        &mut stdout,
+        DEFAULT_OLLAMA_PROBE_ADDR,
+        DEFAULT_LLAMA_SERVER_PROBE_ADDR,
+        args.port,
+        |dry| service::install(ServiceManagerKind::Auto, dry),
+    )
+    .await?;
+
     print!("{}", format_up_report(&report));
     Ok(())
 }
@@ -2683,8 +3451,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_up_cli_parsing_and_dry_run_config_generation() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_up_cli_parsing_and_dry_run_config_generation() {
         let default_up = parse(&["mycel", "up"]);
         assert_eq!(
             default_up.command,
@@ -2693,6 +3461,10 @@ mod tests {
                 port: 11435,
                 daily_target: 5.0,
                 dry_run: false,
+                yes: false,
+                non_interactive: false,
+                install_service: false,
+                harness: None,
             }))
         );
 
@@ -2706,6 +3478,11 @@ mod tests {
             "--daily-target",
             "12.5",
             "--dry-run",
+            "-y",
+            "--non-interactive",
+            "--install-service",
+            "--harness",
+            "claude-code",
         ]);
         assert_eq!(
             custom_up.command,
@@ -2714,6 +3491,25 @@ mod tests {
                 port: 12435,
                 daily_target: 12.5,
                 dry_run: true,
+                yes: true,
+                non_interactive: true,
+                install_service: true,
+                harness: Some(Harness::ClaudeCode),
+            }))
+        );
+
+        let yes_long = parse(&["mycel", "up", "--yes", "--harness", "pi"]);
+        assert_eq!(
+            yes_long.command,
+            Some(Command::Up(UpArgs {
+                config: None,
+                port: 11435,
+                daily_target: 5.0,
+                dry_run: false,
+                yes: true,
+                non_interactive: false,
+                install_service: false,
+                harness: Some(Harness::Pi),
             }))
         );
 
@@ -2738,10 +3534,23 @@ mod tests {
             port: 11435,
             daily_target: 5.0,
             dry_run: true,
+            yes: false,
+            non_interactive: true,
+            install_service: false,
+            harness: None,
         };
         let dry_report = execute_up_with(&dry_args, cfg_path.clone(), env_lookup).unwrap();
         assert_eq!(dry_report.status, UpWriteStatus::DryRunNew);
+        assert_eq!(
+            dry_report.proxy_token_status,
+            ProxyTokenStatus::DryRunWouldCreate
+        );
+        assert!(dry_report.proxy_token.starts_with("mycel_local_"));
         assert!(!cfg_path.exists(), "dry-run must not write config file");
+        assert!(
+            !dir.join("nested/proxy.token").exists(),
+            "dry-run must not write proxy.token"
+        );
         for expected_id in [
             "venice",
             "anthropic",
@@ -2767,7 +3576,7 @@ mod tests {
         assert!(parsed_cfg.proxy.enabled);
         assert_eq!(parsed_cfg.proxy.listen_addr, "127.0.0.1:11435");
         assert_eq!(parsed_cfg.proxy.clients.len(), 1);
-        assert_eq!(parsed_cfg.proxy.clients[0].key_env, "MYCEL_PROXY_API_KEY");
+        assert_eq!(parsed_cfg.proxy.clients[0].key, dry_report.proxy_token);
         assert!((parsed_cfg.router.soft_target_daily_usd - 5.0).abs() < f64::EPSILON);
         assert!(parsed_cfg.dlp.enabled);
         assert_eq!(parsed_cfg.dlp.action, crate::policy::dlp::DlpAction::Redact);
@@ -2776,33 +3585,475 @@ mod tests {
         assert!(!dry_text.contains("venice-secret"));
         assert!(!dry_text.contains("sk-ant-secret"));
         assert!(dry_text.contains("mycel serve --daemon"));
-        assert!(dry_text.contains("mycel init --harness claude-code|pi|opencode"));
+        assert!(dry_text.contains("export MYCEL_PROXY_API_KEY="));
+        assert!(dry_text.contains("claude-code"));
+        assert!(dry_text.contains("codex"));
+        assert!(dry_text.contains("opencode"));
+        assert!(dry_text.contains("pi"));
 
-        // Writing creates the file cleanly
-        let write_args = UpArgs {
-            config: Some(cfg_path.clone()),
-            port: 12435,
-            daily_target: 7.5,
-            dry_run: false,
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_up_dry_run_non_interactive_never_reads_stdin_or_writes() {
+        let dir = std::env::temp_dir().join(format!("mycel-up-dryni-{}", uuid::Uuid::new_v4()));
+        let paths = UpPaths {
+            config_path: dir.join("config.toml"),
+            proxy_token_path: dir.join("proxy.token"),
+            env_file_path: dir.join("env"),
         };
-        let created_report = execute_up_with(&write_args, cfg_path.clone(), env_lookup).unwrap();
-        assert_eq!(created_report.status, UpWriteStatus::Created);
-        assert!(cfg_path.exists());
-        let written_cfg: crate::config::MycelConfig =
-            toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        assert_eq!(written_cfg.proxy.listen_addr, "127.0.0.1:12435");
-        assert!((written_cfg.router.soft_target_daily_usd - 7.5).abs() < f64::EPSILON);
+        let args = UpArgs {
+            config: Some(paths.config_path.clone()),
+            port: 11436,
+            daily_target: 8.0,
+            dry_run: true,
+            yes: false,
+            non_interactive: true,
+            install_service: false,
+            harness: Some(Harness::Codex),
+        };
 
-        // Existing config is NEVER overwritten and tells the user
-        std::fs::write(&cfg_path, "# user-custom-config\n").unwrap();
-        let preserve_report = execute_up_with(&write_args, cfg_path.clone(), env_lookup).unwrap();
-        assert_eq!(preserve_report.status, UpWriteStatus::ExistingPreserved);
+        // Even if is_tty=true and stdin would provide destructive answers, --dry-run --non-interactive never reads stdin or writes files
+        let mut fake_in = std::io::Cursor::new(b"1\nfake-key\ny\ny\n".to_vec());
+        let mut fake_out = Vec::new();
+        let report = execute_up_with_options(
+            &args,
+            paths.clone(),
+            true,
+            |_| None,
+            &mut fake_in,
+            &mut fake_out,
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            1,
+            |_| panic!("service install should not be called without --install-service"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fake_in.position(), 0, "stdin must not be read");
+        assert!(fake_out.is_empty(), "prompts must not be printed");
+        assert_eq!(report.status, UpWriteStatus::DryRunNew);
         assert_eq!(
-            std::fs::read_to_string(&cfg_path).unwrap(),
-            "# user-custom-config\n"
+            report.proxy_token_status,
+            ProxyTokenStatus::DryRunWouldCreate
         );
-        let preserve_text = format_up_report(&preserve_report);
-        assert!(preserve_text.contains("not overwritten"));
+        assert!(!paths.config_path.exists());
+        assert!(!paths.proxy_token_path.exists());
+        assert!(!paths.env_file_path.exists());
+
+        let text = format_up_report(&report);
+        assert!(text.contains("codex"));
+        assert!(text.contains("http://127.0.0.1:11436/v1"));
+        assert!(text.contains(&report.proxy_token));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_up_proxy_token_0600_creation_and_idempotent_reuse() {
+        let dir = std::env::temp_dir().join(format!("mycel-up-tok-{}", uuid::Uuid::new_v4()));
+        let paths = UpPaths {
+            config_path: dir.join("config.toml"),
+            proxy_token_path: dir.join("proxy.token"),
+            env_file_path: dir.join("env"),
+        };
+        let args = UpArgs {
+            config: Some(paths.config_path.clone()),
+            port: 11435,
+            daily_target: 5.0,
+            dry_run: false,
+            yes: true,
+            non_interactive: true,
+            install_service: false,
+            harness: None,
+        };
+
+        let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out1 = Vec::new();
+        let first = execute_up_with_options(
+            &args,
+            paths.clone(),
+            false,
+            |_| None,
+            &mut in1,
+            &mut out1,
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            1,
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first.proxy_token_status, ProxyTokenStatus::CreatedFile);
+        assert_eq!(first.status, UpWriteStatus::Created);
+        assert!(paths.proxy_token_path.exists());
+        assert!(paths.config_path.exists());
+
+        let suffix = first
+            .proxy_token
+            .strip_prefix("mycel_local_")
+            .expect("token must start with mycel_local_");
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let disk_token = std::fs::read_to_string(&paths.proxy_token_path).unwrap();
+        assert_eq!(disk_token.trim(), first.proxy_token);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tok_mode = std::fs::metadata(&paths.proxy_token_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(tok_mode, 0o600, "proxy.token must have 0600 permissions");
+            let cfg_mode = std::fs::metadata(&paths.config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(cfg_mode, 0o600, "config.toml must have 0600 permissions");
+        }
+
+        // Second run must idempotently reuse proxy.token without overwriting it
+        let mut in2 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out2 = Vec::new();
+        let second = execute_up_with_options(
+            &args,
+            paths.clone(),
+            false,
+            |_| None,
+            &mut in2,
+            &mut out2,
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            1,
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(second.proxy_token_status, ProxyTokenStatus::ReusedFile);
+        assert_eq!(second.proxy_token, first.proxy_token);
+        assert_eq!(
+            std::fs::read_to_string(&paths.proxy_token_path)
+                .unwrap()
+                .trim(),
+            first.proxy_token
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_up_never_clobbers_existing_config_without_confirmation() {
+        let dir = std::env::temp_dir().join(format!("mycel-up-noclub-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = UpPaths {
+            config_path: dir.join("config.toml"),
+            proxy_token_path: dir.join("proxy.token"),
+            env_file_path: dir.join("env"),
+        };
+        let original = "# user-custom-config\n[ai]\ncloud_enabled = false\n";
+        std::fs::write(&paths.config_path, original).unwrap();
+
+        // 1. --yes / --non-interactive preserves existing config
+        let ni_args = UpArgs {
+            config: Some(paths.config_path.clone()),
+            port: 11435,
+            daily_target: 5.0,
+            dry_run: false,
+            yes: true,
+            non_interactive: true,
+            install_service: false,
+            harness: None,
+        };
+        let mut empty_in = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let ni_res = execute_up_with_options(
+            &ni_args,
+            paths.clone(),
+            false,
+            |_| Some("sk-test".to_string()),
+            &mut empty_in,
+            &mut out,
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            1,
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ni_res.status, UpWriteStatus::ExistingPreserved);
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_path).unwrap(),
+            original
+        );
+        assert!(format_up_report(&ni_res).contains("not overwritten"));
+
+        // 2. Interactive TTY answering 'n' (or pressing Enter) preserves existing config
+        let int_args = UpArgs {
+            config: Some(paths.config_path.clone()),
+            port: 11435,
+            daily_target: 9.0,
+            dry_run: false,
+            yes: false,
+            non_interactive: false,
+            install_service: false,
+            harness: None,
+        };
+        // Provider key exists via env lookup so prompt 1 is overwrite?, prompt 2 is service?
+        let mut no_in = std::io::Cursor::new(b"n\nn\n".to_vec());
+        let mut no_out = Vec::new();
+        let no_res = execute_up_with_options(
+            &int_args,
+            paths.clone(),
+            true,
+            |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-test".to_string()),
+            &mut no_in,
+            &mut no_out,
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            1,
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_res.status, UpWriteStatus::ExistingPreserved);
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_path).unwrap(),
+            original
+        );
+
+        // 3. Interactive TTY explicitly confirming 'y' overwrites config
+        let mut yes_in = std::io::Cursor::new(b"y\nn\n".to_vec());
+        let mut yes_out = Vec::new();
+        let yes_res = execute_up_with_options(
+            &int_args,
+            paths.clone(),
+            true,
+            |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-test".to_string()),
+            &mut yes_in,
+            &mut yes_out,
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            1,
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(yes_res.status, UpWriteStatus::Overwritten);
+        let updated: crate::config::MycelConfig =
+            toml::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+        assert!((updated.router.soft_target_daily_usd - 9.0).abs() < f64::EPSILON);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_up_health_check_and_local_backend_probes_against_mock_listeners() {
+        use tokio::net::TcpListener;
+
+        // 1. Live proxy mock responding 200 OK when Bearer token matches, 401 otherwise
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let expected_token = "mycel_local_0123456789abcdef0123456789abcdef".to_string();
+        let tok_clone = expected_token.clone();
+
+        let proxy_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = proxy_listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /v1/models HTTP/1.1\r\n"));
+                let expected_hdr = format!("Authorization: Bearer {tok_clone}");
+                let resp = if req.contains(&expected_hdr) {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"object\":\"list\",\"data\":[]}"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
+        let live_status = probe_proxy_health_addr(
+            &proxy_addr.to_string(),
+            &expected_token,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(live_status, ProxyHealthStatus::Live);
+
+        let unauth_status = probe_proxy_health_addr(
+            &proxy_addr.to_string(),
+            "wrong-token",
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(unauth_status, ProxyHealthStatus::Unauthorized);
+
+        proxy_task.await.unwrap();
+
+        // 2. Closed port returns NotRunning
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let down_status = probe_proxy_health_addr(
+            &closed_addr.to_string(),
+            &expected_token,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(down_status, ProxyHealthStatus::NotRunning);
+
+        // 3. Mock Ollama (/api/tags) and llama-server (/health) local backend probes
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        let llama_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llama_addr = llama_listener.local_addr().unwrap();
+
+        let ollama_task = tokio::spawn(async move {
+            let (mut s, _) = ollama_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /api/tags HTTP/1.1\r\n"));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"models\":[]}")
+                .await
+                .unwrap();
+        });
+        let llama_task = tokio::spawn(async move {
+            let (mut s, _) = llama_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /health HTTP/1.1\r\n"));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}")
+                .await
+                .unwrap();
+        });
+
+        let detected = probe_local_backends_at(
+            &ollama_addr.to_string(),
+            &llama_addr.to_string(),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(detected.ollama_running);
+        assert!(detected.llama_server_running);
+        ollama_task.await.unwrap();
+        llama_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_up_interactive_provider_env_0600_and_live_report() {
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("mycel-up-int-{}", uuid::Uuid::new_v4()));
+        let paths = UpPaths {
+            config_path: dir.join("config.toml"),
+            proxy_token_path: dir.join("proxy.token"),
+            env_file_path: dir.join("env"),
+        };
+
+        // Pre-seed proxy.token and run mock proxy on an ephemeral port
+        let token = "mycel_local_fedcba9876543210fedcba9876543210".to_string();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&paths.proxy_token_path, format!("{token}\n")).unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let tok_clone = token.clone();
+        let proxy_task = tokio::spawn(async move {
+            let (mut s, _) = proxy_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains(&format!("Authorization: Bearer {tok_clone}")));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let args = UpArgs {
+            config: Some(paths.config_path.clone()),
+            port: proxy_addr.port(),
+            daily_target: 6.0,
+            dry_run: false,
+            yes: false,
+            non_interactive: false,
+            install_service: true,
+            harness: Some(Harness::ClaudeCode),
+        };
+
+        // Choose provider 1 (Anthropic), paste key, decline service prompt (since --install-service=true bypasses prompt)
+        let mut fake_in = std::io::Cursor::new(b"1\nsk-ant-interactive-secret\n".to_vec());
+        let mut fake_out = Vec::new();
+        let mut svc_called = false;
+        let report = execute_up_with_options(
+            &args,
+            paths.clone(),
+            true,
+            |_| None,
+            &mut fake_in,
+            &mut fake_out,
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            proxy_addr.port(),
+            |dry| {
+                svc_called = true;
+                assert!(!dry);
+                Ok(service::ServiceActionReport {
+                    action: "install",
+                    manager: ServiceManagerKind::SystemdUser,
+                    dry_run: false,
+                    target_path: dir.join("mycel.service"),
+                    content: String::new(),
+                    commands: vec!["systemctl --user enable --now mycel.service".to_string()],
+                    activated: true,
+                    notes: Vec::new(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        proxy_task.await.unwrap();
+
+        assert!(svc_called);
+        assert!(report.env_file_written);
+        assert!(paths.env_file_path.exists());
+        assert_eq!(report.proxy_health, ProxyHealthStatus::Live);
+        assert!(report
+            .detected_providers
+            .iter()
+            .any(|p| p.id == "anthropic"));
+
+        let env_contents = std::fs::read_to_string(&paths.env_file_path).unwrap();
+        assert!(env_contents.contains("export ANTHROPIC_API_KEY='sk-ant-interactive-secret'"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&paths.env_file_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "env file must have 0600 permissions");
+        }
+
+        let report_text = format_up_report(&report);
+        assert!(report_text.contains("[OK] Proxy live"));
+        assert!(!report_text.contains("sk-ant-interactive-secret"));
+        assert!(report_text.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:"));
+        assert!(report_text.contains(&format!("export MYCEL_PROXY_API_KEY='{token}'")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
