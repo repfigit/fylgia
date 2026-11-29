@@ -1,14 +1,14 @@
 //! CLI entrypoint for the Mycel OS standalone Wayland compositor.
 
 use clap::Parser;
-use mycel_compositor::compositor::{run_compositor, CompositorConfig};
+use fylgia_compositor::compositor::{run_compositor, CompositorConfig};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "mycel-compositor",
+    name = "fylgia-compositor",
     version,
-    about = "Mycel OS standalone thin Wayland compositor"
+    about = "Fylgia standalone thin Wayland compositor"
 )]
 struct Cli {
     /// Run in headless mode without a physical GPU or windowing backend.

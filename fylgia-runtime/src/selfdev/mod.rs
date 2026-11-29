@@ -47,7 +47,7 @@ pub struct SelfDevConfig {
 }
 
 fn default_repo() -> String {
-    "repfigit/mycel-os".to_string()
+    "repfigit/fylgia".to_string()
 }
 fn default_max_per_week() -> u32 {
     5

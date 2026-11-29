@@ -5,22 +5,22 @@
 ## Run the Sidecar (TL;DR)
 
 ```bash
-# 1. Build (from mycel-runtime/)
-cd mycel-runtime && cargo build --release --bin fylgia && cd ..
+# 1. Build (from fylgia-runtime/)
+cd fylgia-runtime && cargo build --release --bin fylgia && cd ..
 
 # 2. Zero-config onboarding & harness wiring
-./mycel-runtime/target/release/fylgia up
-./mycel-runtime/target/release/fylgia wire
+./fylgia-runtime/target/release/fylgia up
+./fylgia-runtime/target/release/fylgia wire
 
 # 3. Or run in dev daemon mode (auto-creates /tmp/mycel-dev.sock + 0600 /tmp/mycel-dev.token)
-./mycel-runtime/target/release/fylgia serve --dev --daemon --config ~/.config/fylgia/config.toml
+./fylgia-runtime/target/release/fylgia serve --dev --daemon --config ~/.config/fylgia/config.toml
 
 # 4. Talk to it via the built-in Rust CLI (token is auto-discovered, zero Python required)
-./mycel-runtime/target/release/fylgia status
-./mycel-runtime/target/release/fylgia providers
-./mycel-runtime/target/release/fylgia report
-./mycel-runtime/target/release/fylgia memory search "query"
-./mycel-runtime/target/release/fylgia chat
+./fylgia-runtime/target/release/fylgia status
+./fylgia-runtime/target/release/fylgia providers
+./fylgia-runtime/target/release/fylgia report
+./fylgia-runtime/target/release/fylgia memory search "query"
+./fylgia-runtime/target/release/fylgia chat
 ```
 
 ---
@@ -147,20 +147,20 @@ fylgia collective status|patterns|share
 ## Build, Lint & Test Commands
 
 ```bash
-# mycel-runtime (builds `fylgia` + legacy `mycel` / `mycel-runtime`)
-cd mycel-runtime
+# fylgia-runtime (builds `fylgia` + legacy `mycel` / `mycel-runtime`)
+cd fylgia-runtime
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-features --all-targets -- -D warnings
 cargo test --bin fylgia
 cargo test --bin fylgia --all-features
 
-# mycel-shell (standalone GUI client)
-cd ../mycel-shell
+# fylgia-shell (standalone GUI client)
+cd ../fylgia-shell
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test
 
-# mycel-compositor (Smithay 0.7 kiosk compositor)
-cd ../mycel-compositor
+# fylgia-compositor (Smithay 0.7 kiosk compositor)
+cd ../fylgia-compositor
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo clippy --features drm --all-targets -- -D warnings && cargo test
 ```
 
@@ -168,7 +168,7 @@ cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo
 
 ```bash
 ./scripts/build-iso.sh smoke                # headless Void x86_64-musl ISO + static llama-server
-./scripts/build-iso.sh desktop              # adds mycel-compositor (drm) + mycel-shell
+./scripts/build-iso.sh desktop              # adds fylgia-compositor (drm) + fylgia-shell
 python3 scripts/smoke-test-iso.py           # QEMU+KVM smoke test
 python3 scripts/test-offline-llm-iso.py     # QEMU+KVM offline (-nic none) llama-cpp test
 python3 scripts/smoke-test-desktop-iso.py   # QEMU+KVM graphical desktop + screenshot test

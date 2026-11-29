@@ -1,9 +1,9 @@
 [package]
-name = "mycel-compositor"
+name = "fylgia-compositor"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Standalone thin Wayland compositor for Mycel OS built on Smithay 0.7"
+description = "Standalone thin Wayland compositor for Fylgia built on Smithay 0.7"
 
 [features]
 default = []

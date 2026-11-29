@@ -8,44 +8,44 @@ all: build
 
 # Build the runtime (debug)
 build:
-	cd mycel-runtime && cargo build
+	cd fylgia-runtime && cargo build
 
 # Build the runtime (release)
 release:
-	cd mycel-runtime && cargo build --release
+	cd fylgia-runtime && cargo build --release
 
 # Run all tests
 test:
-	cd mycel-runtime && cargo test
+	cd fylgia-runtime && cargo test
 
 # Run linting (clippy + format check)
 lint:
-	cd mycel-runtime && cargo fmt --all -- --check
-	cd mycel-runtime && cargo clippy --all-targets -- -D warnings
+	cd fylgia-runtime && cargo fmt --all -- --check
+	cd fylgia-runtime && cargo clippy --all-targets -- -D warnings
 
 # Quick check (no codegen)
 check:
-	cd mycel-runtime && cargo check
+	cd fylgia-runtime && cargo check
 
 # Run in development mode
 dev:
-	cd mycel-runtime && cargo run -- --dev --verbose
+	cd fylgia-runtime && cargo run -- --dev --verbose
 
 # Run with watch (auto-reload on changes)
 watch:
-	cd mycel-runtime && cargo watch -x 'run -- --dev --verbose'
+	cd fylgia-runtime && cargo watch -x 'run -- --dev --verbose'
 
 # Security audit
 audit:
-	cd mycel-runtime && cargo audit
+	cd fylgia-runtime && cargo audit
 
 # Format code
 fmt:
-	cd mycel-runtime && cargo fmt --all
+	cd fylgia-runtime && cargo fmt --all
 
 # Clean build artifacts
 clean:
-	cd mycel-runtime && cargo clean
+	cd fylgia-runtime && cargo clean
 	rm -rf output/*.iso
 
 # Build bootable ISO (quick mode)

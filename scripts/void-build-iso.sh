@@ -47,8 +47,8 @@ case "$PROFILE" in
         ;;
 esac
 
-echo "[1/4] Verifying static musl mycel-runtime and llama-server binaries..."
-RUNTIME_BIN="$WORKSPACE/mycel-runtime/target/x86_64-unknown-linux-musl/release/mycel-runtime"
+echo "[1/4] Verifying static musl fylgia-runtime and llama-server binaries..."
+RUNTIME_BIN="$WORKSPACE/fylgia-runtime/target/x86_64-unknown-linux-musl/release/mycel-runtime"
 LLAMA_BIN="$WORKSPACE/build/llama-cpp/llama-server"
 CLI_SCRIPT="$WORKSPACE/tools/mycel-cli.py"
 
@@ -93,16 +93,18 @@ if [ -n "${MYCEL_GGUF_MODEL:-}" ] && [ -r "$MYCEL_GGUF_MODEL" ]; then
 fi
 
 if [ "$PROFILE" = "desktop" ] || [ "$PROFILE" = "full" ]; then
-    for bin in mycel-compositor mycel-shell; do
-        BIN_PATH="$WORKSPACE/$bin/target/x86_64-unknown-linux-musl/release/$bin"
+    for pair in "fylgia-compositor:mycel-compositor" "fylgia-shell:mycel-shell"; do
+        crate="${pair%%:*}"
+        dest="${pair##*:}"
+        BIN_PATH="$WORKSPACE/$crate/target/x86_64-unknown-linux-musl/release/$crate"
         if [ ! -f "$BIN_PATH" ]; then
-            BIN_PATH="$WORKSPACE/$bin/target/release/$bin"
+            BIN_PATH="$WORKSPACE/$crate/target/release/$crate"
         fi
         if [ ! -f "$BIN_PATH" ]; then
-            echo "ERROR: $bin binary not found (checked target/x86_64-unknown-linux-musl/release/$bin and target/release/$bin)" >&2
+            echo "ERROR: $crate binary not found (checked $crate/target/x86_64-unknown-linux-musl/release/$crate and target/release/$crate)" >&2
             exit 1
         fi
-        install -m 0755 "$BIN_PATH" "$INCLUDEDIR/usr/local/bin/$bin"
+        install -m 0755 "$BIN_PATH" "$INCLUDEDIR/usr/local/bin/$dest"
     done
 
     cat > "$INCLUDEDIR/usr/local/bin/mycel-session" << 'EOF'

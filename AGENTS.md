@@ -4,13 +4,13 @@ This document provides essential instructions for AI agents operating in the Myc
 
 ## 1. Project Context
 **Mycel OS** is an AI-native operating system (forked from Void Linux) where users interact via natural language.
-- **Core Runtime**: Rust daemon (`mycel-runtime`).
+- **Core Runtime**: Rust daemon (`fylgia-runtime`, binary `fylgia`).
 - **Architecture**: Async event loop, local LLM (Ollama) + Cloud LLM (Claude), Linux namespaces for sandboxing.
 - **Target**: Linux (musl).
 
 ## 2. Build & Test Commands
 
-All Rust commands must be run from the `mycel-runtime/` directory.
+All Rust commands must be run from the `fylgia-runtime/` directory.
 
 ### Build
 - **Standard Build**: `cargo build`
@@ -67,7 +67,7 @@ All Rust commands must be run from the `mycel-runtime/` directory.
 
 ## 5. Workflow Rules for Agents
 
-1.  **Verification**: After every code change, run `cargo check` inside `mycel-runtime`.
+1.  **Verification**: After every code change, run `cargo check` inside `fylgia-runtime`.
 2.  **Safety**: Never run `cargo run` without the `--dev` flag.
 3.  **Context**: Always read `CLAUDE.md` and `README.md` if unsure about architecture.
 4.  **Dependencies**: Check `Cargo.toml` before adding new crates. Prefer existing dependencies.

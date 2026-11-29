@@ -1,8 +1,8 @@
 [package]
-name = "mycel-shell"
+name = "fylgia-shell"
 version = "0.1.0"
 edition = "2021"
-description = "Mycel OS GUI Shell"
+description = "Fylgia GUI Shell"
 license = "MIT"
 
 [dependencies]

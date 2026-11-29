@@ -45,7 +45,7 @@ echo "✓ Ollama running with $MODEL"
 
 # --- 2. MCP servers (optional, non-fatal) ---
 if [ -f "$PROJECT_DIR/scripts/setup-mcp-servers.sh" ]; then
-    if [ ! -d "$PROJECT_DIR/mycel-runtime/mcp-servers/void-tools/.venv" ]; then
+    if [ ! -d "$PROJECT_DIR/fylgia-runtime/mcp-servers/void-tools/.venv" ]; then
         echo "Setting up MCP server environments..."
         "$PROJECT_DIR/scripts/setup-mcp-servers.sh" || echo "  (MCP setup failed - continuing without system tools)"
     fi
@@ -58,21 +58,19 @@ if [ -z "${OPENROUTER_API_KEY:-}" ]; then
 fi
 
 # --- 4. Build ---
-echo "Building Mycel Runtime..."
-cd "$PROJECT_DIR/mycel-runtime"
-cargo build --release
+echo "Building Fylgia Runtime..."
+cd "$PROJECT_DIR/fylgia-runtime"
+cargo build --release --bin fylgia
 
 echo ""
 if [ "${1:-}" = "--daemon" ]; then
-    echo "Starting Mycel Runtime as daemon..."
+    echo "Starting Fylgia Runtime as daemon..."
     echo "Socket: /tmp/mycel-dev.sock"
-    echo "Watch the log for the IPC auth token, then connect with:"
-    echo "  MYCEL_AUTH_TOKEN=<token> python3 tools/mycel-cli.py chat"
     echo ""
-    exec ./target/release/mycel-runtime --dev --daemon --verbose
+    exec ./target/release/fylgia serve --dev --daemon --verbose
 else
-    echo "Starting Mycel Runtime (interactive)..."
+    echo "Starting Fylgia Runtime (interactive)..."
     echo "Type 'quit' to exit."
     echo ""
-    exec ./target/release/mycel-runtime --dev --verbose
+    exec ./target/release/fylgia serve --dev --verbose
 fi

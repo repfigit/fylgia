@@ -1,40 +1,40 @@
-# Multi-stage Rust (musl) slim sidecar image for mycel-runtime
+# Multi-stage Rust (musl) slim sidecar image for fylgia-runtime
 # Build from repository root:
-#   docker build -f docker/Dockerfile.sidecar -t mycel-runtime:sidecar .
+#   docker build -f docker/Dockerfile.sidecar -t fylgia:sidecar .
 
 FROM rust:1-alpine AS builder
 
 RUN apk add --no-cache build-base musl-dev pkgconfig
 
-WORKDIR /build/mycel-runtime
+WORKDIR /build/fylgia-runtime
 
 # Cache dependency compilation
-COPY mycel-runtime/Cargo.toml mycel-runtime/Cargo.lock ./
+COPY fylgia-runtime/Cargo.toml fylgia-runtime/Cargo.lock ./
 RUN mkdir -p src && \
     echo 'fn main() {}' > src/main.rs && \
     cargo build --release --locked && \
     rm -rf src
 
-# Build mycel-runtime (default slim sidecar features)
-COPY mycel-runtime/src ./src
+# Build fylgia-runtime (default slim sidecar features)
+COPY fylgia-runtime/src ./src
 RUN touch src/main.rs && \
-    cargo build --release --locked --bin mycel-runtime && \
-    strip target/release/mycel-runtime
+    cargo build --release --locked --bin fylgia && \
+    strip target/release/fylgia
 
 FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates && \
-    addgroup -g 10001 -S mycel && \
-    adduser -u 10001 -S -G mycel -h /home/mycel mycel && \
-    mkdir -p /etc/mycel /var/lib/mycel /var/cache/mycel/code /home/mycel/.config/mycel && \
-    chown -R mycel:mycel /etc/mycel /var/lib/mycel /var/cache/mycel /home/mycel
+    addgroup -g 10001 -S fylgia && \
+    adduser -u 10001 -S -G fylgia -h /home/fylgia fylgia && \
+    mkdir -p /etc/fylgia /var/lib/fylgia /etc/mycel /var/lib/mycel /var/cache/mycel/code /home/fylgia/.config/fylgia && \
+    chown -R fylgia:fylgia /etc/fylgia /var/lib/fylgia /etc/mycel /var/lib/mycel /var/cache/mycel /home/fylgia
 
-COPY --from=builder /build/mycel-runtime/target/release/mycel-runtime /usr/local/bin/mycel-runtime
+COPY --from=builder /build/fylgia-runtime/target/release/fylgia /usr/local/bin/fylgia
 
-USER mycel
-WORKDIR /home/mycel
+USER fylgia
+WORKDIR /home/fylgia
 
 # Loopback / sidecar OpenAI-compatible AI governance proxy port
 EXPOSE 11435
 
-ENTRYPOINT ["mycel-runtime", "serve"]
+ENTRYPOINT ["fylgia", "serve"]

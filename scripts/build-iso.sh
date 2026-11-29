@@ -41,14 +41,14 @@ fi
 echo "[1/3] Building Void musl builder image (mycel-iso-builder)..."
 docker build -t mycel-iso-builder -f "$PROJECT_DIR/docker/Dockerfile.void-builder" "$PROJECT_DIR/scripts"
 
-echo "[2/3] Building static musl mycel-runtime binary..."
-RUNTIME_BIN="$PROJECT_DIR/mycel-runtime/target/x86_64-unknown-linux-musl/release/mycel-runtime"
+echo "[2/3] Building static musl fylgia-runtime binary..."
+RUNTIME_BIN="$PROJECT_DIR/fylgia-runtime/target/x86_64-unknown-linux-musl/release/mycel-runtime"
 CARGO_CACHE_DIR="${CARGO_CACHE_DIR:-$HOME/.cache/mycel-musl-cargo}"
 mkdir -p "$CARGO_CACHE_DIR"
 
 if command -v x86_64-linux-musl-gcc &> /dev/null; then
     (
-        cd "$PROJECT_DIR/mycel-runtime"
+        cd "$PROJECT_DIR/fylgia-runtime"
         RUSTFLAGS="-C target-feature=+crt-static" \
             cargo build --release --target x86_64-unknown-linux-musl
     )
@@ -61,7 +61,7 @@ else
         -e RUSTFLAGS="-C target-feature=+crt-static" \
         -v "$CARGO_CACHE_DIR:/tmp/.cargo" \
         -v "$PROJECT_DIR:/workspace" \
-        -w /workspace/mycel-runtime \
+        -w /workspace/fylgia-runtime \
         mycel-iso-builder \
         cargo build --release --target x86_64-unknown-linux-musl
 fi
@@ -81,14 +81,14 @@ if command -v ldd &> /dev/null; then
 fi
 
 if [ "$PROFILE" = "desktop" ] || [ "$PROFILE" = "full" ]; then
-    echo "[2b/3] Building mycel-shell and mycel-compositor inside mycel-iso-builder..."
+    echo "[2b/3] Building fylgia-shell and fylgia-compositor inside mycel-iso-builder..."
     docker run --rm \
         -u "$(id -u):$(id -g)" \
         -e HOME=/tmp \
         -e CARGO_HOME=/tmp/.cargo \
         -v "$CARGO_CACHE_DIR:/tmp/.cargo" \
         -v "$PROJECT_DIR:/workspace" \
-        -w /workspace/mycel-shell \
+        -w /workspace/fylgia-shell \
         mycel-iso-builder \
         cargo build --release
 
@@ -102,11 +102,11 @@ if [ "$PROFILE" = "desktop" ] || [ "$PROFILE" = "full" ]; then
         -e CARGO_HOME=/tmp/.cargo \
         -v "$CARGO_CACHE_DIR:/tmp/.cargo" \
         -v "$PROJECT_DIR:/workspace" \
-        -w /workspace/mycel-compositor \
+        -w /workspace/fylgia-compositor \
         mycel-iso-builder \
         cargo "${COMPOSITOR_CARGO_ARGS[@]}"
 
-    for bin in mycel-shell mycel-compositor; do
+    for bin in fylgia-shell fylgia-compositor; do
         if [ ! -f "$PROJECT_DIR/$bin/target/x86_64-unknown-linux-musl/release/$bin" ] && \
            [ ! -f "$PROJECT_DIR/$bin/target/release/$bin" ]; then
             echo "ERROR: Expected $bin binary not found in $PROJECT_DIR/$bin/target/" >&2

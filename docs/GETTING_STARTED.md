@@ -1,6 +1,6 @@
 # Getting Started with Mycel
 
-This guide covers installing `mycel-runtime`, configuring local and cloud inference providers, connecting AI coding harnesses to the loopback governance proxy, handling spend and execution approvals, syncing across devices, and deploying as a non-root service.
+This guide covers installing `fylgia` (`fylgia-runtime`), configuring local and cloud inference providers, connecting AI coding harnesses to the loopback governance proxy, handling spend and execution approvals, syncing across devices, and deploying as a non-root service.
 
 ---
 
@@ -22,14 +22,14 @@ This guide covers installing `mycel-runtime`, configuring local and cloud infere
 ## 2. Build & Verify
 
 ```bash
-git clone https://github.com/repfigit/mycel-os.git
-cd mycel-os/mycel-runtime
+git clone https://github.com/repfigit/fylgia.git
+cd fylgia/fylgia-runtime
 
 # Build the default slim sidecar (excludes experimental collective feature)
-cargo build --release
+cargo build --release --bin fylgia
 
 # Verify unit & sandbox tests
-cargo test
+cargo test --bin fylgia
 ```
 
 *(To also compile optional experimental features: `cargo build --release --all-features`.)*
@@ -104,21 +104,21 @@ Sensitive prompts (private keys, API tokens, passwords, PII, `~/.ssh`, `.env`) a
 
 ```bash
 # Terminal 1 — daemon mode (writes /tmp/mycel-dev.sock and 0600 /tmp/mycel-dev.token)
-./mycel-runtime/target/release/mycel-runtime --dev --daemon --config config/config.toml
+./fylgia-runtime/target/release/fylgia serve --dev --daemon --config config/config.toml
 ```
 
 ```bash
 # Terminal 2 — CLI automatically reads /tmp/mycel-dev.token (no manual token copy needed)
-python3 tools/mycel-cli.py status
-python3 tools/mycel-cli.py providers
-python3 tools/mycel-cli.py provider venice llama-3.3-70b
-python3 tools/mycel-cli.py chat
+./fylgia-runtime/target/release/fylgia status
+./fylgia-runtime/target/release/fylgia providers
+./fylgia-runtime/target/release/fylgia provider venice llama-3.3-70b
+./fylgia-runtime/target/release/fylgia chat
 ```
 
 For an interactive local prompt without daemon mode:
 
 ```bash
-./mycel-runtime/target/release/mycel-runtime --dev --verbose
+./fylgia-runtime/target/release/fylgia serve --dev --verbose
 ```
 
 ---
@@ -220,32 +220,30 @@ python3 tools/mycel-cli.py mesh sync             # trigger catch-up sync
 ### Workstation (`systemd --user`, Non-Root)
 
 ```bash
-sudo install -m 0755 mycel-runtime/target/release/mycel-runtime /usr/local/bin/mycel-runtime
-mkdir -p ~/.config/mycel ~/.config/systemd/user
-cp config/config.toml ~/.config/mycel/config.toml
-cp deploy/mycel-runtime.service ~/.config/systemd/user/mycel-runtime.service
-systemctl --user daemon-reload
-systemctl --user enable --now mycel-runtime.service
+sudo install -m 0755 fylgia-runtime/target/release/fylgia /usr/local/bin/fylgia
+mkdir -p ~/.config/fylgia ~/.config/systemd/user
+cp config/config.toml ~/.config/fylgia/config.toml
+fylgia service install
 ```
 
-The user unit places the socket at `$XDG_RUNTIME_DIR/mycel/runtime.sock` (export `MYCEL_SOCKET="$XDG_RUNTIME_DIR/mycel/runtime.sock"` for `tools/mycel-cli.py`).
+The user unit places the socket at `$XDG_RUNTIME_DIR/fylgia/runtime.sock` (fallback: `$XDG_RUNTIME_DIR/mycel/runtime.sock`).
 
 ### Debian / Ubuntu VPS (`cloud-init`)
 
-Pass `deploy/cloud-init.yaml` as user-data when creating a Debian/Ubuntu VM on Hetzner, DigitalOcean, Vultr, or Proxmox. It installs `bubblewrap`, creates a dedicated non-root `mycel` system user, verifies the static musl release binary via `sha256sum -c`, enables the loopback proxy on `127.0.0.1:11435`, and starts `mycel-runtime.service`.
+Pass `deploy/cloud-init.yaml` as user-data when creating a Debian/Ubuntu VM on Hetzner, DigitalOcean, Vultr, or Proxmox. It installs `bubblewrap`, creates a dedicated non-root `fylgia` system user, verifies the static musl release binary via `sha256sum -c`, enables the loopback proxy on `127.0.0.1:11435`, and starts `fylgia.service`.
 
 ---
 
 ## 9. Optional & Experimental Features
 
-- **GUI Shell (`mycel-shell/`):**
+- **GUI Shell (`fylgia-shell/`):**
   ```bash
-  cd mycel-shell && cargo run -- --socket /tmp/mycel-dev.sock
+  cd fylgia-shell && cargo run -- --socket /tmp/mycel-dev.sock
   ```
 - **Void Linux (`x86_64-musl`) Reference ISOs:**
   ```bash
   ./scripts/build-iso.sh smoke     # headless musl ISO with static llama-server
-  ./scripts/build-iso.sh desktop   # adds Smithay mycel-compositor + mycel-shell
+  ./scripts/build-iso.sh desktop   # adds Smithay fylgia-compositor + fylgia-shell
   python3 scripts/smoke-test-iso.py
   ```
 - **Collective (`--all-features`):** Compile with `cargo build --release --all-features` and explicitly enable `[collective] enabled = true` in `config.toml`.

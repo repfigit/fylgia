@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use mycel_compositor::{
+use fylgia_compositor::{
     compositor::{run_headless, CompositorConfig},
     shell_proc::ShellProcess,
 };

@@ -6,15 +6,15 @@ packages:
 
 users:
   - default
-  - name: mycel
+  - name: fylgia
     system: true
     shell: /usr/sbin/nologin
-    home: /var/lib/mycel
+    home: /var/lib/fylgia
     create_home: true
 
 write_files:
-  - path: /etc/mycel/config.toml
-    owner: mycel:mycel
+  - path: /etc/fylgia/config.toml
+    owner: fylgia:fylgia
     permissions: "0600"
     content: |
       [sandbox]
@@ -24,27 +24,27 @@ write_files:
       enabled = true
       listen_addr = "127.0.0.1:11435"
 
-  - path: /etc/systemd/system/mycel-runtime.service
+  - path: /etc/systemd/system/fylgia.service
     owner: root:root
     permissions: "0644"
     content: |
       [Unit]
-      Description=Mycel OS Runtime Daemon
+      Description=Fylgia Runtime Daemon
       After=network-online.target
       Wants=network-online.target
 
       [Service]
       Type=simple
-      User=mycel
-      Group=mycel
-      RuntimeDirectory=mycel
+      User=fylgia
+      Group=fylgia
+      RuntimeDirectory=fylgia
       RuntimeDirectoryMode=0750
-      StateDirectory=mycel
+      StateDirectory=fylgia
       StateDirectoryMode=0750
-      CacheDirectory=mycel
+      CacheDirectory=fylgia
       CacheDirectoryMode=0750
-      ExecStart=/usr/local/bin/mycel-runtime --daemon --config /etc/mycel/config.toml
-      Environment=MYCEL_SOCKET=/run/mycel/runtime.sock
+      ExecStart=/usr/local/bin/fylgia serve --daemon --config /etc/fylgia/config.toml
+      Environment=FYLGIA_SOCKET=/run/fylgia/runtime.sock
       Restart=on-failure
       RestartSec=3
 
@@ -52,7 +52,7 @@ write_files:
       PrivateTmp=yes
       ProtectSystem=strict
       ProtectHome=yes
-      ReadWritePaths=/var/lib/mycel /var/cache/mycel /run/mycel
+      ReadWritePaths=/var/lib/fylgia /var/cache/fylgia /run/fylgia
 
       [Install]
       WantedBy=multi-user.target
@@ -62,15 +62,17 @@ runcmd:
     set -euo pipefail
     VERSION="v0.1.0"
     ARCH="x86_64-unknown-linux-musl"
-    BASE_URL="https://github.com/mycel-os/mycel-os/releases/download/${VERSION}"
+    BASE_URL="https://github.com/repfigit/fylgia/releases/download/${VERSION}"
+    ARCHIVE="fylgia-${VERSION}-${ARCH}.tar.gz"
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT
-    curl -fsSL "${BASE_URL}/mycel-runtime-${ARCH}" -o "${TMP_DIR}/mycel-runtime"
-    curl -fsSL "${BASE_URL}/mycel-runtime-${ARCH}.sha256" -o "${TMP_DIR}/mycel-runtime.sha256"
-    (cd "${TMP_DIR}" && sha256sum -c mycel-runtime.sha256)
-    install -m 0755 "${TMP_DIR}/mycel-runtime" /usr/local/bin/mycel-runtime
-    mkdir -p /etc/mycel
-    chown mycel:mycel /etc/mycel
-    chmod 0750 /etc/mycel
+    curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+    curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
+    (cd "${TMP_DIR}" && sha256sum -c "${ARCHIVE}.sha256")
+    tar -C "${TMP_DIR}" -xzf "${TMP_DIR}/${ARCHIVE}" fylgia
+    install -m 0755 "${TMP_DIR}/fylgia" /usr/local/bin/fylgia
+    mkdir -p /etc/fylgia
+    chown fylgia:fylgia /etc/fylgia
+    chmod 0750 /etc/fylgia
     systemctl daemon-reload
-    systemctl enable --now mycel-runtime.service
+    systemctl enable --now fylgia.service

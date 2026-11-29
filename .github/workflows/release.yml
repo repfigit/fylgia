@@ -38,7 +38,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
 
       - name: Build release binaries
-        working-directory: mycel-runtime
+        working-directory: fylgia-runtime
         run: cargo build --release --target ${{ matrix.target }} --bin fylgia
 
       - name: Package release tarball
@@ -50,7 +50,7 @@ jobs:
           ARCHIVE="fylgia-${TAG}-${TARGET}.tar.gz"
           STAGE="dist/${TARGET}"
           mkdir -p "${STAGE}" dist
-          cp "mycel-runtime/target/${TARGET}/release/fylgia" "${STAGE}/fylgia"
+          cp "fylgia-runtime/target/${TARGET}/release/fylgia" "${STAGE}/fylgia"
           chmod +x "${STAGE}/fylgia"
           tar -C "${STAGE}" -czf "dist/${ARCHIVE}" fylgia
 

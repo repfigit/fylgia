@@ -63,8 +63,9 @@ async fn main() -> Result<()> {
     // Initialize logging - quiet by default, verbose only when requested
     // Can override with RUST_LOG env var
     let default_level = if args.verbose { "debug" } else { "error" }; // Quiet by default
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("mycel_runtime={}", default_level)));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(format!("{}={}", env!("CARGO_CRATE_NAME"), default_level))
+    });
 
     tracing_subscriber::registry()
         .with(filter)

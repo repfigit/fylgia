@@ -1,11 +1,11 @@
 [package]
-name = "mycel-runtime"
+name = "fylgia-runtime"
 version = "0.1.0"
 edition = "2021"
 default-run = "fylgia"
 description = "Fylgia — AI agent governance, memory, and cost-routing sidecar"
 license = "MIT"
-repository = "https://github.com/mycel-os/mycel"
+repository = "https://github.com/repfigit/fylgia"
 
 [[bin]]
 name = "fylgia"

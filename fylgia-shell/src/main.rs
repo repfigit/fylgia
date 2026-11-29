@@ -2,13 +2,13 @@ use clap::Parser;
 use iced::Theme;
 use tracing_subscriber::EnvFilter;
 
-use mycel_shell::app::MycelShellApp;
-use mycel_shell::ipc_client::default_socket_path;
+use fylgia_shell::app::MycelShellApp;
+use fylgia_shell::ipc_client::default_socket_path;
 
 #[derive(Parser, Debug)]
-#[command(name = "mycel-shell", about = "Mycel OS GUI Shell")]
+#[command(name = "fylgia-shell", about = "Fylgia GUI Shell")]
 struct Cli {
-    /// Path to the mycel-runtime Unix domain socket.
+    /// Path to the fylgia-runtime Unix domain socket.
     #[arg(long)]
     socket: Option<String>,
 
@@ -21,9 +21,9 @@ fn main() -> iced::Result {
     let cli = Cli::parse();
 
     let default_filter = if cli.verbose {
-        "mycel_shell=debug,info"
+        "fylgia_shell=debug,info"
     } else {
-        "mycel_shell=info,warn"
+        "fylgia_shell=info,warn"
     };
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));

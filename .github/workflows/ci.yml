@@ -28,23 +28,23 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mycel-runtime/target
+            fylgia-runtime/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
       - name: Check formatting
-        working-directory: mycel-runtime
+        working-directory: fylgia-runtime
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        working-directory: mycel-runtime
+        working-directory: fylgia-runtime
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-features --all-targets -- -D warnings
 
       - name: Build
-        working-directory: mycel-runtime
+        working-directory: fylgia-runtime
         run: cargo build --verbose
 
       - name: Install bubblewrap (sandbox integration tests)
@@ -55,7 +55,7 @@ jobs:
           bwrap --ro-bind / / --unshare-all -- true && echo 'bwrap OK'
 
       - name: Run tests
-        working-directory: mycel-runtime
+        working-directory: fylgia-runtime
         shell: bash
         run: |
           set -o pipefail
@@ -79,11 +79,11 @@ jobs:
         run: cargo install cargo-audit
 
       - name: Run security audit
-        working-directory: mycel-runtime
+        working-directory: fylgia-runtime
         run: cargo audit
 
   check-shell:
-    name: Check Shell (mycel-shell)
+    name: Check Shell (fylgia-shell)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,25 +104,25 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mycel-shell/target
-          key: ${{ runner.os }}-cargo-shell-${{ hashFiles('mycel-shell/Cargo.lock') }}
+            fylgia-shell/target
+          key: ${{ runner.os }}-cargo-shell-${{ hashFiles('fylgia-shell/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-shell-
 
       - name: Check formatting
-        working-directory: mycel-shell
+        working-directory: fylgia-shell
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        working-directory: mycel-shell
+        working-directory: fylgia-shell
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
-        working-directory: mycel-shell
+        working-directory: fylgia-shell
         run: cargo test --verbose
 
   check-compositor:
-    name: Check Compositor (mycel-compositor)
+    name: Check Compositor (fylgia-compositor)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -143,23 +143,23 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mycel-compositor/target
-          key: ${{ runner.os }}-cargo-compositor-${{ hashFiles('mycel-compositor/Cargo.lock') }}
+            fylgia-compositor/target
+          key: ${{ runner.os }}-cargo-compositor-${{ hashFiles('fylgia-compositor/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-compositor-
 
       - name: Check formatting
-        working-directory: mycel-compositor
+        working-directory: fylgia-compositor
         run: cargo fmt --all -- --check
 
       - name: Run clippy (default + drm features)
-        working-directory: mycel-compositor
+        working-directory: fylgia-compositor
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --features drm --all-targets -- -D warnings
 
       - name: Run tests
-        working-directory: mycel-compositor
+        working-directory: fylgia-compositor
         run: cargo test --verbose
 
   check-scripts-and-builder:
@@ -192,17 +192,17 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            mycel-runtime/target
+            fylgia-runtime/target
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-release-
 
       - name: Build release binary
-        working-directory: mycel-runtime
+        working-directory: fylgia-runtime
         run: cargo build --release
 
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
-          name: mycel-runtime-linux-x86_64
-          path: mycel-runtime/target/release/mycel-runtime
+          name: fylgia-linux-x86_64
+          path: fylgia-runtime/target/release/fylgia

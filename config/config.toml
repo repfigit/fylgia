@@ -87,7 +87,7 @@ clients = []
 # and filed via the `gh` CLI (uses your existing gh auth, no token stored).
 enabled = false
 # Target repo (owner/name)
-repo = "repfigit/mycel-os"
+repo = "repfigit/fylgia"
 # Max issues filed per rolling 7-day window
 max_issues_per_week = 5
 # Don't re-file the same limitation within this many days

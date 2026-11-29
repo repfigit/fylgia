@@ -559,6 +559,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "fylgia-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.21.7",
+ "chacha20poly1305",
+ "chrono",
+ "clap",
+ "dirs",
+ "futures",
+ "futures-util",
+ "html-escape",
+ "mdns-sd",
+ "nix",
+ "once_cell",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha256",
+ "sysinfo",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -991,38 +1023,6 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mycel-runtime"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.21.7",
- "chacha20poly1305",
- "chrono",
- "clap",
- "dirs",
- "futures",
- "futures-util",
- "html-escape",
- "mdns-sd",
- "nix",
- "once_cell",
- "rand 0.8.8",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha256",
- "sysinfo",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "x25519-dalek",
 ]
 
 [[package]]

@@ -43,8 +43,8 @@ Fylgia (`fylgia`, also built with backwards-compatible `mycel` / `mycel-runtime`
 - **Or build from source:** Requires the Rust toolchain (and `bubblewrap` on Linux for sandboxed execution: `sudo apt install bubblewrap` or `sudo xbps-install bubblewrap`). Optional local inference: **Ollama** (`ollama pull qwen3:8b`) or **`llama-server`** on `127.0.0.1:8080`.
 
 ```bash
-git clone https://github.com/repfigit/mycel-os.git
-cd mycel-os/mycel-runtime
+git clone https://github.com/repfigit/fylgia.git
+cd fylgia/fylgia-runtime
 
 # Build `fylgia` (zero Python/Node runtime required)
 cargo build --release --bin fylgia
@@ -120,8 +120,8 @@ fylgia chat
 
 Not required for the Linux sidecar; disabled or feature-gated by default:
 
-- **Standalone GUI Shell (`mycel-shell/`):** Pure-Rust `iced` (`tiny-skia`) Wayland/X11 client with chat streaming, live recovery banners, interactive confirmation cards, and Providers/Mesh drawers.
-- **Wayland Kiosk Compositor (`mycel-compositor/`):** Thin Smithay `0.7` DRM/Pixman compositor (`--headless` or `--features drm`).
+- **Standalone GUI Shell (`fylgia-shell/`):** Pure-Rust `iced` (`tiny-skia`) Wayland/X11 client with chat streaming, live recovery banners, interactive confirmation cards, and Providers/Mesh drawers.
+- **Wayland Kiosk Compositor (`fylgia-compositor/`):** Thin Smithay `0.7` DRM/Pixman compositor (`--headless` or `--features drm`).
 - **Void Linux (`x86_64-musl`) Reference ISOs:** Headless offline (`smoke`, with static `llama-server`) and `desktop` ISOs via `./scripts/build-iso.sh [smoke|desktop]`.
 - **Collective Intelligence (`--features collective`):** Opt-in NEAR JSON-RPC / IPFS / Bittensor pattern client (off by default; strict no-coin / no-token-speculation posture).
 

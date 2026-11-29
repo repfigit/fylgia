@@ -7,7 +7,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SERVERS_DIR="$REPO_ROOT/mycel-runtime/mcp-servers"
+SERVERS_DIR="$REPO_ROOT/fylgia-runtime/mcp-servers"
 
 setup_server() {
     local name="$1"
