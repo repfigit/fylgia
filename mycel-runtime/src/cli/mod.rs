@@ -2102,8 +2102,22 @@ where
     };
 
     // Step 5 — Live health check against proxy /v1/models
-    let proxy_health =
+    // If we just installed/started the background service, give it up to ~2s to bind.
+    let mut proxy_health =
         probe_proxy_health(proxy_probe_port, &proxy_token, PROXY_HEALTH_TIMEOUT).await;
+    if service_report.is_some()
+        && !args.dry_run
+        && matches!(proxy_health, ProxyHealthStatus::NotRunning)
+    {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            proxy_health =
+                probe_proxy_health(proxy_probe_port, &proxy_token, PROXY_HEALTH_TIMEOUT).await;
+            if !matches!(proxy_health, ProxyHealthStatus::NotRunning) {
+                break;
+            }
+        }
+    }
     let env_file_exists = env_file_written || paths.env_file_path.exists();
 
     Ok(UpReport {
@@ -2414,7 +2428,16 @@ pub fn format_up_report(report: &UpReport) -> String {
     }
 
     if let Some(svc) = &report.service_report {
-        let _ = writeln!(out, "\n{}", format_action_report(svc).trim_end());
+        if svc.dry_run {
+            let _ = writeln!(out, "\n{}", format_action_report(svc).trim_end());
+        } else {
+            let _ = writeln!(
+                out,
+                "Service: installed ({}) -> {}",
+                svc.manager.as_str(),
+                svc.target_path.display()
+            );
+        }
     }
     if let Some(err) = &report.service_error {
         let _ = writeln!(out, "\nService install warning: {err}");

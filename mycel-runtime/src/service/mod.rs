@@ -176,6 +176,7 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
          Type=simple\n\
          ExecStart={} serve --daemon --config {}\n\
          Environment=MYCEL_SOCKET=%t/mycel/runtime.sock\n\
+         EnvironmentFile=-%h/.config/mycel/env\n\
          Restart=on-failure\n\
          RestartSec=3\n\
          \n\
