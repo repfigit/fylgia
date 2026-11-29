@@ -1,9 +1,9 @@
 //! Native Service Manager - cross-OS user-level daemon installation & status
 //!
 //! Generates and manages native user service manifests for:
-//! - Linux systemd user units (`~/.config/systemd/user/vardr.service`)
-//! - Linux runit user services (`~/service/vardr/run`)
-//! - macOS launchd agents (`~/Library/LaunchAgents/dev.vardr.runtime.plist`)
+//! - Linux systemd user units (`~/.config/systemd/user/mycel.service`)
+//! - Linux runit user services (`~/service/mycel/run`)
+//! - macOS launchd agents (`~/Library/LaunchAgents/io.mycel.runtime.plist`)
 //! - Windows Task Scheduler PowerShell/schtasks scripts
 //!
 //! All path and manifest generators are pure functions so they can be
@@ -16,8 +16,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const SERVICE_LABEL: &str = "dev.vardr.runtime";
-const WINDOWS_TASK_NAME: &str = "VardrRuntime";
+const SERVICE_LABEL: &str = "io.mycel.runtime";
+const WINDOWS_TASK_NAME: &str = "MycelRuntime";
 
 /// Supported native service managers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
@@ -27,13 +27,13 @@ pub enum ServiceManagerKind {
     #[default]
     #[value(name = "auto")]
     Auto,
-    /// systemd user service (`~/.config/systemd/user/vardr.service`).
+    /// systemd user service (`~/.config/systemd/user/mycel.service`).
     #[value(name = "systemd")]
     SystemdUser,
-    /// runit user service (`~/service/vardr/run`).
+    /// runit user service (`~/service/mycel/run`).
     #[value(name = "runit")]
     Runit,
-    /// macOS launchd LaunchAgent (`~/Library/LaunchAgents/dev.vardr.runtime.plist`).
+    /// macOS launchd LaunchAgent (`~/Library/LaunchAgents/io.mycel.runtime.plist`).
     #[value(name = "launchd")]
     Launchd,
     /// Windows Task Scheduler registration script (`schtasks`).
@@ -69,20 +69,13 @@ impl ServiceSpec {
         let resolved_manager = resolve_manager(manager);
         let home_dir =
             dirs::home_dir().ok_or_else(|| anyhow!("Unable to determine user home directory"))?;
-        let binary_path =
-            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/vardr"));
-        let user_cfg = home_dir.join(".config/vardr/config.toml");
-        let legacy_user_cfg = home_dir.join(".config/mycel/config.toml");
+        let binary_path = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/mycel-runtime"));
+        let user_cfg = home_dir.join(".config/mycel/config.toml");
         let config_path = if user_cfg.exists() {
             user_cfg
-        } else if legacy_user_cfg.exists() {
-            legacy_user_cfg
-        } else if Path::new("/etc/vardr/config.toml").exists() {
-            PathBuf::from("/etc/vardr/config.toml")
-        } else if Path::new("/etc/mycel/config.toml").exists() {
-            PathBuf::from("/etc/mycel/config.toml")
         } else {
-            user_cfg
+            PathBuf::from("/etc/mycel/config.toml")
         };
         Ok(Self {
             manager: resolved_manager,
@@ -145,13 +138,13 @@ pub fn unit_path(spec: &ServiceSpec) -> PathBuf {
     };
     match manager {
         ServiceManagerKind::Auto => unreachable!("resolved above"),
-        ServiceManagerKind::SystemdUser => spec.home_dir.join(".config/systemd/user/vardr.service"),
+        ServiceManagerKind::SystemdUser => spec.home_dir.join(".config/systemd/user/mycel.service"),
         ServiceManagerKind::Launchd => spec
             .home_dir
             .join(format!("Library/LaunchAgents/{SERVICE_LABEL}.plist")),
-        ServiceManagerKind::Runit => spec.home_dir.join("service/vardr/run"),
+        ServiceManagerKind::Runit => spec.home_dir.join("service/mycel/run"),
         ServiceManagerKind::WindowsTask => {
-            spec.home_dir.join(".config/vardr/install-vardr-task.ps1")
+            spec.home_dir.join(".config/mycel/install-mycel-task.ps1")
         }
     }
 }
@@ -171,19 +164,19 @@ pub fn render_unit(spec: &ServiceSpec) -> String {
     }
 }
 
-/// Render a systemd `--user` unit file (`~/.config/systemd/user/vardr.service`).
+/// Render a systemd `--user` unit file (`~/.config/systemd/user/mycel.service`).
 pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
     format!(
         "[Unit]\n\
-         Description=Vardr Sidecar Daemon\n\
+         Description=Mycel OS Runtime Daemon\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={} serve --daemon --config {}\n\
-         Environment=VARDR_SOCKET=%t/vardr/runtime.sock\n\
-         EnvironmentFile=-%h/.config/vardr/env\n\
+         Environment=MYCEL_SOCKET=%t/mycel/runtime.sock\n\
+         EnvironmentFile=-%h/.config/mycel/env\n\
          Restart=on-failure\n\
          RestartSec=3\n\
          \n\
@@ -191,7 +184,7 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
          NoNewPrivileges=yes\n\
          PrivateTmp=yes\n\
          ProtectSystem=strict\n\
-         ReadWritePaths=-%h/.local/share/vardr -%h/.local/share/mycel -%h/.cache/vardr -%h/.cache/mycel -%t/vardr -%t/mycel\n\
+         ReadWritePaths=-%h/.local/share/mycel -%h/.cache/mycel -%t/mycel\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -200,21 +193,21 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
     )
 }
 
-/// Render a macOS `launchd` LaunchAgent property list (`dev.vardr.runtime.plist`).
+/// Render a macOS `launchd` LaunchAgent property list (`io.mycel.runtime.plist`).
 pub fn render_launchd_plist(spec: &ServiceSpec) -> String {
     let bin = html_escape::encode_text(&spec.binary_path.to_string_lossy()).into_owned();
     let cfg = html_escape::encode_text(&spec.config_path.to_string_lossy()).into_owned();
     let stdout_log = html_escape::encode_text(
         &spec
             .home_dir
-            .join("Library/Logs/vardr.stdout.log")
+            .join("Library/Logs/mycel-runtime.stdout.log")
             .to_string_lossy(),
     )
     .into_owned();
     let stderr_log = html_escape::encode_text(
         &spec
             .home_dir
-            .join("Library/Logs/vardr.stderr.log")
+            .join("Library/Logs/mycel-runtime.stderr.log")
             .to_string_lossy(),
     )
     .into_owned();
@@ -255,12 +248,12 @@ fn sh_quote(p: &Path) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
-/// Render a user runit `run` script (`~/service/vardr/run`).
+/// Render a user runit `run` script (`~/service/mycel/run`).
 pub fn render_runit_script(spec: &ServiceSpec) -> String {
     format!(
         "#!/bin/sh\n\
          exec 2>&1\n\
-         mkdir -p \"${{HOME}}/.local/share/vardr\" \"${{HOME}}/.cache/vardr/code\"\n\
+         mkdir -p \"${{HOME}}/.local/share/mycel\" \"${{HOME}}/.cache/mycel/code\"\n\
          exec {} serve --daemon --config {}\n",
         sh_quote(&spec.binary_path),
         sh_quote(&spec.config_path),
@@ -272,7 +265,7 @@ pub fn render_windows_task_script(spec: &ServiceSpec) -> String {
     let bin = spec.binary_path.to_string_lossy().replace('"', "`\"");
     let cfg = spec.config_path.to_string_lossy().replace('"', "`\"");
     format!(
-        "# Vardr Sidecar - Windows User Scheduled Task Installer\n\
+        "# Mycel OS Runtime - Windows User Scheduled Task Installer\n\
          $ErrorActionPreference = \"Stop\"\n\
          $TaskName = \"{WINDOWS_TASK_NAME}\"\n\
          $TaskRun = \"\\\"{bin}\\\" serve --daemon --config \\\"{cfg}\\\"\"\n\
@@ -297,7 +290,7 @@ pub fn activation_commands(manager: ServiceManagerKind, target_path: &Path) -> V
                 "--user".to_string(),
                 "enable".to_string(),
                 "--now".to_string(),
-                "vardr.service".to_string(),
+                "mycel.service".to_string(),
             ],
         ],
         ServiceManagerKind::Launchd => vec![vec![
@@ -310,7 +303,7 @@ pub fn activation_commands(manager: ServiceManagerKind, target_path: &Path) -> V
             let service_dir = target_path
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "service/vardr".to_string());
+                .unwrap_or_else(|| "service/mycel".to_string());
             vec![vec!["sv".to_string(), "up".to_string(), service_dir]]
         }
         ServiceManagerKind::WindowsTask => vec![vec![
@@ -336,7 +329,7 @@ pub fn deactivation_commands(manager: ServiceManagerKind, target_path: &Path) ->
                 "--user".to_string(),
                 "disable".to_string(),
                 "--now".to_string(),
-                "vardr.service".to_string(),
+                "mycel.service".to_string(),
             ],
             vec![
                 "systemctl".to_string(),
@@ -354,7 +347,7 @@ pub fn deactivation_commands(manager: ServiceManagerKind, target_path: &Path) ->
             let service_dir = target_path
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "service/vardr".to_string());
+                .unwrap_or_else(|| "service/mycel".to_string());
             vec![vec!["sv".to_string(), "down".to_string(), service_dir]]
         }
         ServiceManagerKind::WindowsTask => vec![vec![
@@ -377,7 +370,7 @@ pub fn status_command(manager: ServiceManagerKind, target_path: &Path) -> Vec<St
             "systemctl".to_string(),
             "--user".to_string(),
             "is-active".to_string(),
-            "vardr.service".to_string(),
+            "mycel.service".to_string(),
         ],
         ServiceManagerKind::Launchd => vec![
             "launchctl".to_string(),
@@ -388,7 +381,7 @@ pub fn status_command(manager: ServiceManagerKind, target_path: &Path) -> Vec<St
             let service_dir = target_path
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "service/vardr".to_string());
+                .unwrap_or_else(|| "service/mycel".to_string());
             vec!["sv".to_string(), "status".to_string(), service_dir]
         }
         ServiceManagerKind::WindowsTask => vec![
@@ -695,8 +688,8 @@ mod tests {
     fn sample_spec(manager: ServiceManagerKind) -> ServiceSpec {
         ServiceSpec {
             manager,
-            binary_path: PathBuf::from("/usr/local/bin/vardr"),
-            config_path: PathBuf::from("/home/alice/.config/vardr/config.toml"),
+            binary_path: PathBuf::from("/usr/local/bin/mycel-runtime"),
+            config_path: PathBuf::from("/home/alice/.config/mycel/config.toml"),
             home_dir: PathBuf::from("/home/alice"),
         }
     }
@@ -733,19 +726,19 @@ mod tests {
     fn test_unit_paths_for_all_managers() {
         assert_eq!(
             unit_path(&sample_spec(ServiceManagerKind::SystemdUser)),
-            PathBuf::from("/home/alice/.config/systemd/user/vardr.service")
+            PathBuf::from("/home/alice/.config/systemd/user/mycel.service")
         );
         assert_eq!(
             unit_path(&sample_spec(ServiceManagerKind::Launchd)),
-            PathBuf::from("/home/alice/Library/LaunchAgents/dev.vardr.runtime.plist")
+            PathBuf::from("/home/alice/Library/LaunchAgents/io.mycel.runtime.plist")
         );
         assert_eq!(
             unit_path(&sample_spec(ServiceManagerKind::Runit)),
-            PathBuf::from("/home/alice/service/vardr/run")
+            PathBuf::from("/home/alice/service/mycel/run")
         );
         assert_eq!(
             unit_path(&sample_spec(ServiceManagerKind::WindowsTask)),
-            PathBuf::from("/home/alice/.config/vardr/install-vardr-task.ps1")
+            PathBuf::from("/home/alice/.config/mycel/install-mycel-task.ps1")
         );
     }
 
@@ -754,13 +747,11 @@ mod tests {
         let spec = sample_spec(ServiceManagerKind::SystemdUser);
         let unit = render_unit(&spec);
         assert!(unit.contains("[Unit]"));
-        assert!(unit.contains("Description=Vardr Sidecar Daemon"));
+        assert!(unit.contains("Description=Mycel OS Runtime Daemon"));
         assert!(unit.contains("[Service]"));
         assert!(unit.contains(
-            "ExecStart=/usr/local/bin/vardr serve --daemon --config /home/alice/.config/vardr/config.toml"
+            "ExecStart=/usr/local/bin/mycel-runtime serve --daemon --config /home/alice/.config/mycel/config.toml"
         ));
-        assert!(unit.contains("Environment=VARDR_SOCKET=%t/vardr/runtime.sock"));
-        assert!(unit.contains("EnvironmentFile=-%h/.config/vardr/env"));
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("[Install]"));
@@ -771,18 +762,18 @@ mod tests {
     fn test_render_launchd_plist() {
         let spec = ServiceSpec {
             manager: ServiceManagerKind::Launchd,
-            binary_path: PathBuf::from("/opt/homebrew/bin/vardr"),
-            config_path: PathBuf::from("/Users/alice/.config/vardr/config.toml"),
+            binary_path: PathBuf::from("/opt/homebrew/bin/mycel-runtime"),
+            config_path: PathBuf::from("/Users/alice/.config/mycel/config.toml"),
             home_dir: PathBuf::from("/Users/alice"),
         };
         let plist = render_unit(&spec);
         assert!(plist.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
         assert!(plist.contains("<key>Label</key>"));
-        assert!(plist.contains("<string>dev.vardr.runtime</string>"));
-        assert!(plist.contains("<string>/opt/homebrew/bin/vardr</string>"));
+        assert!(plist.contains("<string>io.mycel.runtime</string>"));
+        assert!(plist.contains("<string>/opt/homebrew/bin/mycel-runtime</string>"));
         assert!(plist.contains("<string>serve</string>"));
         assert!(plist.contains("<string>--daemon</string>"));
-        assert!(plist.contains("<string>/Users/alice/.config/vardr/config.toml</string>"));
+        assert!(plist.contains("<string>/Users/alice/.config/mycel/config.toml</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<true/>"));
     }
@@ -794,7 +785,7 @@ mod tests {
         assert!(script.starts_with("#!/bin/sh\n"));
         assert!(script.contains("exec 2>&1"));
         assert!(script.contains(
-            "exec '/usr/local/bin/vardr' serve --daemon --config '/home/alice/.config/vardr/config.toml'"
+            "exec '/usr/local/bin/mycel-runtime' serve --daemon --config '/home/alice/.config/mycel/config.toml'"
         ));
     }
 
@@ -802,28 +793,28 @@ mod tests {
     fn test_render_windows_task_script() {
         let spec = ServiceSpec {
             manager: ServiceManagerKind::WindowsTask,
-            binary_path: PathBuf::from("C:\\Program Files\\Vardr\\vardr.exe"),
-            config_path: PathBuf::from("C:\\Users\\alice\\.config\\vardr\\config.toml"),
+            binary_path: PathBuf::from("C:\\Program Files\\Mycel\\mycel-runtime.exe"),
+            config_path: PathBuf::from("C:\\Users\\alice\\.config\\mycel\\config.toml"),
             home_dir: PathBuf::from("C:\\Users\\alice"),
         };
         let ps1 = render_unit(&spec);
         assert!(
             ps1.contains("schtasks /Create /TN $TaskName /TR $TaskRun /SC ONLOGON /RL LIMITED /F")
         );
-        assert!(ps1.contains("$TaskName = \"VardrRuntime\""));
-        assert!(ps1.contains("vardr.exe"));
+        assert!(ps1.contains("$TaskName = \"MycelRuntime\""));
+        assert!(ps1.contains("mycel-runtime.exe"));
         assert!(ps1.contains("serve --daemon --config"));
     }
 
     #[test]
     fn test_install_dry_run_and_uninstall_in_temp_home() {
-        let home = std::env::temp_dir().join(format!("vardr-svc-test-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("mycel-svc-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
 
         let spec = ServiceSpec {
             manager: ServiceManagerKind::Runit,
-            binary_path: PathBuf::from("/usr/local/bin/vardr"),
-            config_path: home.join(".config/vardr/config.toml"),
+            binary_path: PathBuf::from("/usr/local/bin/mycel-runtime"),
+            config_path: home.join(".config/mycel/config.toml"),
             home_dir: home.clone(),
         };
 

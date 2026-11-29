@@ -322,36 +322,17 @@ pub struct MemoryService {
 }
 
 impl MemoryService {
-    /// Resolve the default JSONL store path (`VARDR_MEMORY_PATH`, `MYCEL_MEMORY_PATH`, or `$XDG_DATA_HOME/vardr/memory.jsonl`).
+    /// Resolve the default JSONL store path (`MYCEL_MEMORY_PATH` or `$XDG_DATA_HOME/mycel/memory.jsonl`).
     pub fn default_store_path() -> PathBuf {
-        for var in ["VARDR_MEMORY_PATH", "MYCEL_MEMORY_PATH"] {
-            if let Ok(override_path) = std::env::var(var) {
-                let trimmed = override_path.trim();
-                if !trimmed.is_empty() {
-                    return PathBuf::from(trimmed);
-                }
+        if let Ok(override_path) = std::env::var("MYCEL_MEMORY_PATH") {
+            let trimmed = override_path.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
             }
         }
-        if let Some(data_dir) = dirs::data_dir() {
-            let primary = data_dir.join("vardr").join("memory.jsonl");
-            if primary.exists() {
-                return primary;
-            }
-            let legacy = data_dir.join("mycel").join("memory.jsonl");
-            if legacy.exists() {
-                return legacy;
-            }
-            return primary;
-        }
-        let sys_primary = PathBuf::from("/var/lib/vardr/memory.jsonl");
-        if sys_primary.exists() {
-            return sys_primary;
-        }
-        let sys_legacy = PathBuf::from("/var/lib/mycel/memory.jsonl");
-        if sys_legacy.exists() {
-            return sys_legacy;
-        }
-        sys_primary
+        dirs::data_dir()
+            .map(|p| p.join("mycel").join("memory.jsonl"))
+            .unwrap_or_else(|| PathBuf::from("/var/lib/mycel/memory.jsonl"))
     }
 
     /// Open (or create) a [`MemoryService`] at `path` using the default [`DlpScanner`].

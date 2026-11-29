@@ -39,7 +39,7 @@ jobs:
 
       - name: Build release binaries
         working-directory: mycel-runtime
-        run: cargo build --release --target ${{ matrix.target }} --bin vardr
+        run: cargo build --release --target ${{ matrix.target }} --bin mycel --bin mycel-runtime
 
       - name: Package release tarball
         shell: bash
@@ -47,18 +47,19 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           TARGET="${{ matrix.target }}"
-          ARCHIVE="vardr-${TAG}-${TARGET}.tar.gz"
+          ARCHIVE="mycel-${TAG}-${TARGET}.tar.gz"
           STAGE="dist/${TARGET}"
           mkdir -p "${STAGE}" dist
-          cp "mycel-runtime/target/${TARGET}/release/vardr" "${STAGE}/vardr"
-          chmod +x "${STAGE}/vardr"
-          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" vardr
+          cp "mycel-runtime/target/${TARGET}/release/mycel" "${STAGE}/mycel"
+          cp "mycel-runtime/target/${TARGET}/release/mycel-runtime" "${STAGE}/mycel-runtime"
+          chmod +x "${STAGE}/mycel" "${STAGE}/mycel-runtime"
+          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" mycel mycel-runtime
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vardr-${{ matrix.target }}
-          path: dist/vardr-*.tar.gz
+          name: mycel-${{ matrix.target }}
+          path: dist/mycel-*.tar.gz
 
   release:
     name: Create Release

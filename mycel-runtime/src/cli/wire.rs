@@ -1,4 +1,4 @@
-//! `vardr wire` — Auto-survey installed AI coding harnesses and wire them to Vardr's loopback proxy.
+//! `mycel wire` — Auto-survey installed AI coding harnesses and wire them to Mycel's loopback proxy.
 
 use std::collections::HashSet;
 use std::io::{BufRead, IsTerminal, Write};
@@ -198,8 +198,7 @@ pub fn detect_installed_harnesses(home_dir: &Path, path_env: Option<&str>) -> Ve
         .collect()
 }
 
-/// Resolve proxy token from `VARDR_PROXY_API_KEY` (or legacy `MYCEL_PROXY_API_KEY`),
-/// `<home>/.config/vardr/proxy.token`, or legacy `<home>/.config/mycel/proxy.token`.
+/// Resolve proxy token from `MYCEL_PROXY_API_KEY` or `<home>/.config/mycel/proxy.token`.
 pub fn resolve_proxy_token_for_wire<F>(
     home_dir: &Path,
     env: &F,
@@ -207,39 +206,32 @@ pub fn resolve_proxy_token_for_wire<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    for env_var in ["VARDR_PROXY_API_KEY", "MYCEL_PROXY_API_KEY"] {
-        if let Some(tok) = env(env_var)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            return Ok((tok, ProxyTokenSource::Env));
-        }
+    if let Some(tok) = env("MYCEL_PROXY_API_KEY")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok((tok, ProxyTokenSource::Env));
     }
 
-    let primary_path = home_dir.join(".config/vardr/proxy.token");
-    for token_path in [
-        primary_path.clone(),
-        home_dir.join(".config/mycel/proxy.token"),
-    ] {
-        if token_path.exists() {
-            let raw = std::fs::read_to_string(&token_path)
-                .with_context(|| format!("failed to read '{}'", token_path.display()))?;
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Ok((trimmed.to_string(), ProxyTokenSource::File(token_path)));
-            }
+    let token_path = home_dir.join(".config/mycel/proxy.token");
+    if token_path.exists() {
+        let raw = std::fs::read_to_string(&token_path)
+            .with_context(|| format!("failed to read '{}'", token_path.display()))?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_string(), ProxyTokenSource::File(token_path)));
         }
     }
 
     bail!(
-        "No Vardr proxy token found (checked VARDR_PROXY_API_KEY, MYCEL_PROXY_API_KEY, and {}). Run `vardr up` first to initialize Vardr and generate a proxy token.",
-        primary_path.display()
+        "No Mycel proxy token found (checked MYCEL_PROXY_API_KEY and {}). Run `mycel up` first to initialize Mycel and generate a proxy token.",
+        token_path.display()
     );
 }
 
 fn backup_path_for(target: &Path) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
-    os.push(".vardr.bak");
+    os.push(".mycel.bak");
     PathBuf::from(os)
 }
 
@@ -304,15 +296,15 @@ fn plan_pi_json(
     let mut root = parse_existing_json_object(existing, path)?;
     let providers = ensure_nested_object(&mut root, "providers", path)?;
 
-    let desired_vardr = json!({
-        "name": "Vardr Sidecar",
+    let desired_mycel = json!({
+        "name": "Mycel Sidecar",
         "baseUrl": format!("http://127.0.0.1:{port}/v1"),
         "api": "openai-completions",
         "apiKey": proxy_token,
         "models": [
             {
                 "id": "auto",
-                "name": "Vardr Auto Router",
+                "name": "Mycel Auto Router",
                 "reasoning": false,
                 "input": ["text"],
                 "contextWindow": 200000,
@@ -321,11 +313,11 @@ fn plan_pi_json(
         ]
     });
 
-    if providers.get("vardr") == Some(&desired_vardr) {
+    if providers.get("mycel") == Some(&desired_mycel) {
         return Ok(PlannedWrite::Unchanged);
     }
 
-    providers.insert("vardr".to_string(), desired_vardr);
+    providers.insert("mycel".to_string(), desired_mycel);
     let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
     rendered.push('\n');
     Ok(PlannedWrite::Write {
@@ -379,16 +371,16 @@ fn plan_mcp_servers_json(existing: Option<&str>, path: &Path) -> Result<PlannedW
     let mut root = parse_existing_json_object(existing, path)?;
     let mcp_servers = ensure_nested_object(&mut root, "mcpServers", path)?;
 
-    let desired_vardr = json!({
-        "command": "vardr",
+    let desired_mycel = json!({
+        "command": "mycel",
         "args": ["mcp-server"]
     });
 
-    if mcp_servers.get("vardr") == Some(&desired_vardr) {
+    if mcp_servers.get("mycel") == Some(&desired_mycel) {
         return Ok(PlannedWrite::Unchanged);
     }
 
-    mcp_servers.insert("vardr".to_string(), desired_vardr);
+    mcp_servers.insert("mycel".to_string(), desired_mycel);
     let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
     rendered.push('\n');
     Ok(PlannedWrite::Write {
@@ -407,29 +399,29 @@ fn plan_opencode_json(
 
     let desired_url = format!("http://127.0.0.1:{port}/v1");
     let desired_npm = "@ai-sdk/openai-compatible";
-    let desired_auto_model = json!({ "name": "Vardr Auto Router" });
-    let desired_mcp_vardr = json!({
+    let desired_auto_model = json!({ "name": "Mycel Auto Router" });
+    let desired_mcp_mycel = json!({
         "type": "local",
-        "command": ["vardr", "mcp-server"]
+        "command": ["mycel", "mcp-server"]
     });
 
     let mcp_matches = root
         .get("mcp")
         .and_then(Value::as_object)
-        .is_some_and(|mcp| mcp.get("vardr") == Some(&desired_mcp_vardr));
+        .is_some_and(|mcp| mcp.get("mycel") == Some(&desired_mcp_mycel));
 
     let provider = ensure_nested_object(&mut root, "provider", path)?;
-    let vardr = ensure_nested_object(provider, "vardr", path)?;
+    let mycel = ensure_nested_object(provider, "mycel", path)?;
 
-    let npm_matches = vardr.get("npm").and_then(Value::as_str) == Some(desired_npm);
-    let options_matches = vardr
+    let npm_matches = mycel.get("npm").and_then(Value::as_str) == Some(desired_npm);
+    let options_matches = mycel
         .get("options")
         .and_then(Value::as_object)
         .is_some_and(|opts| {
             opts.get("baseURL").and_then(Value::as_str) == Some(&desired_url)
                 && opts.get("apiKey").and_then(Value::as_str) == Some(proxy_token)
         });
-    let models_matches = vardr
+    let models_matches = mycel
         .get("models")
         .and_then(Value::as_object)
         .is_some_and(|models| models.get("auto") == Some(&desired_auto_model));
@@ -438,20 +430,20 @@ fn plan_opencode_json(
         return Ok(PlannedWrite::Unchanged);
     }
 
-    vardr.insert("npm".to_string(), Value::String(desired_npm.to_string()));
-    vardr
+    mycel.insert("npm".to_string(), Value::String(desired_npm.to_string()));
+    mycel
         .entry("name".to_string())
-        .or_insert_with(|| Value::String("Vardr Sidecar".to_string()));
+        .or_insert_with(|| Value::String("Mycel Sidecar".to_string()));
 
-    let options = ensure_nested_object(vardr, "options", path)?;
+    let options = ensure_nested_object(mycel, "options", path)?;
     options.insert("baseURL".to_string(), Value::String(desired_url));
     options.insert("apiKey".to_string(), Value::String(proxy_token.to_string()));
 
-    let models = ensure_nested_object(vardr, "models", path)?;
+    let models = ensure_nested_object(mycel, "models", path)?;
     models.insert("auto".to_string(), desired_auto_model);
 
     let mcp = ensure_nested_object(&mut root, "mcp", path)?;
-    mcp.insert("vardr".to_string(), desired_mcp_vardr);
+    mcp.insert("mycel".to_string(), desired_mcp_mycel);
 
     let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
     rendered.push('\n');
@@ -471,17 +463,17 @@ fn plan_openclaw_json(
     let models = ensure_nested_object(&mut root, "models", path)?;
     let providers = ensure_nested_object(models, "providers", path)?;
 
-    let desired_vardr = json!({
+    let desired_mycel = json!({
         "baseUrl": format!("http://127.0.0.1:{port}/v1"),
         "apiKey": proxy_token,
         "api": "openai-completions"
     });
 
-    if providers.get("vardr") == Some(&desired_vardr) {
+    if providers.get("mycel") == Some(&desired_mycel) {
         return Ok(PlannedWrite::Unchanged);
     }
 
-    providers.insert("vardr".to_string(), desired_vardr);
+    providers.insert("mycel".to_string(), desired_mycel);
     let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
     rendered.push('\n');
     Ok(PlannedWrite::Write {
@@ -490,12 +482,12 @@ fn plan_openclaw_json(
     })
 }
 
-fn codex_vardr_block(port: u16) -> String {
+fn codex_mycel_block(port: u16) -> String {
     format!(
-        "[model_providers.vardr]\n\
-         name = \"Vardr Sidecar\"\n\
+        "[model_providers.mycel]\n\
+         name = \"Mycel Sidecar\"\n\
          base_url = \"http://127.0.0.1:{port}/v1\"\n\
-         env_key = \"VARDR_PROXY_API_KEY\"\n\
+         env_key = \"MYCEL_PROXY_API_KEY\"\n\
          wire_api = \"responses\"\n"
     )
 }
@@ -512,22 +504,22 @@ fn plan_codex_toml(existing: Option<&str>, path: &Path, port: u16) -> Result<Pla
     let already_wired = table
         .get("model_providers")
         .and_then(|v| v.as_table())
-        .and_then(|mp| mp.get("vardr"))
+        .and_then(|mp| mp.get("mycel"))
         .and_then(|v| v.as_table())
-        .is_some_and(|vardr| {
-            vardr.get("base_url").and_then(|v| v.as_str()) == Some(&desired_base_url)
-                && vardr.get("env_key").and_then(|v| v.as_str()) == Some("VARDR_PROXY_API_KEY")
+        .is_some_and(|mycel| {
+            mycel.get("base_url").and_then(|v| v.as_str()) == Some(&desired_base_url)
+                && mycel.get("env_key").and_then(|v| v.as_str()) == Some("MYCEL_PROXY_API_KEY")
         });
 
     if already_wired {
         return Ok(PlannedWrite::Unchanged);
     }
 
-    let block = codex_vardr_block(port);
+    let block = codex_mycel_block(port);
     let lines: Vec<&str> = raw.lines().collect();
     let header_idx = lines
         .iter()
-        .position(|line| line.trim() == "[model_providers.vardr]");
+        .position(|line| line.trim() == "[model_providers.mycel]");
 
     let rendered = if let Some(start) = header_idx {
         let mut end = lines.len();
@@ -557,10 +549,10 @@ fn plan_codex_toml(existing: Option<&str>, path: &Path, port: u16) -> Result<Pla
     } else if table
         .get("model_providers")
         .and_then(|v| v.as_table())
-        .and_then(|mp| mp.get("vardr"))
+        .and_then(|mp| mp.get("mycel"))
         .is_some()
     {
-        // Existing inline/dotted definition without a `[model_providers.vardr]` header:
+        // Existing inline/dotted definition without a `[model_providers.mycel]` header:
         // merge via TOML table.
         let mp = table
             .entry("model_providers")
@@ -571,24 +563,24 @@ fn plan_codex_toml(existing: Option<&str>, path: &Path, port: u16) -> Result<Pla
                 path.display()
             )
         })?;
-        let mut vardr = toml::Table::new();
-        vardr.insert(
+        let mut mycel = toml::Table::new();
+        mycel.insert(
             "name".to_string(),
-            toml::Value::String("Vardr Sidecar".to_string()),
+            toml::Value::String("Mycel Sidecar".to_string()),
         );
-        vardr.insert(
+        mycel.insert(
             "base_url".to_string(),
             toml::Value::String(desired_base_url),
         );
-        vardr.insert(
+        mycel.insert(
             "env_key".to_string(),
-            toml::Value::String("VARDR_PROXY_API_KEY".to_string()),
+            toml::Value::String("MYCEL_PROXY_API_KEY".to_string()),
         );
-        vardr.insert(
+        mycel.insert(
             "wire_api".to_string(),
             toml::Value::String("responses".to_string()),
         );
-        mp_table.insert("vardr".to_string(), toml::Value::Table(vardr));
+        mp_table.insert("mycel".to_string(), toml::Value::Table(mycel));
         toml::to_string_pretty(&table)?
     } else if raw.trim().is_empty() {
         block
@@ -618,7 +610,7 @@ fn hermes_yaml_snippet(port: u16) -> String {
         "model:\n\
          \x20 provider: openai\n\
          \x20 base_url: \"http://127.0.0.1:{port}/v1\"\n\
-         \x20 api_key_env: VARDR_PROXY_API_KEY\n\
+         \x20 api_key_env: MYCEL_PROXY_API_KEY\n\
          \x20 name: auto\n"
     )
 }
@@ -634,7 +626,7 @@ fn plan_hermes_yaml(existing: Option<&str>, path: &Path, port: u16) -> PlannedWr
     }
 
     let expected_url = format!("http://127.0.0.1:{port}/v1");
-    if raw.contains(&expected_url) && raw.contains("VARDR_PROXY_API_KEY") {
+    if raw.contains(&expected_url) && raw.contains("MYCEL_PROXY_API_KEY") {
         return PlannedWrite::Unchanged;
     }
 
@@ -1170,7 +1162,7 @@ pub fn format_wire_report(report: &WireReport) -> String {
     if !needs_env_note.is_empty() {
         let _ = writeln!(
             out,
-            "\nNote: {} read VARDR_PROXY_API_KEY from your environment (set in ~/.config/vardr/env or export VARDR_PROXY_API_KEY).",
+            "\nNote: {} read MYCEL_PROXY_API_KEY from your environment (set in ~/.config/mycel/env or export MYCEL_PROXY_API_KEY).",
             needs_env_note.join("/")
         );
     }
@@ -1239,7 +1231,7 @@ mod tests {
     }
 
     fn seed_proxy_token(home: &Path, token: &str) {
-        let tok_path = home.join(".config/vardr/proxy.token");
+        let tok_path = home.join(".config/mycel/proxy.token");
         std::fs::create_dir_all(tok_path.parent().unwrap()).unwrap();
         std::fs::write(&tok_path, format!("{token}\n")).unwrap();
     }
@@ -1258,7 +1250,7 @@ mod tests {
 
     #[test]
     fn test_wire_cli_parsing() {
-        let default = Cli::try_parse_from(["vardr", "wire"]).unwrap();
+        let default = Cli::try_parse_from(["mycel", "wire"]).unwrap();
         assert_eq!(
             default.command,
             Some(Command::Wire(WireArgs {
@@ -1270,7 +1262,7 @@ mod tests {
         );
 
         let full = Cli::try_parse_from([
-            "vardr",
+            "mycel",
             "wire",
             "--dry-run",
             "--yes",
@@ -1340,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wire_missing_proxy_token_hints_vardr_up() {
+    fn test_wire_missing_proxy_token_hints_mycel_up() {
         let root = make_temp_dir("notoken");
         let home = root.join("home");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -1355,37 +1347,7 @@ mod tests {
         let mut out = Vec::new();
         let err = execute_wire_with(&args, &home, None, false, |_| None, &mut input, &mut out)
             .unwrap_err();
-        assert!(err.to_string().contains("vardr up"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_wire_legacy_env_and_token_path_fallback() {
-        let root = make_temp_dir("legacy-fallback");
-        let home = root.join("home");
-        let legacy_tok = home.join(".config/mycel/proxy.token");
-        std::fs::create_dir_all(legacy_tok.parent().unwrap()).unwrap();
-        std::fs::write(&legacy_tok, "mycel_local_legacytoken\n").unwrap();
-
-        let (tok, src) = resolve_proxy_token_for_wire(&home, &|_| None).unwrap();
-        assert_eq!(tok, "mycel_local_legacytoken");
-        assert_eq!(src, ProxyTokenSource::File(legacy_tok));
-
-        let (tok_env, src_env) = resolve_proxy_token_for_wire(&home, &|k| {
-            (k == "MYCEL_PROXY_API_KEY").then(|| "legacy-env-tok".to_string())
-        })
-        .unwrap();
-        assert_eq!(tok_env, "legacy-env-tok");
-        assert_eq!(src_env, ProxyTokenSource::Env);
-
-        let (tok_primary, _) = resolve_proxy_token_for_wire(&home, &|k| match k {
-            "VARDR_PROXY_API_KEY" => Some("vardr-env-tok".to_string()),
-            "MYCEL_PROXY_API_KEY" => Some("legacy-env-tok".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(tok_primary, "vardr-env-tok");
+        assert!(err.to_string().contains("mycel up"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1394,7 +1356,7 @@ mod tests {
     fn test_wire_non_destructive_json_merge_pi_claude_opencode_and_backups() {
         let root = make_temp_dir("merge");
         let home = root.join("home");
-        let token = "vardr_local_0123456789abcdef0123456789abcdef";
+        let token = "mycel_local_0123456789abcdef0123456789abcdef";
         seed_proxy_token(&home, token);
 
         // Seed existing configs with user settings & other providers
@@ -1460,20 +1422,19 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&pi_path).unwrap()).unwrap();
         assert_eq!(pi_json["defaultProvider"], "anthropic");
         assert_eq!(pi_json["providers"]["anthropic"]["apiKey"], "sk-ant-user");
-        assert_eq!(pi_json["providers"]["vardr"]["api"], "openai-completions");
+        assert_eq!(pi_json["providers"]["mycel"]["api"], "openai-completions");
         assert_eq!(
-            pi_json["providers"]["vardr"]["baseUrl"],
+            pi_json["providers"]["mycel"]["baseUrl"],
             "http://127.0.0.1:11435/v1"
         );
-        assert_eq!(pi_json["providers"]["vardr"]["apiKey"], token);
-        assert_eq!(pi_json["providers"]["vardr"]["name"], "Vardr Sidecar");
-        assert_eq!(pi_json["providers"]["vardr"]["models"][0]["id"], "auto");
+        assert_eq!(pi_json["providers"]["mycel"]["apiKey"], token);
+        assert_eq!(pi_json["providers"]["mycel"]["name"], "Mycel Sidecar");
+        assert_eq!(pi_json["providers"]["mycel"]["models"][0]["id"], "auto");
         assert_eq!(
-            pi_json["providers"]["vardr"]["models"][0]["name"],
-            "Vardr Auto Router"
+            pi_json["providers"]["mycel"]["models"][0]["name"],
+            "Mycel Auto Router"
         );
         let pi_bak = backup_path_for(&pi_path);
-        assert!(pi_bak.to_string_lossy().ends_with(".vardr.bak"));
         assert_eq!(std::fs::read_to_string(&pi_bak).unwrap(), pi_orig);
 
         // Verify claude-code merge + backup
@@ -1503,10 +1464,10 @@ mod tests {
             "{env:OPENAI_API_KEY}"
         );
         assert_eq!(
-            oc_json["provider"]["vardr"]["options"]["baseURL"],
+            oc_json["provider"]["mycel"]["options"]["baseURL"],
             "http://127.0.0.1:11435/v1"
         );
-        assert_eq!(oc_json["provider"]["vardr"]["options"]["apiKey"], token);
+        assert_eq!(oc_json["provider"]["mycel"]["options"]["apiKey"], token);
         let oc_bak = backup_path_for(&opencode_path);
         assert_eq!(std::fs::read_to_string(&oc_bak).unwrap(), opencode_orig);
 
@@ -1553,7 +1514,7 @@ mod tests {
             port: 11435,
             only: Vec::new(),
         };
-        let env = |k: &str| (k == "VARDR_PROXY_API_KEY").then(|| token.to_string());
+        let env = |k: &str| (k == "MYCEL_PROXY_API_KEY").then(|| token.to_string());
         let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
         let mut out1 = Vec::new();
         let first = execute_wire_with(&args, &home, None, false, env, &mut in1, &mut out1).unwrap();
@@ -1566,7 +1527,7 @@ mod tests {
         let pi_after_first = std::fs::read_to_string(&pi_path).unwrap();
         let codex_after_first = std::fs::read_to_string(&codex_path).unwrap();
         assert_eq!(
-            codex_after_first.matches("[model_providers.vardr]").count(),
+            codex_after_first.matches("[model_providers.mycel]").count(),
             1
         );
         assert!(codex_after_first.contains("model = \"o3\""));
@@ -1722,7 +1683,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            pi_json["providers"]["vardr"]["baseUrl"],
+            pi_json["providers"]["mycel"]["baseUrl"],
             "http://127.0.0.1:12435/v1"
         );
 
@@ -1791,7 +1752,7 @@ mod tests {
 
         let summary = format_wire_report(&report);
         assert!(summary.contains("[manual] hermes ->"));
-        assert!(summary.contains("api_key_env: VARDR_PROXY_API_KEY"));
+        assert!(summary.contains("api_key_env: MYCEL_PROXY_API_KEY"));
         assert!(summary.contains("[wired] goose ->"));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1908,8 +1869,8 @@ mod tests {
         let pi_mcp: Value =
             serde_json::from_str(&std::fs::read_to_string(&pi_mcp_path).unwrap()).unwrap();
         assert_eq!(pi_mcp["mcpServers"]["filesystem"]["command"], "npx");
-        assert_eq!(pi_mcp["mcpServers"]["vardr"]["command"], "vardr");
-        assert_eq!(pi_mcp["mcpServers"]["vardr"]["args"], json!(["mcp-server"]));
+        assert_eq!(pi_mcp["mcpServers"]["mycel"]["command"], "mycel");
+        assert_eq!(pi_mcp["mcpServers"]["mycel"]["args"], json!(["mcp-server"]));
         assert_eq!(
             std::fs::read_to_string(backup_path_for(&pi_mcp_path)).unwrap(),
             pi_mcp_orig
@@ -1920,9 +1881,9 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&claude_mcp_path).unwrap()).unwrap();
         assert_eq!(claude_mcp["numStartups"], 7);
         assert_eq!(claude_mcp["mcpServers"]["github"]["command"], "gh-mcp");
-        assert_eq!(claude_mcp["mcpServers"]["vardr"]["command"], "vardr");
+        assert_eq!(claude_mcp["mcpServers"]["mycel"]["command"], "mycel");
         assert_eq!(
-            claude_mcp["mcpServers"]["vardr"]["args"],
+            claude_mcp["mcpServers"]["mycel"]["args"],
             json!(["mcp-server"])
         );
         assert_eq!(
@@ -1931,7 +1892,7 @@ mod tests {
         );
 
         // Verify opencode ~/.config/opencode/opencode.json preserves both existing provider & mcp
-        // AND keeps the true original backup in opencode.json.vardr.bak
+        // AND keeps the true original backup in opencode.json.mycel.bak
         let oc_json: Value =
             serde_json::from_str(&std::fs::read_to_string(&opencode_path).unwrap()).unwrap();
         assert_eq!(oc_json["$schema"], "https://opencode.ai/config.json");
@@ -1940,17 +1901,17 @@ mod tests {
             "{env:OPENAI_API_KEY}"
         );
         assert_eq!(
-            oc_json["provider"]["vardr"]["options"]["baseURL"],
+            oc_json["provider"]["mycel"]["options"]["baseURL"],
             "http://127.0.0.1:11435/v1"
         );
         assert_eq!(
             oc_json["mcp"]["context7"]["url"],
             "https://mcp.context7.com/mcp"
         );
-        assert_eq!(oc_json["mcp"]["vardr"]["type"], "local");
+        assert_eq!(oc_json["mcp"]["mycel"]["type"], "local");
         assert_eq!(
-            oc_json["mcp"]["vardr"]["command"],
-            json!(["vardr", "mcp-server"])
+            oc_json["mcp"]["mycel"]["command"],
+            json!(["mycel", "mcp-server"])
         );
         assert_eq!(
             std::fs::read_to_string(backup_path_for(&opencode_path)).unwrap(),

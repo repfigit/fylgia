@@ -2,14 +2,9 @@
 name = "mycel-runtime"
 version = "0.1.0"
 edition = "2021"
-default-run = "vardr"
-description = "Vardr — AI agent governance, memory, and cost-routing sidecar"
+description = "Mycel OS Runtime - The intelligent network beneath everything"
 license = "MIT"
 repository = "https://github.com/mycel-os/mycel"
-
-[[bin]]
-name = "vardr"
-path = "src/main.rs"
 
 [[bin]]
 name = "mycel"

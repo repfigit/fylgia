@@ -1,6 +1,8 @@
-//! Vardr Runtime - Core daemon (`vardr`, legacy `mycel-runtime`)
+//! Mycel Runtime - Core daemon for Mycel OS
 //!
-//! AI agent governance, memory, and cost-routing sidecar, managing:
+//! The intelligent network beneath everything.
+//!
+//! This is the heart of Mycel OS, managing:
 //! - Local LLM inference
 //! - Cloud AI routing
 //! - Intent parsing and execution
@@ -79,31 +81,7 @@ async fn main() -> Result<()> {
 
     print_banner();
 
-    let resolved_config_path = if !args.dev
-        && args.config == cli::DEFAULT_CONFIG_PATH
-        && !std::path::Path::new(&args.config).exists()
-    {
-        let mut fallback = None;
-        if let Some(home) = dirs::home_dir() {
-            for candidate in [
-                home.join(".config/vardr/config.toml"),
-                home.join(".config/mycel/config.toml"),
-            ] {
-                if candidate.exists() {
-                    fallback = Some(candidate.to_string_lossy().to_string());
-                    break;
-                }
-            }
-        }
-        if fallback.is_none() && std::path::Path::new("/etc/mycel/config.toml").exists() {
-            fallback = Some("/etc/mycel/config.toml".to_string());
-        }
-        fallback.unwrap_or_else(|| args.config.clone())
-    } else {
-        args.config.clone()
-    };
-
-    let config = MycelConfig::load(&resolved_config_path, args.dev)?;
+    let config = MycelConfig::load(&args.config, args.dev)?;
 
     // Log config status
     tracing::info!(
@@ -1269,11 +1247,11 @@ async fn run_dev_cli(runtime: MycelRuntime) {
 
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    println!("vardr");
+    println!("mycel os");
 
     let stdin = io::stdin();
     loop {
-        print!("vardr> ");
+        print!("mycel> ");
         let _ = io::stdout().flush();
 
         let mut line = String::new();

@@ -1,11 +1,10 @@
 //! Governed local MCP JSON-RPC 2.0 stdio gateway backed by [`MemoryService`].
 //!
 //! Strictly explicit and tool-driven: exposes memory CRUD/search/stats tools
-//! plus read-only runtime introspection tools (`vardr_status`,
-//! `vardr_spend_report`, `vardr_list_models`, `vardr_policy_info`, with legacy
-//! `mycel_*` aliases) over newline-delimited JSON-RPC (`initialize`,
-//! `notifications/initialized`, `tools/list`, `tools/call`) without mutating
-//! or injecting into prompts.
+//! plus read-only runtime introspection tools (`mycel_status`,
+//! `mycel_spend_report`, `mycel_list_models`, `mycel_policy_info`) over
+//! newline-delimited JSON-RPC (`initialize`, `notifications/initialized`,
+//! `tools/list`, `tools/call`) without mutating or injecting into prompts.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,7 +37,7 @@ const MAX_LIMIT: usize = 500;
 const IPC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Optional overrides for where [`McpGateway`] looks up runtime state when
-/// serving read-only `vardr_*` introspection tools.
+/// serving read-only `mycel_*` introspection tools.
 #[derive(Clone, Debug, Default)]
 pub struct McpIntrospectionConfig {
     pub socket_path: Option<String>,
@@ -56,7 +55,7 @@ struct IncomingJsonRpc {
 }
 
 /// Local MCP JSON-RPC 2.0 gateway exposing explicit `MemoryService` and
-/// read-only Vardr introspection tools.
+/// read-only Mycel introspection tools.
 #[derive(Clone)]
 pub struct McpGateway {
     memory: MemoryService,
@@ -245,7 +244,7 @@ impl McpGateway {
                 prompts: None,
             },
             server_info: ServerInfo {
-                name: "vardr-mcp".to_string(),
+                name: "mycel-mcp-gateway".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
         };
@@ -289,10 +288,10 @@ impl McpGateway {
             "memory_list" => self.tool_memory_list(&call.arguments).await,
             "memory_forget" => self.tool_memory_forget(&call.arguments).await,
             "memory_stats" => self.tool_memory_stats().await,
-            "vardr_status" | "mycel_status" => self.tool_vardr_status().await,
-            "vardr_spend_report" | "mycel_spend_report" => self.tool_vardr_spend_report().await,
-            "vardr_list_models" | "mycel_list_models" => self.tool_vardr_list_models().await,
-            "vardr_policy_info" | "mycel_policy_info" => self.tool_vardr_policy_info().await,
+            "mycel_status" => self.tool_mycel_status().await,
+            "mycel_spend_report" => self.tool_mycel_spend_report().await,
+            "mycel_list_models" => self.tool_mycel_list_models().await,
+            "mycel_policy_info" => self.tool_mycel_policy_info().await,
             unknown => {
                 return err_response(
                     id,
@@ -421,10 +420,8 @@ impl McpGateway {
             return primary;
         }
         for candidate in [
-            PathBuf::from("/tmp/vardr-discovery.json"),
             PathBuf::from("/tmp/mycel-discovery.json"),
             discovery_path_for_socket(&crate::config::default_ipc_path()),
-            PathBuf::from("/run/vardr/discovery.json"),
             PathBuf::from("/run/mycel/discovery.json"),
         ] {
             if candidate.exists() {
@@ -451,33 +448,26 @@ impl McpGateway {
             return Ok(MycelConfig::default());
         }
 
-        for env_var in ["VARDR_CONFIG", "MYCEL_CONFIG"] {
-            if let Ok(env_path) = std::env::var(env_var) {
-                let trimmed = env_path.trim();
-                if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
-                    return MycelConfig::load(trimmed, false)
-                        .map_err(|e| format!("failed to load config '{trimmed}': {e}"));
-                }
+        if let Ok(env_path) = std::env::var("MYCEL_CONFIG") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
+                return MycelConfig::load(trimmed, false)
+                    .map_err(|e| format!("failed to load config '{trimmed}': {e}"));
             }
         }
 
         if let Some(home) = dirs::home_dir() {
-            for rel in [".config/vardr/config.toml", ".config/mycel/config.toml"] {
-                let user_cfg = home.join(rel);
-                if user_cfg.exists() {
-                    return MycelConfig::load(&user_cfg.to_string_lossy(), false).map_err(|e| {
-                        format!("failed to load config '{}': {e}", user_cfg.display())
-                    });
-                }
+            let user_cfg = home.join(".config/mycel/config.toml");
+            if user_cfg.exists() {
+                return MycelConfig::load(&user_cfg.to_string_lossy(), false)
+                    .map_err(|e| format!("failed to load config '{}': {e}", user_cfg.display()));
             }
         }
 
-        for sys_path in ["/etc/vardr/config.toml", "/etc/mycel/config.toml"] {
-            let sys_cfg = std::path::Path::new(sys_path);
-            if sys_cfg.exists() {
-                return MycelConfig::load(sys_path, false)
-                    .map_err(|e| format!("failed to load config '{sys_path}': {e}"));
-            }
+        let sys_cfg = std::path::Path::new("/etc/mycel/config.toml");
+        if sys_cfg.exists() {
+            return MycelConfig::load("/etc/mycel/config.toml", false)
+                .map_err(|e| format!("failed to load config '/etc/mycel/config.toml': {e}"));
         }
 
         Ok(MycelConfig::default())
@@ -501,7 +491,7 @@ impl McpGateway {
         }
     }
 
-    async fn tool_vardr_status(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+    async fn tool_mycel_status(&self) -> std::result::Result<CallToolResult, ToolArgError> {
         let socket_path = self.resolve_socket_path();
         let discovery_path = self.resolve_discovery_path(&socket_path);
         let manifest = self.read_discovery_manifest(&discovery_path);
@@ -577,7 +567,7 @@ impl McpGateway {
                 "mcp_command": manifest
                     .as_ref()
                     .map(|m| m.mcp_command.clone())
-                    .unwrap_or_else(|| vec!["vardr".to_string(), "mcp-server".to_string()]),
+                    .unwrap_or_else(|| vec!["mycel".to_string(), "mcp-server".to_string()]),
             },
             "capabilities": manifest
                 .as_ref()
@@ -592,7 +582,7 @@ impl McpGateway {
         json_text_result(&payload)
     }
 
-    async fn tool_vardr_spend_report(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+    async fn tool_mycel_spend_report(&self) -> std::result::Result<CallToolResult, ToolArgError> {
         let socket_path = self.resolve_socket_path();
         match self
             .query_daemon(&socket_path, &IpcRequest::SpendReport)
@@ -644,7 +634,7 @@ impl McpGateway {
         }
     }
 
-    async fn tool_vardr_list_models(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+    async fn tool_mycel_list_models(&self) -> std::result::Result<CallToolResult, ToolArgError> {
         let cfg = self
             .load_effective_config()
             .map_err(ToolArgError::Execution)?;
@@ -691,22 +681,22 @@ impl McpGateway {
                 "description": "Automatic routing across local, peer-local, cheap, and frontier tiers"
             }),
             json!({
-                "id": "vardr/local",
+                "id": "mycel/local",
                 "tier": "local",
                 "description": "Force local inference backend (Ollama / llama.cpp)"
             }),
             json!({
-                "id": "vardr/peer-local",
+                "id": "mycel/peer-local",
                 "tier": "peer_local",
                 "description": "Force trusted mesh peer-local inference endpoint"
             }),
             json!({
-                "id": "vardr/cheap",
+                "id": "mycel/cheap",
                 "tier": "cheap",
                 "description": "Force cost-optimized cloud tier"
             }),
             json!({
-                "id": "vardr/frontier",
+                "id": "mycel/frontier",
                 "tier": "frontier",
                 "description": "Force frontier cloud tier"
             }),
@@ -714,11 +704,6 @@ impl McpGateway {
 
         let mut models = vec![
             "auto".to_string(),
-            "vardr/auto".to_string(),
-            "vardr/local".to_string(),
-            "vardr/peer-local".to_string(),
-            "vardr/cheap".to_string(),
-            "vardr/frontier".to_string(),
             "mycel/auto".to_string(),
             "mycel/local".to_string(),
             "mycel/peer-local".to_string(),
@@ -763,7 +748,7 @@ impl McpGateway {
         json_text_result(&payload)
     }
 
-    async fn tool_vardr_policy_info(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+    async fn tool_mycel_policy_info(&self) -> std::result::Result<CallToolResult, ToolArgError> {
         let cfg = self
             .load_effective_config()
             .map_err(ToolArgError::Execution)?;
@@ -1116,12 +1101,12 @@ pub fn memory_tool_definitions() -> Vec<McpTool> {
     ]
 }
 
-/// Return the read-only Vardr introspection tool schemas exposed by [`McpGateway`].
+/// Return the read-only Mycel introspection tool schemas exposed by [`McpGateway`].
 pub fn introspection_tool_definitions() -> Vec<McpTool> {
     vec![
         McpTool {
-            name: "vardr_status".to_string(),
-            description: "Read the Vardr discovery manifest and probe live daemon IPC status (version, running state, endpoints, capabilities). Read-only.".to_string(),
+            name: "mycel_status".to_string(),
+            description: "Read the Mycel discovery manifest and probe live daemon IPC status (version, running state, endpoints, capabilities). Read-only.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -1129,8 +1114,8 @@ pub fn introspection_tool_definitions() -> Vec<McpTool> {
             }),
         },
         McpTool {
-            name: "vardr_spend_report".to_string(),
-            description: "Query the running Vardr daemon's SpendReport over IPC (daily/monthly spend, ceilings, per-tier breakdown, pending approvals), or return daemon-not-running status if offline. Read-only.".to_string(),
+            name: "mycel_spend_report".to_string(),
+            description: "Query the running Mycel daemon's SpendReport over IPC (daily/monthly spend, ceilings, per-tier breakdown, pending approvals), or return daemon-not-running status if offline. Read-only.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -1138,8 +1123,8 @@ pub fn introspection_tool_definitions() -> Vec<McpTool> {
             }),
         },
         McpTool {
-            name: "vardr_list_models".to_string(),
-            description: "List Vardr virtual model aliases (auto, vardr/local, vardr/peer-local, vardr/cheap, vardr/frontier) and active local/cloud model info. Read-only.".to_string(),
+            name: "mycel_list_models".to_string(),
+            description: "List Mycel virtual model aliases (auto, mycel/local, mycel/peer-local, mycel/cheap, mycel/frontier) and active local/cloud model info. Read-only.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -1147,7 +1132,7 @@ pub fn introspection_tool_definitions() -> Vec<McpTool> {
             }),
         },
         McpTool {
-            name: "vardr_policy_info".to_string(),
+            name: "mycel_policy_info".to_string(),
             description: "Inspect active DLP mode, spend governance summary, and sandbox backend. Read-only.".to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1219,7 +1204,7 @@ mod tests {
         assert!(init_resp.error.is_none());
         let init_res: InitializeResult = serde_json::from_value(init_resp.result.unwrap()).unwrap();
         assert_eq!(init_res.protocol_version, "2024-11-05");
-        assert_eq!(init_res.server_info.name, "vardr-mcp");
+        assert_eq!(init_res.server_info.name, "mycel-mcp-gateway");
         assert!(init_res.capabilities.tools.is_some());
 
         // 2. notifications/initialized (must not emit any response line)
@@ -1258,10 +1243,10 @@ mod tests {
                 "memory_list",
                 "memory_forget",
                 "memory_stats",
-                "vardr_status",
-                "vardr_spend_report",
-                "vardr_list_models",
-                "vardr_policy_info"
+                "mycel_status",
+                "mycel_spend_report",
+                "mycel_list_models",
+                "mycel_policy_info"
             ]
         );
 
@@ -1545,10 +1530,10 @@ backend = "bwrap"
             openai_base_url: Some("http://127.0.0.1:11435/v1".to_string()),
             anthropic_base_url: Some("http://127.0.0.1:11435".to_string()),
             ipc_socket: sock_path.to_string_lossy().to_string(),
-            proxy_token_path: Some("/home/user/.config/vardr/proxy.token".to_string()),
-            mcp_command: vec!["vardr".to_string(), "mcp-server".to_string()],
+            proxy_token_path: Some("/home/user/.config/mycel/proxy.token".to_string()),
+            mcp_command: vec!["mycel".to_string(), "mcp-server".to_string()],
             capabilities: vec!["openai-chat".to_string(), "dlp".to_string()],
-            models: vec!["auto".to_string(), "vardr/local".to_string()],
+            models: vec!["auto".to_string(), "mycel/local".to_string()],
         };
         crate::proxy::write_discovery_manifest_atomically(&disc_path, &manifest).unwrap();
 
@@ -1558,7 +1543,7 @@ backend = "bwrap"
             .with_discovery_path(&disc_path)
             .with_config_path(&cfg_path);
 
-        // 1. tools/list includes all 4 vardr_* tools and zero mutation tools
+        // 1. tools/list includes all 4 mycel_* tools and zero mutation tools
         let list_resp: JsonRpcResponse = serde_json::from_str(
             &gateway
                 .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
@@ -1569,16 +1554,16 @@ backend = "bwrap"
         let tools_res: ListToolsResult = serde_json::from_value(list_resp.result.unwrap()).unwrap();
         let names: Vec<&str> = tools_res.tools.iter().map(|t| t.name.as_str()).collect();
         for expected in [
-            "vardr_status",
-            "vardr_spend_report",
-            "vardr_list_models",
-            "vardr_policy_info",
+            "mycel_status",
+            "mycel_spend_report",
+            "mycel_list_models",
+            "mycel_policy_info",
         ] {
             assert!(names.contains(&expected), "missing {expected} in {names:?}");
         }
 
-        // 2. vardr_status reads manifest and reports offline daemon cleanly
-        let status = call_tool_json(&gateway, 2, "vardr_status").await;
+        // 2. mycel_status reads manifest and reports offline daemon cleanly
+        let status = call_tool_json(&gateway, 2, "mycel_status").await;
         assert_eq!(status["running"], false);
         assert_eq!(status["status"], "daemon not running");
         assert_eq!(status["version"], "0.9.9-test");
@@ -1594,13 +1579,13 @@ backend = "bwrap"
         );
         assert_eq!(status["capabilities"][0], "openai-chat");
 
-        // 3. vardr_spend_report returns clean "daemon not running" status when offline
-        let spend = call_tool_json(&gateway, 3, "vardr_spend_report").await;
+        // 3. mycel_spend_report returns clean "daemon not running" status when offline
+        let spend = call_tool_json(&gateway, 3, "mycel_spend_report").await;
         assert_eq!(spend["daemon_running"], false);
         assert_eq!(spend["status"], "daemon not running");
 
-        // 4. vardr_list_models returns the 5 virtual aliases + active local/cloud model info
-        let models = call_tool_json(&gateway, 4, "vardr_list_models").await;
+        // 4. mycel_list_models returns the 5 virtual aliases + active local/cloud model info
+        let models = call_tool_json(&gateway, 4, "mycel_list_models").await;
         let alias_ids: Vec<&str> = models["virtual_aliases"]
             .as_array()
             .unwrap()
@@ -1611,10 +1596,10 @@ backend = "bwrap"
             alias_ids,
             vec![
                 "auto",
-                "vardr/local",
-                "vardr/peer-local",
-                "vardr/cheap",
-                "vardr/frontier"
+                "mycel/local",
+                "mycel/peer-local",
+                "mycel/cheap",
+                "mycel/frontier"
             ]
         );
         assert_eq!(models["local"]["backend"], "ollama");
@@ -1622,8 +1607,8 @@ backend = "bwrap"
         assert_eq!(models["cloud"]["active_provider"], "openai");
         assert_eq!(models["cloud"]["active_model"], "gpt-4o-mini");
 
-        // 5. vardr_policy_info returns DLP mode, spend governance summary, and sandbox backend
-        let policy = call_tool_json(&gateway, 5, "vardr_policy_info").await;
+        // 5. mycel_policy_info returns DLP mode, spend governance summary, and sandbox backend
+        let policy = call_tool_json(&gateway, 5, "mycel_policy_info").await;
         assert_eq!(policy["read_only"], true);
         assert_eq!(policy["dlp"]["enabled"], true);
         assert_eq!(policy["dlp"]["mode"], "block");
@@ -1631,16 +1616,6 @@ backend = "bwrap"
         assert_eq!(policy["spend_governance"]["hard_ceiling_daily_usd"], 25.00);
         assert_eq!(policy["sandbox"]["mode"], "bwrap");
         assert_eq!(policy["sandbox"]["backend"], "bwrap");
-
-        // 6. Legacy mycel_* introspection aliases remain callable for backwards compatibility
-        let legacy_status = call_tool_json(&gateway, 6, "mycel_status").await;
-        assert_eq!(legacy_status, status);
-        let legacy_spend = call_tool_json(&gateway, 7, "mycel_spend_report").await;
-        assert_eq!(legacy_spend, spend);
-        let legacy_models = call_tool_json(&gateway, 8, "mycel_list_models").await;
-        assert_eq!(legacy_models, models);
-        let legacy_policy = call_tool_json(&gateway, 9, "mycel_policy_info").await;
-        assert_eq!(legacy_policy, policy);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1731,12 +1706,12 @@ backend = "bwrap"
             .with_socket_path(&cfg.ipc_socket_path)
             .with_discovery_path(&disc_path);
 
-        let status = call_tool_json(&gateway, 1, "vardr_status").await;
+        let status = call_tool_json(&gateway, 1, "mycel_status").await;
         assert_eq!(status["running"], true);
         assert_eq!(status["status"], "running");
         assert_eq!(status["llm_model"], "qwen3:14b");
 
-        let spend = call_tool_json(&gateway, 2, "vardr_spend_report").await;
+        let spend = call_tool_json(&gateway, 2, "mycel_spend_report").await;
         assert_eq!(spend["daemon_running"], true);
         assert_eq!(spend["daily"]["soft_target_usd"], 12.0);
         assert_eq!(spend["daily"]["hard_ceiling_usd"], 40.0);

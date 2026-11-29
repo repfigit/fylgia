@@ -1029,53 +1029,33 @@ impl MycelConfig {
         if let Ok(url) = std::env::var("OLLAMA_URL") {
             config.ollama_url = url;
         }
-        if let Ok(backend) =
-            std::env::var("VARDR_LOCAL_BACKEND").or_else(|_| std::env::var("MYCEL_LOCAL_BACKEND"))
-        {
+        if let Ok(backend) = std::env::var("MYCEL_LOCAL_BACKEND") {
             match LocalBackend::from_str_loose(&backend) {
                 Some(parsed) => config.local_backend = parsed,
                 None => tracing::warn!(
-                    "Ignoring invalid VARDR_LOCAL_BACKEND/MYCEL_LOCAL_BACKEND value '{}'; expected auto, ollama, or llama-cpp",
+                    "Ignoring invalid MYCEL_LOCAL_BACKEND value '{}'; expected auto, ollama, or llama-cpp",
                     backend
                 ),
             }
         }
-        if let Ok(url) =
-            std::env::var("VARDR_LLAMA_CPP_URL").or_else(|_| std::env::var("MYCEL_LLAMA_CPP_URL"))
-        {
+        if let Ok(url) = std::env::var("MYCEL_LLAMA_CPP_URL") {
             config.llama_cpp_url = url;
         }
-        if let Ok(model) =
-            std::env::var("VARDR_LOCAL_MODEL").or_else(|_| std::env::var("MYCEL_LOCAL_MODEL"))
-        {
+        if let Ok(model) = std::env::var("MYCEL_LOCAL_MODEL") {
             config.local_model = model;
         }
-        if let Ok(provider) =
-            std::env::var("VARDR_CLOUD_PROVIDER").or_else(|_| std::env::var("MYCEL_CLOUD_PROVIDER"))
-        {
+        if let Ok(provider) = std::env::var("MYCEL_CLOUD_PROVIDER") {
             config.cloud_provider = provider;
         }
-        if let Ok(model) =
-            std::env::var("VARDR_CLOUD_MODEL").or_else(|_| std::env::var("MYCEL_CLOUD_MODEL"))
-        {
+        if let Ok(model) = std::env::var("MYCEL_CLOUD_MODEL") {
             config.cloud_model = model;
         }
-        if let Ok(val) =
-            std::env::var("VARDR_PREFER_CLOUD").or_else(|_| std::env::var("MYCEL_PREFER_CLOUD"))
-        {
+        if let Ok(val) = std::env::var("MYCEL_PREFER_CLOUD") {
             let v = val.trim().to_ascii_lowercase();
             if matches!(v.as_str(), "1" | "true" | "yes") {
                 config.prefer_cloud = true;
             } else if matches!(v.as_str(), "0" | "false" | "no") {
                 config.prefer_cloud = false;
-            }
-        }
-        if !dev_mode {
-            if let Ok(sock) = std::env::var("VARDR_SOCKET") {
-                let trimmed = sock.trim();
-                if !trimmed.is_empty() {
-                    config.ipc_socket_path = trimmed.to_string();
-                }
             }
         }
 
