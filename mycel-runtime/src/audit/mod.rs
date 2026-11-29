@@ -5,8 +5,6 @@
 //! renders Prometheus text exposition metrics, and provides a disabled-by-default
 //! OTLP/HTTP JSON exporter using `reqwest`.
 
-#![allow(dead_code)]
-
 use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
 use once_cell::sync::Lazy;
@@ -256,6 +254,7 @@ impl AuditLogger {
     }
 
     /// Path to the JSONL audit log file, if file-backed.
+    #[allow(dead_code)]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -413,15 +412,18 @@ pub fn render_prometheus(report: &SpendReport, stats: &AuditStats) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn default_service_name() -> String {
     "mycel-runtime".to_string()
 }
 
+#[allow(dead_code)]
 fn default_otlp_timeout_ms() -> u64 {
     5000
 }
 
 /// Optional OTLP/HTTP JSON exporter configuration (disabled by default).
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OtlpConfig {
     #[serde(default)]
@@ -449,12 +451,14 @@ impl Default for OtlpConfig {
 }
 
 /// Optional, disabled-by-default OTLP/HTTP JSON telemetry exporter backed by `reqwest`.
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct OtlpExporter {
     config: OtlpConfig,
     client: reqwest::Client,
 }
 
+#[allow(dead_code)]
 impl OtlpExporter {
     /// Construct an OTLP exporter from `config`.
     pub fn new(config: OtlpConfig) -> Result<Self> {

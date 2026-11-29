@@ -141,6 +141,11 @@ async fn main() -> Result<()> {
     )
     .await;
 
+    // Durable, secret-redacted governance audit log (0600 permissions).
+    let audit_logger = std::sync::Arc::new(audit::AuditLogger::new(
+        std::path::PathBuf::from(&config.context_path).join("audit.jsonl"),
+    )?);
+
     // Let the sync service apply DefineCommand events from the mesh into the
     // registry, so commands follow the user across their devices.
     sync_service
@@ -169,6 +174,7 @@ async fn main() -> Result<()> {
         mcp_manager,
         selfdev,
         command_registry,
+        audit_logger,
         #[cfg(feature = "collective")]
         collective_service,
         event_bus,
@@ -179,7 +185,8 @@ async fn main() -> Result<()> {
     let proxy_handle = if runtime.config.proxy.enabled {
         let server = std::sync::Arc::new(
             proxy::ProxyServer::bind(runtime.config.proxy.clone(), runtime.ai_router.clone())
-                .await?,
+                .await?
+                .with_audit_logger(std::sync::Arc::clone(&runtime.audit_logger)),
         );
         let server_task = std::sync::Arc::clone(&server);
         let join = tokio::spawn(async move {
@@ -264,6 +271,7 @@ pub struct MycelRuntime {
     pub mcp_manager: mcp::McpManager,
     pub selfdev: selfdev::SelfDevService,
     pub command_registry: commands::CommandRegistry,
+    pub audit_logger: std::sync::Arc<audit::AuditLogger>,
     #[cfg(feature = "collective")]
     pub collective_service: collective::CollectiveService,
     pub event_bus: tokio::sync::broadcast::Sender<events::SystemEvent>,
@@ -1553,6 +1561,8 @@ mod tests {
         let selfdev =
             selfdev::SelfDevService::new(config.selfdev.clone(), dir.join("selfdev.json")).await;
         let command_registry = commands::CommandRegistry::load(dir.join("commands.json")).await;
+        let audit_logger =
+            std::sync::Arc::new(audit::AuditLogger::new(dir.join("audit.jsonl")).unwrap());
         #[cfg(feature = "collective")]
         let collective_service = collective::CollectiveService::new(&config, false)
             .await
@@ -1570,6 +1580,7 @@ mod tests {
             mcp_manager,
             selfdev,
             command_registry,
+            audit_logger,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,

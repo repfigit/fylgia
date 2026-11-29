@@ -1,10 +1,10 @@
 //! Authenticated loopback HTTP/1.1 multi-protocol LLM proxy.
 //!
-//! Exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`,
-//! and `POST /v1/messages` on a loopback-enforced TCP listener, authenticating
-//! callers with constant-time token checks (`Authorization: Bearer` or
-//! `x-api-key`) and delegating routing/spend-governed execution to
-//! [`crate::ai::AiRouter`].
+//! Exposes `GET /v1/models`, `GET /metrics`, `POST /v1/chat/completions`,
+//! `POST /v1/responses`, and `POST /v1/messages` on a loopback-enforced TCP
+//! listener, authenticating callers with constant-time token checks
+//! (`Authorization: Bearer` or `x-api-key`) and delegating routing/spend-governed
+//! execution to [`crate::ai::AiRouter`].
 
 pub mod gateway;
 pub mod protocol;
@@ -12,6 +12,7 @@ pub mod protocol;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -24,6 +25,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use crate::ai::providers::ProviderApi;
+use crate::ai::spend::{pricing_for, TokenUsage};
+use crate::audit::{AuditEvent, AuditLogger};
 use crate::policy::dlp::{DlpAction, DlpRedactionMap, DlpScanner};
 
 pub use protocol::ProxyProtocol;
@@ -232,6 +236,7 @@ pub struct ProxyServer {
     bound_addr: SocketAddr,
     config: ProxyConfig,
     ai_router: crate::ai::AiRouter,
+    audit_logger: Arc<AuditLogger>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -264,8 +269,15 @@ impl ProxyServer {
             bound_addr,
             config,
             ai_router,
+            audit_logger: Arc::new(AuditLogger::in_memory()),
             shutdown_tx,
         })
+    }
+
+    /// Attach a durable [`AuditLogger`] to record redacted proxy governance events.
+    pub fn with_audit_logger(mut self, audit_logger: Arc<AuditLogger>) -> Self {
+        self.audit_logger = audit_logger;
+        self
     }
 
     /// Return the actual bound socket address.
@@ -282,7 +294,7 @@ impl ProxyServer {
     /// Run the HTTP/1.1 accept loop until [`ProxyServer::shutdown`] is called.
     pub async fn run(&self) -> Result<()> {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let config = std::sync::Arc::new(self.config.clone());
+        let config = Arc::new(self.config.clone());
 
         loop {
             if *shutdown_rx.borrow() {
@@ -298,10 +310,11 @@ impl ProxyServer {
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok((stream, peer_addr)) => {
-                            let cfg = std::sync::Arc::clone(&config);
+                            let cfg = Arc::clone(&config);
                             let router = self.ai_router.clone();
+                            let audit_logger = Arc::clone(&self.audit_logger);
                             tokio::spawn(async move {
-                                if let Err(err) = handle_connection(stream, &cfg, &router).await {
+                                if let Err(err) = handle_connection(stream, &cfg, &router, &audit_logger).await {
                                     debug!(peer = %peer_addr, error = %err, "proxy connection ended with error");
                                 }
                             });
@@ -341,6 +354,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     config: &ProxyConfig,
     ai_router: &crate::ai::AiRouter,
+    audit_logger: &AuditLogger,
 ) -> Result<()> {
     let max_body_bytes = config.effective_max_body_bytes();
     let req = match read_http_request(&mut stream, max_body_bytes).await {
@@ -408,6 +422,9 @@ async fn handle_connection(
         ("GET", "/v1/models") => {
             handle_models(&mut stream, ai_router).await?;
         }
+        ("GET", "/metrics") => {
+            handle_metrics(&mut stream, ai_router, audit_logger).await?;
+        }
         ("POST", "/v1/chat/completions") => {
             handle_proxy_endpoint(
                 &mut stream,
@@ -416,6 +433,7 @@ async fn handle_connection(
                 &req.headers,
                 &req.body,
                 ai_router,
+                audit_logger,
             )
             .await?;
         }
@@ -427,6 +445,7 @@ async fn handle_connection(
                 &req.headers,
                 &req.body,
                 ai_router,
+                audit_logger,
             )
             .await?;
         }
@@ -438,10 +457,12 @@ async fn handle_connection(
                 &req.headers,
                 &req.body,
                 ai_router,
+                audit_logger,
             )
             .await?;
         }
         (_, "/v1/models")
+        | (_, "/metrics")
         | (_, "/v1/chat/completions")
         | (_, "/v1/responses")
         | (_, "/v1/messages") => {
@@ -984,6 +1005,99 @@ async fn handle_models(stream: &mut TcpStream, ai_router: &crate::ai::AiRouter) 
     .await
 }
 
+async fn handle_metrics(
+    stream: &mut TcpStream,
+    ai_router: &crate::ai::AiRouter,
+    audit_logger: &AuditLogger,
+) -> Result<()> {
+    let spend_report = ai_router.spend_report();
+    let audit_stats = audit_logger.stats();
+    let body = crate::audit::render_prometheus(&spend_report, &audit_stats);
+    write_http_response(
+        stream,
+        200,
+        "OK",
+        &[("Content-Type", "text/plain; version=0.0.4; charset=utf-8")],
+        body.as_bytes(),
+    )
+    .await
+}
+
+fn protocol_event_type(protocol: ProxyProtocol) -> &'static str {
+    match protocol {
+        ProxyProtocol::OpenAiChat => "proxy_chat_completions",
+        ProxyProtocol::OpenAiResponses => "proxy_responses",
+        ProxyProtocol::AnthropicMessages => "proxy_messages",
+    }
+}
+
+fn protocol_to_provider_api(protocol: ProxyProtocol) -> ProviderApi {
+    match protocol {
+        ProxyProtocol::OpenAiChat => ProviderApi::OpenAiCompletions,
+        ProxyProtocol::OpenAiResponses => ProviderApi::OpenAiResponses,
+        ProxyProtocol::AnthropicMessages => ProviderApi::AnthropicMessages,
+    }
+}
+
+fn extract_usage_for_protocol(protocol: ProxyProtocol, body: &[u8]) -> TokenUsage {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return TokenUsage::default();
+    };
+    match protocol {
+        ProxyProtocol::OpenAiChat => protocol::extract_openai_chat_usage(&json),
+        ProxyProtocol::OpenAiResponses => protocol::extract_openai_responses_usage(&json),
+        ProxyProtocol::AnthropicMessages => protocol::extract_anthropic_usage(&json),
+    }
+    .unwrap_or_default()
+}
+
+fn tap_sse_chunk_usage(
+    protocol: ProxyProtocol,
+    chunk: &[u8],
+    line_buf: &mut String,
+    acc: &mut TokenUsage,
+) {
+    let api = protocol_to_provider_api(protocol);
+    line_buf.push_str(&String::from_utf8_lossy(chunk));
+    while let Some(pos) = line_buf.find('\n') {
+        let line = line_buf[..pos].trim_end_matches('\r').to_string();
+        line_buf.drain(..=pos);
+        if let Some(data) = line.strip_prefix("data:") {
+            protocol::tap_sse_usage(api, data.trim(), acc);
+        }
+    }
+}
+
+fn flush_sse_usage(protocol: ProxyProtocol, line_buf: &mut String, acc: &mut TokenUsage) {
+    let trimmed = line_buf.trim();
+    if let Some(data) = trimmed.strip_prefix("data:") {
+        protocol::tap_sse_usage(protocol_to_provider_api(protocol), data.trim(), acc);
+    }
+    line_buf.clear();
+}
+
+fn compute_audit_cost_usd(tier: &str, model: &str, usage: TokenUsage) -> f64 {
+    if tier == "local" || tier == "peer_local" || model.trim().is_empty() {
+        0.0
+    } else {
+        pricing_for(model).cost_usd_usage(usage)
+    }
+}
+
+fn build_dlp_hit_labels(hit_kinds: &[String], total_hits: usize) -> Vec<String> {
+    let mut out = hit_kinds.to_vec();
+    while out.len() < total_hits {
+        out.push("secret".to_string());
+    }
+    out
+}
+
+async fn record_proxy_audit(audit_logger: &AuditLogger, event: AuditEvent) {
+    if let Err(err) = audit_logger.log_async(event).await {
+        warn!(error = %err, "failed to record proxy audit event");
+    }
+}
+
 async fn handle_proxy_endpoint(
     stream: &mut TcpStream,
     client: &AuthenticatedClient,
@@ -991,11 +1105,15 @@ async fn handle_proxy_endpoint(
     req_headers: &HashMap<String, String>,
     body: &[u8],
     ai_router: &crate::ai::AiRouter,
+    audit_logger: &AuditLogger,
 ) -> Result<()> {
     let is_anthropic = protocol == ProxyProtocol::AnthropicMessages;
     let payload: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(err) => {
+            let mut ev = AuditEvent::new(protocol_event_type(protocol), "error");
+            ev.client_id = client.client_id.clone();
+            record_proxy_audit(audit_logger, ev).await;
             write_json_error(
                 stream,
                 is_anthropic,
@@ -1010,6 +1128,9 @@ async fn handle_proxy_endpoint(
     };
 
     if !payload.is_object() {
+        let mut ev = AuditEvent::new(protocol_event_type(protocol), "error");
+        ev.client_id = client.client_id.clone();
+        record_proxy_audit(audit_logger, ev).await;
         write_json_error(
             stream,
             is_anthropic,
@@ -1022,6 +1143,14 @@ async fn handle_proxy_endpoint(
         return Ok(());
     }
 
+    let raw_model_hint = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mycel/auto")
+        .to_string();
+
     match protocol {
         ProxyProtocol::OpenAiChat | ProxyProtocol::AnthropicMessages => {
             let valid_msgs = payload
@@ -1029,6 +1158,10 @@ async fn handle_proxy_endpoint(
                 .and_then(|v| v.as_array())
                 .is_some_and(|a| !a.is_empty());
             if !valid_msgs {
+                let mut ev = AuditEvent::new(protocol_event_type(protocol), "error");
+                ev.client_id = client.client_id.clone();
+                ev.model = raw_model_hint;
+                record_proxy_audit(audit_logger, ev).await;
                 write_json_error(
                     stream,
                     is_anthropic,
@@ -1048,6 +1181,10 @@ async fn handle_proxy_endpoint(
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.is_empty());
             if !has_input && !has_prev {
+                let mut ev = AuditEvent::new(protocol_event_type(protocol), "error");
+                ev.client_id = client.client_id.clone();
+                ev.model = raw_model_hint;
+                record_proxy_audit(audit_logger, ev).await;
                 write_json_error(
                     stream,
                     false,
@@ -1082,6 +1219,10 @@ async fn handle_proxy_endpoint(
         (Vec::new(), DlpRedactionMap::new())
     };
     let pre_dlp_hits = dlp_hits.len();
+    let dlp_hit_kinds: Vec<String> = dlp_hits
+        .iter()
+        .map(|h| h.kind.as_str().to_string())
+        .collect();
 
     if pre_dlp_hits > 0 {
         debug!(
@@ -1091,6 +1232,12 @@ async fn handle_proxy_endpoint(
             "DLP detected structured secrets in proxy request"
         );
         if dlp_cfg.action == DlpAction::Block {
+            let mut ev = AuditEvent::new("dlp_block", "blocked");
+            ev.client_id = client.client_id.clone();
+            ev.model = raw_model_hint;
+            ev.dlp_hits = dlp_hit_kinds;
+            record_proxy_audit(audit_logger, ev).await;
+
             let hits_str = pre_dlp_hits.to_string();
             write_json_error_with_headers(
                 stream,
@@ -1121,6 +1268,7 @@ async fn handle_proxy_endpoint(
         .filter(|s| !s.is_empty())
         .unwrap_or("mycel/auto")
         .to_string();
+    let requested_model_for_audit = requested_model.clone();
 
     let stream_flag = forwarded_payload
         .get("stream")
@@ -1191,6 +1339,11 @@ async fn handle_proxy_endpoint(
             content_type,
             mut body,
         } => {
+            let usage = if status_code < 400 {
+                extract_usage_for_protocol(protocol, &body)
+            } else {
+                TokenUsage::default()
+            };
             if dlp_cfg.rehydrate_responses
                 && dlp_cfg.action == DlpAction::Redact
                 && !redaction_map.is_empty()
@@ -1198,6 +1351,44 @@ async fn handle_proxy_endpoint(
                 body = rehydrate_response_body(&body, &redaction_map);
             }
             let total_dlp_hits = pre_dlp_hits.max(meta.dlp_hits);
+
+            let (event_type, outcome) = if status_code == 403 {
+                (
+                    if total_dlp_hits > 0 {
+                        "dlp_block"
+                    } else {
+                        "policy_block"
+                    },
+                    "blocked",
+                )
+            } else if status_code == 402 {
+                ("spend_block", "blocked")
+            } else if status_code >= 400 {
+                (protocol_event_type(protocol), "error")
+            } else if total_dlp_hits > 0 && dlp_cfg.action == DlpAction::Redact {
+                (protocol_event_type(protocol), "redacted")
+            } else {
+                (protocol_event_type(protocol), "allowed")
+            };
+
+            let mut ev = AuditEvent::new(event_type, outcome);
+            ev.client_id = client.client_id.clone();
+            ev.tier = meta.tier.clone();
+            if matches!(meta.tier.as_str(), "local" | "peer_local") {
+                ev.provider = meta.tier.clone();
+            }
+            ev.model = meta.model.clone();
+            ev.input_tokens = usage.input_tokens;
+            ev.cached_tokens = usage.cache_read_tokens;
+            ev.output_tokens = usage.output_tokens;
+            ev.cost_usd = if status_code < 400 {
+                compute_audit_cost_usd(&meta.tier, &meta.model, usage)
+            } else {
+                0.0
+            };
+            ev.dlp_hits = build_dlp_hit_labels(&dlp_hit_kinds, total_dlp_hits);
+            record_proxy_audit(audit_logger, ev).await;
+
             let dlp_hits_header = total_dlp_hits.to_string();
             let spend_header = format!("{:.6}", meta.spend_today_usd);
             let downshifted_header = if meta.downshifted { "true" } else { "false" };
@@ -1242,25 +1433,49 @@ async fn handle_proxy_endpoint(
             if total_dlp_hits > 0 {
                 headers.push(("X-Mycel-Dlp-Hits", dlp_hits_header.as_str()));
             }
-            write_http_headers(stream, 200, "OK", &headers, None).await?;
+            if let Err(err) = write_http_headers(stream, 200, "OK", &headers, None).await {
+                let mut ev = AuditEvent::new(protocol_event_type(protocol), "error");
+                ev.client_id = client.client_id.clone();
+                ev.tier = meta.tier;
+                if matches!(ev.tier.as_str(), "local" | "peer_local") {
+                    ev.provider = ev.tier.clone();
+                }
+                ev.model = meta.model;
+                ev.dlp_hits = build_dlp_hit_labels(&dlp_hit_kinds, total_dlp_hits);
+                record_proxy_audit(audit_logger, ev).await;
+                return Err(err);
+            }
 
             let should_rehydrate = dlp_cfg.rehydrate_responses
                 && dlp_cfg.action == DlpAction::Redact
                 && !redaction_map.is_empty();
 
+            let mut usage_acc = TokenUsage::default();
+            let mut sse_line_buf = String::new();
+            let mut stream_upstream_err = false;
+            let mut stream_write_err: Option<anyhow::Error> = None;
+
             while let Some(item) = byte_stream.next().await {
                 match item {
                     Ok(bytes) if !bytes.is_empty() => {
+                        tap_sse_chunk_usage(protocol, &bytes, &mut sse_line_buf, &mut usage_acc);
                         let out = if should_rehydrate {
                             rehydrate_sse_chunk(&bytes, &redaction_map)
                         } else {
                             bytes
                         };
-                        stream.write_all(&out).await?;
-                        stream.flush().await?;
+                        if let Err(err) = stream.write_all(&out).await {
+                            stream_write_err = Some(err.into());
+                            break;
+                        }
+                        if let Err(err) = stream.flush().await {
+                            stream_write_err = Some(err.into());
+                            break;
+                        }
                     }
                     Ok(_) => {}
                     Err(err) => {
+                        stream_upstream_err = true;
                         let err_chunk = if is_anthropic {
                             serde_json::json!({
                                 "type": "error",
@@ -1295,6 +1510,36 @@ async fn handle_proxy_endpoint(
                     }
                 }
             }
+
+            flush_sse_usage(protocol, &mut sse_line_buf, &mut usage_acc);
+            let outcome = if stream_upstream_err || stream_write_err.is_some() {
+                "error"
+            } else if total_dlp_hits > 0 && dlp_cfg.action == DlpAction::Redact {
+                "redacted"
+            } else {
+                "allowed"
+            };
+            let mut ev = AuditEvent::new(protocol_event_type(protocol), outcome);
+            ev.client_id = client.client_id.clone();
+            ev.tier = meta.tier.clone();
+            if matches!(meta.tier.as_str(), "local" | "peer_local") {
+                ev.provider = meta.tier.clone();
+            }
+            ev.model = meta.model.clone();
+            ev.input_tokens = usage_acc.input_tokens;
+            ev.cached_tokens = usage_acc.cache_read_tokens;
+            ev.output_tokens = usage_acc.output_tokens;
+            ev.cost_usd = if !stream_upstream_err && stream_write_err.is_none() {
+                compute_audit_cost_usd(&meta.tier, &meta.model, usage_acc)
+            } else {
+                0.0
+            };
+            ev.dlp_hits = build_dlp_hit_labels(&dlp_hit_kinds, total_dlp_hits);
+            record_proxy_audit(audit_logger, ev).await;
+
+            if let Some(err) = stream_write_err {
+                return Err(err);
+            }
         }
         ProxyExecutionOutcome::PaymentRequired {
             error_type,
@@ -1302,6 +1547,13 @@ async fn handle_proxy_endpoint(
             approval_id,
             choices,
         } => {
+            let mut ev = AuditEvent::new("spend_block", "blocked");
+            ev.client_id = client.client_id.clone();
+            ev.model = requested_model_for_audit;
+            ev.approval_id = approval_id.clone();
+            ev.dlp_hits = dlp_hit_kinds;
+            record_proxy_audit(audit_logger, ev).await;
+
             let approve_command = approval_id
                 .as_ref()
                 .map(|id| format!("mycel approve-spend {id} bump --usd 5.0"));
@@ -1341,6 +1593,26 @@ async fn handle_proxy_endpoint(
             status_code,
             message,
         } => {
+            let (event_type, outcome) = if status_code == 403 {
+                (
+                    if pre_dlp_hits > 0 {
+                        "dlp_block"
+                    } else {
+                        "policy_block"
+                    },
+                    "blocked",
+                )
+            } else if status_code == 402 {
+                ("spend_block", "blocked")
+            } else {
+                (protocol_event_type(protocol), "error")
+            };
+            let mut ev = AuditEvent::new(event_type, outcome);
+            ev.client_id = client.client_id.clone();
+            ev.model = requested_model_for_audit;
+            ev.dlp_hits = dlp_hit_kinds;
+            record_proxy_audit(audit_logger, ev).await;
+
             let dlp_hits_header = pre_dlp_hits.to_string();
             let extra: Vec<(&str, &str)> = if pre_dlp_hits > 0 {
                 vec![("X-Mycel-Dlp-Hits", dlp_hits_header.as_str())]
@@ -1876,5 +2148,418 @@ hard_ceiling_daily_usd = 1.5
         assert_eq!(query, "Inspect this\nscreenshot");
         assert!(!crate::ai::router::is_sensitive(&query));
         assert!(est > 0);
+    }
+
+    async fn send_raw_http_request(addr: SocketAddr, raw_req: &str) -> (u16, String, String) {
+        let mut sock = TcpStream::connect(addr).await.expect("connect proxy");
+        sock.write_all(raw_req.as_bytes())
+            .await
+            .expect("write request");
+        sock.flush().await.expect("flush request");
+
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.expect("read response");
+        let resp_str = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = resp_str.split_once("\r\n\r\n").unwrap_or((&resp_str, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_live_loopback_metrics_and_dlp_audit_e2e() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let captured_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured_bodies);
+
+        let upstream_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured_clone);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if raw.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&raw).to_string();
+                    let (head, body) = req_str.split_once("\r\n\r\n").unwrap_or(("", ""));
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    captured.lock().await.push(body.to_string());
+
+                    let resp_body = if path.ends_with("/responses") {
+                        serde_json::json!({
+                            "id": "resp_e2e_1",
+                            "object": "response",
+                            "model": "gpt-4o",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{ "type": "output_text", "text": "responses-ok" }]
+                            }],
+                            "usage": {
+                                "input_tokens": 15,
+                                "output_tokens": 6,
+                                "total_tokens": 21
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "id": "chatcmpl-e2e-1",
+                            "object": "chat.completion",
+                            "model": "gpt-4o",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "chat-ok" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": 20,
+                                "completion_tokens": 8,
+                                "total_tokens": 28
+                            }
+                        })
+                        .to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("mycel-proxy-audit-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("audit.jsonl");
+        let audit_logger = Arc::new(AuditLogger::new(audit_path.clone()).unwrap());
+
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            local_max_tokens: 1024,
+            ..MycelConfig::default()
+        };
+        cfg.router.soft_target_daily_usd = 0.001;
+        cfg.router.cheap_provider = "openai".to_string();
+        cfg.router.cheap_model = "gpt-4o-mini".to_string();
+        cfg.router.frontier_provider = "openai".to_string();
+        cfg.router.frontier_model = "gpt-4o".to_string();
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("http://{upstream_addr}/v1")),
+                api_key: Some("host-upstream-provider-secret".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = crate::ai::AiRouter::cloud_only(&cfg).await.unwrap();
+        let proxy_cfg = ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            clients: vec![
+                ProxyClientConfig {
+                    name: "redactor".to_string(),
+                    key: "tok-redact".to_string(),
+                    dlp_action: Some(DlpAction::Redact),
+                    allowed_tiers: Some(vec!["cheap".to_string(), "frontier".to_string()]),
+                    ..Default::default()
+                },
+                ProxyClientConfig {
+                    name: "blocker".to_string(),
+                    key: "tok-block".to_string(),
+                    dlp_action: Some(DlpAction::Block),
+                    allowed_tiers: Some(vec!["cheap".to_string(), "frontier".to_string()]),
+                    ..Default::default()
+                },
+                ProxyClientConfig {
+                    name: "capped".to_string(),
+                    key: "tok-capped".to_string(),
+                    hard_ceiling_daily_usd: Some(0.000001),
+                    allowed_tiers: Some(vec!["cheap".to_string(), "frontier".to_string()]),
+                    ..Default::default()
+                },
+            ],
+            ..ProxyConfig::default()
+        };
+
+        let server = Arc::new(
+            ProxyServer::bind(proxy_cfg, router.clone())
+                .await
+                .unwrap()
+                .with_audit_logger(Arc::clone(&audit_logger)),
+        );
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let server_join = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        // Unauthenticated GET /metrics -> 401; wrong method POST /metrics -> 405
+        let (s_unauth, _, _) = send_raw_http_request(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_unauth, 401);
+
+        let (s_method, _, _) = send_raw_http_request(
+            addr,
+            "POST /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-redact\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_method, 405);
+
+        // 1. Clean OpenAI chat completion -> 200 OK
+        let chat_body = r#"{"model":"mycel/frontier","messages":[{"role":"user","content":"hello"}],"max_tokens":10}"#;
+        let (s1, _, b1) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-redact\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                chat_body.len(),
+                chat_body
+            ),
+        )
+        .await;
+        assert_eq!(s1, 200, "chat failed: {b1}");
+
+        // 2. OpenAI Responses API -> 200 OK
+        let resp_body = r#"{"model":"mycel/frontier","input":"ping","max_output_tokens":10}"#;
+        let (s2, _, b2) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-redact\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            ),
+        )
+        .await;
+        assert_eq!(s2, 200, "responses failed: {b2}");
+
+        // 3. Anthropic Messages API via x-api-key -> 200 OK
+        let anth_body = r#"{"model":"mycel/frontier","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+        let (s3, _, b3) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: tok-redact\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                anth_body.len(),
+                anth_body
+            ),
+        )
+        .await;
+        assert_eq!(s3, 200, "messages failed: {b3}");
+
+        // 4. DLP Redact -> 200 OK, X-Mycel-Dlp-Hits: 1, raw secret scrubbed
+        let raw_openai_secret = "sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx";
+        let dlp_redact_body = serde_json::json!({
+            "model": "mycel/frontier",
+            "messages": [{"role": "user", "content": format!("use key {raw_openai_secret}")}],
+            "max_tokens": 10
+        })
+        .to_string();
+        let (s4, h4, b4) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-redact\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                dlp_redact_body.len(),
+                dlp_redact_body
+            ),
+        )
+        .await;
+        assert_eq!(s4, 200, "dlp redact failed: {b4}");
+        assert!(h4.to_ascii_lowercase().contains("x-mycel-dlp-hits: 1"));
+
+        // 5. DLP Block -> 403 Forbidden, zero upstream connect
+        let raw_aws_secret = "AKIAIOSFODNN7EXAMPLE";
+        let dlp_block_body = serde_json::json!({
+            "model": "mycel/frontier",
+            "messages": [{"role": "user", "content": format!("aws {raw_aws_secret}")}],
+            "max_tokens": 10
+        })
+        .to_string();
+        let (s5, h5, _) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-block\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                dlp_block_body.len(),
+                dlp_block_body
+            ),
+        )
+        .await;
+        assert_eq!(s5, 403);
+        assert!(h5.to_ascii_lowercase().contains("x-mycel-dlp-hits: 1"));
+
+        // 6. Malformed JSON -> 400 Bad Request (audited as error)
+        let bad_json = "{not-valid-json";
+        let (s6, _, _) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-redact\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_json.len(),
+                bad_json
+            ),
+        )
+        .await;
+        assert_eq!(s6, 400);
+
+        // 7. Spend block (402 Payment Required via hard_ceiling_daily_usd)
+        let capped_body = r#"{"model":"mycel/frontier","messages":[{"role":"user","content":"expensive"}],"max_tokens":1000}"#;
+        let (s7, _, b7) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-capped\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                capped_body.len(),
+                capped_body
+            ),
+        )
+        .await;
+        assert_eq!(s7, 402, "expected 402, got {s7}: {b7}");
+
+        // Verify GET /metrics returns valid Prometheus 0.0.4 metrics reflecting live requests & DLP hits
+        let (s_metrics, h_metrics, b_metrics) = send_raw_http_request(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-redact\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_metrics, 200, "metrics body: {b_metrics}");
+        assert!(
+            h_metrics
+                .to_ascii_lowercase()
+                .contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
+            "unexpected metrics headers: {h_metrics}"
+        );
+        assert!(
+            b_metrics.contains("# TYPE mycel_requests_total counter\nmycel_requests_total 7\n"),
+            "missing/wrong mycel_requests_total in:\n{b_metrics}"
+        );
+        assert!(
+            b_metrics.contains("# TYPE mycel_dlp_hits_total counter\nmycel_dlp_hits_total 2\n"),
+            "missing/wrong mycel_dlp_hits_total in:\n{b_metrics}"
+        );
+        assert!(
+            b_metrics.contains("mycel_tokens_total{type=\"input\"} 75\n"),
+            "missing/wrong input tokens in:\n{b_metrics}"
+        );
+        assert!(
+            b_metrics.contains("mycel_tokens_total{type=\"output\"} 30\n"),
+            "missing/wrong output tokens in:\n{b_metrics}"
+        );
+        assert!(b_metrics.contains("# TYPE mycel_spend_daily_usd gauge\n"));
+        assert!(b_metrics.contains("mycel_client_requests_total{client=\"redactor\"}"));
+
+        // Verify audit.jsonl has 0600 permissions, 7 structured entries, and ZERO raw secrets
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "expected 0600 perms on audit.jsonl, got {:o}",
+                mode
+            );
+        }
+
+        let disk_audit = std::fs::read_to_string(&audit_path).unwrap();
+        for secret in [
+            raw_openai_secret,
+            raw_aws_secret,
+            "host-upstream-provider-secret",
+            "tok-redact",
+            "tok-block",
+        ] {
+            assert!(
+                !disk_audit.contains(secret),
+                "secret {secret} leaked into audit.jsonl:\n{disk_audit}"
+            );
+        }
+
+        let events: Vec<AuditEvent> = disk_audit
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid AuditEvent JSONL"))
+            .collect();
+        assert_eq!(
+            events.len(),
+            7,
+            "expected 7 audit events, got:\n{disk_audit}"
+        );
+        assert_eq!(events[0].event_type, "proxy_chat_completions");
+        assert_eq!(events[0].outcome, "allowed");
+        assert_eq!(events[1].event_type, "proxy_responses");
+        assert_eq!(events[1].outcome, "allowed");
+        assert_eq!(events[2].event_type, "proxy_messages");
+        assert_eq!(events[2].outcome, "allowed");
+        assert_eq!(events[3].event_type, "proxy_chat_completions");
+        assert_eq!(events[3].outcome, "redacted");
+        assert_eq!(events[3].dlp_hits, vec!["openai_key"]);
+        assert_eq!(events[4].event_type, "dlp_block");
+        assert_eq!(events[4].outcome, "blocked");
+        assert_eq!(events[4].dlp_hits, vec!["aws_access_key"]);
+        assert_eq!(events[5].outcome, "error");
+        assert_eq!(events[6].event_type, "spend_block");
+        assert_eq!(events[6].outcome, "blocked");
+        assert!(events[6].approval_id.is_some());
+
+        // Upstream must also never have seen the raw secrets
+        let upstream_reqs = captured_bodies.lock().await;
+        assert_eq!(upstream_reqs.len(), 4);
+        for body in upstream_reqs.iter() {
+            assert!(!body.contains(raw_openai_secret));
+            assert!(!body.contains(raw_aws_secret));
+        }
+
+        server.shutdown();
+        let _ = server_join.await;
+        upstream_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

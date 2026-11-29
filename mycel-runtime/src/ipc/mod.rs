@@ -1677,6 +1677,7 @@ mod tests {
                 .await;
         let command_registry =
             crate::commands::CommandRegistry::load(dir.join("commands.json")).await;
+        let audit_logger = std::sync::Arc::new(crate::audit::AuditLogger::in_memory());
         #[cfg(feature = "collective")]
         let collective_service = crate::collective::CollectiveService::new(&config, false)
             .await
@@ -1694,6 +1695,7 @@ mod tests {
             mcp_manager,
             selfdev,
             command_registry,
+            audit_logger,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,
