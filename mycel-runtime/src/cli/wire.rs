@@ -77,6 +77,7 @@ pub struct WireReport {
     pub dry_run: bool,
     pub aborted: bool,
     pub entries: Vec<WireEntry>,
+    pub mcp_entries: Vec<WireEntry>,
 }
 
 struct HarnessSpec {
@@ -357,6 +358,37 @@ fn plan_claude_code_json(
     })
 }
 
+fn mcp_target_path(harness: Harness, home_dir: &Path) -> Option<PathBuf> {
+    match harness {
+        Harness::Pi => Some(home_dir.join(".pi/agent/mcp.json")),
+        Harness::ClaudeCode => Some(home_dir.join(".claude.json")),
+        Harness::Opencode => Some(home_dir.join(".config/opencode/opencode.json")),
+        _ => None,
+    }
+}
+
+fn plan_mcp_servers_json(existing: Option<&str>, path: &Path) -> Result<PlannedWrite> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let mcp_servers = ensure_nested_object(&mut root, "mcpServers", path)?;
+
+    let desired_mycel = json!({
+        "command": "mycel",
+        "args": ["mcp-server"]
+    });
+
+    if mcp_servers.get("mycel") == Some(&desired_mycel) {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    mcp_servers.insert("mycel".to_string(), desired_mycel);
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
+    rendered.push('\n');
+    Ok(PlannedWrite::Write {
+        content: rendered,
+        contains_secret: false,
+    })
+}
+
 fn plan_opencode_json(
     existing: Option<&str>,
     path: &Path,
@@ -364,12 +396,22 @@ fn plan_opencode_json(
     proxy_token: &str,
 ) -> Result<PlannedWrite> {
     let mut root = parse_existing_json_object(existing, path)?;
-    let provider = ensure_nested_object(&mut root, "provider", path)?;
-    let mycel = ensure_nested_object(provider, "mycel", path)?;
 
     let desired_url = format!("http://127.0.0.1:{port}/v1");
     let desired_npm = "@ai-sdk/openai-compatible";
     let desired_auto_model = json!({ "name": "Mycel Auto Router" });
+    let desired_mcp_mycel = json!({
+        "type": "local",
+        "command": ["mycel", "mcp-server"]
+    });
+
+    let mcp_matches = root
+        .get("mcp")
+        .and_then(Value::as_object)
+        .is_some_and(|mcp| mcp.get("mycel") == Some(&desired_mcp_mycel));
+
+    let provider = ensure_nested_object(&mut root, "provider", path)?;
+    let mycel = ensure_nested_object(provider, "mycel", path)?;
 
     let npm_matches = mycel.get("npm").and_then(Value::as_str) == Some(desired_npm);
     let options_matches = mycel
@@ -384,7 +426,7 @@ fn plan_opencode_json(
         .and_then(Value::as_object)
         .is_some_and(|models| models.get("auto") == Some(&desired_auto_model));
 
-    if npm_matches && options_matches && models_matches {
+    if npm_matches && options_matches && models_matches && mcp_matches {
         return Ok(PlannedWrite::Unchanged);
     }
 
@@ -399,6 +441,9 @@ fn plan_opencode_json(
 
     let models = ensure_nested_object(mycel, "models", path)?;
     models.insert("auto".to_string(), desired_auto_model);
+
+    let mcp = ensure_nested_object(&mut root, "mcp", path)?;
+    mcp.insert("mycel".to_string(), desired_mcp_mycel);
 
     let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
     rendered.push('\n');
@@ -776,6 +821,53 @@ fn plan_harness(
     }
 }
 
+fn apply_planned_write(
+    target_path: &Path,
+    existing_content: Option<&str>,
+    exists: bool,
+    planned: PlannedWrite,
+    dry_run: bool,
+) -> WireOutcome {
+    match planned {
+        PlannedWrite::Unchanged => WireOutcome::AlreadyWired,
+        PlannedWrite::ManualSnippet(snippet) => WireOutcome::ManualSnippet { snippet },
+        PlannedWrite::Write {
+            content,
+            contains_secret,
+        } => {
+            if dry_run {
+                if exists {
+                    WireOutcome::DryRunUpdate {
+                        backup_path: backup_path_for(target_path),
+                    }
+                } else {
+                    WireOutcome::DryRunCreate
+                }
+            } else if exists {
+                let backup_path = backup_path_for(target_path);
+                let prev = existing_content.unwrap_or("");
+                if let Err(e) = write_secret_file_0600(&backup_path, prev) {
+                    WireOutcome::Failed {
+                        error: format!("failed to write backup: {e}"),
+                    }
+                } else if let Err(e) = write_config_file(target_path, &content, contains_secret) {
+                    WireOutcome::Failed {
+                        error: format!("failed to write config: {e}"),
+                    }
+                } else {
+                    WireOutcome::Updated { backup_path }
+                }
+            } else if let Err(e) = write_config_file(target_path, &content, contains_secret) {
+                WireOutcome::Failed {
+                    error: format!("failed to write config: {e}"),
+                }
+            } else {
+                WireOutcome::Created
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_wire_with<F, R, W>(
     args: &WireArgs,
@@ -827,6 +919,7 @@ where
             dry_run: args.dry_run,
             aborted: false,
             entries: Vec::new(),
+            mcp_entries: Vec::new(),
         });
     }
 
@@ -854,11 +947,13 @@ where
                 dry_run: args.dry_run,
                 aborted: true,
                 entries: Vec::new(),
+                mcp_entries: Vec::new(),
             });
         }
     }
 
     let mut entries = Vec::with_capacity(targets.len());
+    let mut mcp_entries = Vec::new();
 
     for target in targets {
         let exists = target.target_path.exists();
@@ -880,68 +975,74 @@ where
             None
         };
 
-        let planned = match plan_harness(
+        let outcome = match plan_harness(
             target.harness,
             existing_content.as_deref(),
             &target.target_path,
             args.port,
             &proxy_token,
         ) {
-            Ok(p) => p,
-            Err(e) => {
-                entries.push(WireEntry {
-                    harness: target.harness,
-                    target_path: target.target_path,
-                    outcome: WireOutcome::Failed {
-                        error: e.to_string(),
-                    },
-                });
-                continue;
-            }
+            Ok(planned) => apply_planned_write(
+                &target.target_path,
+                existing_content.as_deref(),
+                exists,
+                planned,
+                args.dry_run,
+            ),
+            Err(e) => WireOutcome::Failed {
+                error: e.to_string(),
+            },
         };
 
-        let outcome = match planned {
-            PlannedWrite::Unchanged => WireOutcome::AlreadyWired,
-            PlannedWrite::ManualSnippet(snippet) => WireOutcome::ManualSnippet { snippet },
-            PlannedWrite::Write {
-                content,
-                contains_secret,
-            } => {
-                if args.dry_run {
-                    if exists {
-                        WireOutcome::DryRunUpdate {
-                            backup_path: backup_path_for(&target.target_path),
-                        }
-                    } else {
-                        WireOutcome::DryRunCreate
+        if target.harness == Harness::Opencode {
+            mcp_entries.push(WireEntry {
+                harness: target.harness,
+                target_path: target.target_path.clone(),
+                outcome: outcome.clone(),
+            });
+        } else if let Some(mcp_path) = mcp_target_path(target.harness, home_dir) {
+            let mcp_exists = mcp_path.exists();
+            let mcp_existing = if mcp_exists {
+                match std::fs::read_to_string(&mcp_path) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        mcp_entries.push(WireEntry {
+                            harness: target.harness,
+                            target_path: mcp_path,
+                            outcome: WireOutcome::Failed {
+                                error: format!("failed to read file: {e}"),
+                            },
+                        });
+                        entries.push(WireEntry {
+                            harness: target.harness,
+                            target_path: target.target_path,
+                            outcome,
+                        });
+                        continue;
                     }
-                } else if exists {
-                    let backup_path = backup_path_for(&target.target_path);
-                    let prev = existing_content.as_deref().unwrap_or("");
-                    if let Err(e) = write_secret_file_0600(&backup_path, prev) {
-                        WireOutcome::Failed {
-                            error: format!("failed to write backup: {e}"),
-                        }
-                    } else if let Err(e) =
-                        write_config_file(&target.target_path, &content, contains_secret)
-                    {
-                        WireOutcome::Failed {
-                            error: format!("failed to write config: {e}"),
-                        }
-                    } else {
-                        WireOutcome::Updated { backup_path }
-                    }
-                } else if let Err(e) =
-                    write_config_file(&target.target_path, &content, contains_secret)
-                {
-                    WireOutcome::Failed {
-                        error: format!("failed to write config: {e}"),
-                    }
-                } else {
-                    WireOutcome::Created
                 }
-            }
-        };
+            } else {
+                None
+            };
+
+            let mcp_outcome = match plan_mcp_servers_json(mcp_existing.as_deref(), &mcp_path) {
+                Ok(planned) => apply_planned_write(
+                    &mcp_path,
+                    mcp_existing.as_deref(),
+                    mcp_exists,
+                    planned,
+                    args.dry_run,
+                ),
+                Err(e) => WireOutcome::Failed {
+                    error: e.to_string(),
+                },
+            };
+            mcp_entries.push(WireEntry {
+                harness: target.harness,
+                target_path: mcp_path,
+                outcome: mcp_outcome,
+            });
+        }
 
         entries.push(WireEntry {
             harness: target.harness,
@@ -955,6 +1056,7 @@ where
         dry_run: args.dry_run,
         aborted: false,
         entries,
+        mcp_entries,
     })
 }
 
@@ -1023,6 +1125,40 @@ pub fn format_wire_report(report: &WireReport) -> String {
         }
     }
 
+    for entry in &report.mcp_entries {
+        let name = entry.harness.as_str();
+        let target = entry.target_path.display();
+        match &entry.outcome {
+            WireOutcome::Created => {
+                let _ = writeln!(out, "[mcp] {name} -> {target}");
+            }
+            WireOutcome::Updated { backup_path } => {
+                let _ = writeln!(
+                    out,
+                    "[mcp] {name} -> {target} (backup: {})",
+                    backup_path.display()
+                );
+            }
+            WireOutcome::AlreadyWired => {
+                let _ = writeln!(out, "[mcp-ok] {name} -> {target} (already wired)");
+            }
+            WireOutcome::DryRunCreate => {
+                let _ = writeln!(out, "[dry-run] {name} (mcp) -> {target} (would create)");
+            }
+            WireOutcome::DryRunUpdate { backup_path } => {
+                let _ = writeln!(
+                    out,
+                    "[dry-run] {name} (mcp) -> {target} (would update, backup: {})",
+                    backup_path.display()
+                );
+            }
+            WireOutcome::ManualSnippet { .. } => {}
+            WireOutcome::Failed { error } => {
+                let _ = writeln!(out, "[mcp-error] {name} -> {target} ({error})");
+            }
+        }
+    }
+
     if !needs_env_note.is_empty() {
         let _ = writeln!(
             out,
@@ -1062,6 +1198,7 @@ pub fn cmd_wire(args: &WireArgs) -> Result<()> {
     let failed_count = report
         .entries
         .iter()
+        .chain(report.mcp_entries.iter())
         .filter(|e| matches!(e.outcome, WireOutcome::Failed { .. }))
         .count();
     if failed_count > 0 {
@@ -1617,6 +1754,188 @@ mod tests {
         assert!(summary.contains("[manual] hermes ->"));
         assert!(summary.contains("api_key_env: MYCEL_PROXY_API_KEY"));
         assert!(summary.contains("[wired] goose ->"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_dual_mcp_merge_pi_claude_opencode_backups_and_dry_run() {
+        let root = make_temp_dir("dual-mcp");
+        let home = root.join("home");
+        let token = "mycel_local_dddddddddddddddddddddddddddddddd";
+        seed_proxy_token(&home, token);
+
+        // Seed existing MCP configs with user-defined MCP servers for pi, claude-code, and opencode
+        let pi_mcp_path = home.join(".pi/agent/mcp.json");
+        std::fs::create_dir_all(pi_mcp_path.parent().unwrap()).unwrap();
+        let pi_mcp_orig = r#"{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    }
+  }
+}
+"#;
+        std::fs::write(&pi_mcp_path, pi_mcp_orig).unwrap();
+
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let claude_mcp_path = home.join(".claude.json");
+        let claude_mcp_orig = r#"{
+  "numStartups": 7,
+  "mcpServers": {
+    "github": {
+      "command": "gh-mcp",
+      "args": []
+    }
+  }
+}
+"#;
+        std::fs::write(&claude_mcp_path, claude_mcp_orig).unwrap();
+
+        let opencode_path = home.join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(opencode_path.parent().unwrap()).unwrap();
+        let opencode_orig = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "openai": { "options": { "apiKey": "{env:OPENAI_API_KEY}" } }
+  },
+  "mcp": {
+    "context7": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp"
+    }
+  }
+}
+"#;
+        std::fs::write(&opencode_path, opencode_orig).unwrap();
+
+        // 1. Dry run must not modify any existing MCP file or create any .mycel.bak
+        let dry_args = WireArgs {
+            dry_run: true,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut dry_in = std::io::Cursor::new(Vec::<u8>::new());
+        let mut dry_out = Vec::new();
+        let dry_report = execute_wire_with(
+            &dry_args,
+            &home,
+            None,
+            false,
+            |_| None,
+            &mut dry_in,
+            &mut dry_out,
+        )
+        .unwrap();
+        assert_eq!(dry_report.mcp_entries.len(), 3);
+        assert!(dry_report
+            .mcp_entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::DryRunUpdate { .. })));
+        assert_eq!(std::fs::read_to_string(&pi_mcp_path).unwrap(), pi_mcp_orig);
+        assert_eq!(
+            std::fs::read_to_string(&claude_mcp_path).unwrap(),
+            claude_mcp_orig
+        );
+        assert_eq!(
+            std::fs::read_to_string(&opencode_path).unwrap(),
+            opencode_orig
+        );
+        assert!(!backup_path_for(&pi_mcp_path).exists());
+        assert!(!backup_path_for(&claude_mcp_path).exists());
+        assert!(!backup_path_for(&opencode_path).exists());
+
+        // 2. Real run merges MCP config non-destructively and writes .mycel.bak
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out1 = Vec::new();
+        let report =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut in1, &mut out1).unwrap();
+        assert_eq!(report.mcp_entries.len(), 3);
+        assert!(report
+            .mcp_entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::Updated { .. })));
+
+        // Verify pi ~/.pi/agent/mcp.json
+        let pi_mcp: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pi_mcp_path).unwrap()).unwrap();
+        assert_eq!(pi_mcp["mcpServers"]["filesystem"]["command"], "npx");
+        assert_eq!(pi_mcp["mcpServers"]["mycel"]["command"], "mycel");
+        assert_eq!(pi_mcp["mcpServers"]["mycel"]["args"], json!(["mcp-server"]));
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&pi_mcp_path)).unwrap(),
+            pi_mcp_orig
+        );
+
+        // Verify claude-code ~/.claude.json
+        let claude_mcp: Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_mcp_path).unwrap()).unwrap();
+        assert_eq!(claude_mcp["numStartups"], 7);
+        assert_eq!(claude_mcp["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(claude_mcp["mcpServers"]["mycel"]["command"], "mycel");
+        assert_eq!(
+            claude_mcp["mcpServers"]["mycel"]["args"],
+            json!(["mcp-server"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&claude_mcp_path)).unwrap(),
+            claude_mcp_orig
+        );
+
+        // Verify opencode ~/.config/opencode/opencode.json preserves both existing provider & mcp
+        // AND keeps the true original backup in opencode.json.mycel.bak
+        let oc_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&opencode_path).unwrap()).unwrap();
+        assert_eq!(oc_json["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(
+            oc_json["provider"]["openai"]["options"]["apiKey"],
+            "{env:OPENAI_API_KEY}"
+        );
+        assert_eq!(
+            oc_json["provider"]["mycel"]["options"]["baseURL"],
+            "http://127.0.0.1:11435/v1"
+        );
+        assert_eq!(
+            oc_json["mcp"]["context7"]["url"],
+            "https://mcp.context7.com/mcp"
+        );
+        assert_eq!(oc_json["mcp"]["mycel"]["type"], "local");
+        assert_eq!(
+            oc_json["mcp"]["mycel"]["command"],
+            json!(["mycel", "mcp-server"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&opencode_path)).unwrap(),
+            opencode_orig
+        );
+
+        // 3. Re-run must be idempotent (AlreadyWired) and not overwrite backups
+        let mut in2 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out2 = Vec::new();
+        let second =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut in2, &mut out2).unwrap();
+        assert!(second
+            .entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::AlreadyWired)));
+        assert!(second
+            .mcp_entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::AlreadyWired)));
+
+        let summary = format_wire_report(&report);
+        assert!(summary.contains("[mcp] pi ->"));
+        assert!(summary.contains("[mcp] claude-code ->"));
+        assert!(summary.contains("[mcp] opencode ->"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

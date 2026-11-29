@@ -11,6 +11,7 @@ pub mod protocol;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -230,6 +231,206 @@ pub enum ProxyExecutionOutcome {
     },
 }
 
+/// Well-known discovery manifest describing a running Mycel instance.
+///
+/// Exposed at `GET /.well-known/mycel.json` (loopback-only, no auth required)
+/// and persisted atomically with `0600` permissions next to the IPC socket as
+/// `discovery.json`. Must NEVER contain raw secret tokens or API keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryManifest {
+    pub version: String,
+    pub pid: u32,
+    pub openai_base_url: Option<String>,
+    pub anthropic_base_url: Option<String>,
+    pub ipc_socket: String,
+    pub proxy_token_path: Option<String>,
+    pub mcp_command: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub models: Vec<String>,
+}
+
+/// Runtime metadata attached to [`ProxyServer`] for serving `/.well-known/mycel.json`.
+#[derive(Debug, Clone, Default)]
+pub struct DiscoveryContext {
+    pub ipc_socket: String,
+    pub proxy_token_path: Option<String>,
+    pub sandbox_backend: Option<String>,
+}
+
+/// Compute the `discovery.json` path next to an IPC Unix socket path.
+///
+/// For `/tmp/mycel-dev.sock` (`--dev` mode), returns `/tmp/mycel-discovery.json`
+/// so it remains namespaced in `/tmp`; for dedicated runtime directories such as
+/// `$XDG_RUNTIME_DIR/mycel/runtime.sock`, returns `$XDG_RUNTIME_DIR/mycel/discovery.json`.
+pub fn discovery_path_for_socket(socket_path: &str) -> PathBuf {
+    let p = Path::new(socket_path);
+    let parent = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if p.file_name().and_then(|n| n.to_str()) == Some("mycel-dev.sock") {
+        parent.join("mycel-discovery.json")
+    } else {
+        parent.join("discovery.json")
+    }
+}
+
+/// Return the default proxy token file path (`~/.config/mycel/proxy.token`).
+pub fn default_proxy_token_path() -> Option<String> {
+    dirs::home_dir().map(|h| {
+        h.join(".config/mycel/proxy.token")
+            .to_string_lossy()
+            .to_string()
+    })
+}
+
+/// Atomically write [`DiscoveryManifest`] JSON to `path` with `0600` Unix permissions.
+pub fn write_discovery_manifest_atomically(
+    path: &Path,
+    manifest: &DiscoveryManifest,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
+
+    let mut rendered = serde_json::to_string_pretty(manifest)?;
+    rendered.push('\n');
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("discovery.json");
+    let tmp_path = parent.join(format!(".{}.tmp.{}", file_name, uuid::Uuid::new_v4()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(rendered.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically write discovery manifest '{}'",
+                path.display()
+            )
+        });
+    }
+
+    Ok(())
+}
+
+/// Collect virtual model aliases and active local/cloud model IDs without secrets.
+pub async fn collect_discovery_models(ai_router: &crate::ai::AiRouter) -> Vec<String> {
+    let mut models = vec![
+        "auto".to_string(),
+        "mycel/auto".to_string(),
+        "mycel/local".to_string(),
+        "mycel/peer-local".to_string(),
+        "mycel/cheap".to_string(),
+        "mycel/frontier".to_string(),
+    ];
+
+    let local = ai_router.local_model().trim().to_string();
+    if !local.is_empty() && !models.iter().any(|existing| existing == &local) {
+        models.push(local);
+    }
+
+    if let Some((_provider, cloud_model)) = ai_router.active_cloud_selection().await {
+        let trimmed = cloud_model.trim().to_string();
+        if !trimmed.is_empty() && !models.iter().any(|existing| existing == &trimmed) {
+            models.push(trimmed);
+        }
+    }
+
+    models
+}
+
+/// Collect capability labels for a running Mycel instance without secrets.
+pub fn collect_discovery_capabilities(
+    proxy_enabled: bool,
+    ai_router: &crate::ai::AiRouter,
+    sandbox_backend: Option<&str>,
+) -> Vec<String> {
+    let mut caps = Vec::new();
+    if proxy_enabled {
+        caps.push("openai-chat".to_string());
+        caps.push("openai-responses".to_string());
+        caps.push("anthropic-messages".to_string());
+        caps.push("prometheus-metrics".to_string());
+    }
+    if ai_router.effective_dlp_config().enabled {
+        caps.push("dlp".to_string());
+    }
+    caps.push("spend-governance".to_string());
+    caps.push("mcp-memory".to_string());
+    caps.push("mcp-introspection".to_string());
+    if ai_router.is_local_available() {
+        caps.push("local-llm".to_string());
+    }
+    if ai_router.has_peer_local() {
+        caps.push("peer-local".to_string());
+    }
+    if let Some(backend) = sandbox_backend.filter(|b| !b.trim().is_empty()) {
+        caps.push(format!("sandbox:{backend}"));
+    } else {
+        caps.push("sandbox".to_string());
+    }
+    caps
+}
+
+/// Construct a secret-free [`DiscoveryManifest`] for the current daemon process.
+pub async fn build_discovery_manifest(
+    proxy_addr: Option<SocketAddr>,
+    ipc_socket: &str,
+    proxy_token_path: Option<String>,
+    sandbox_backend: Option<&str>,
+    ai_router: &crate::ai::AiRouter,
+) -> DiscoveryManifest {
+    let (openai_base_url, anthropic_base_url) = match proxy_addr {
+        Some(addr) => (
+            Some(format!("http://{addr}/v1")),
+            Some(format!("http://{addr}")),
+        ),
+        None => (None, None),
+    };
+    let capabilities =
+        collect_discovery_capabilities(proxy_addr.is_some(), ai_router, sandbox_backend);
+    let models = collect_discovery_models(ai_router).await;
+
+    DiscoveryManifest {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        pid: std::process::id(),
+        openai_base_url,
+        anthropic_base_url,
+        ipc_socket: ipc_socket.to_string(),
+        proxy_token_path,
+        mcp_command: vec!["mycel".to_string(), "mcp-server".to_string()],
+        capabilities,
+        models,
+    }
+}
+
 /// Pure-Rust HTTP/1.1 loopback proxy server.
 pub struct ProxyServer {
     listener: TcpListener,
@@ -237,6 +438,7 @@ pub struct ProxyServer {
     config: ProxyConfig,
     ai_router: crate::ai::AiRouter,
     audit_logger: Arc<AuditLogger>,
+    discovery_ctx: DiscoveryContext,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -270,6 +472,11 @@ impl ProxyServer {
             config,
             ai_router,
             audit_logger: Arc::new(AuditLogger::in_memory()),
+            discovery_ctx: DiscoveryContext {
+                ipc_socket: crate::config::default_ipc_path(),
+                proxy_token_path: default_proxy_token_path(),
+                sandbox_backend: None,
+            },
             shutdown_tx,
         })
     }
@@ -278,6 +485,24 @@ impl ProxyServer {
     pub fn with_audit_logger(mut self, audit_logger: Arc<AuditLogger>) -> Self {
         self.audit_logger = audit_logger;
         self
+    }
+
+    /// Attach runtime discovery metadata for `GET /.well-known/mycel.json`.
+    pub fn with_discovery_context(mut self, discovery_ctx: DiscoveryContext) -> Self {
+        self.discovery_ctx = discovery_ctx;
+        self
+    }
+
+    /// Build the current secret-free [`DiscoveryManifest`] for this proxy server.
+    pub async fn discovery_manifest(&self) -> DiscoveryManifest {
+        build_discovery_manifest(
+            Some(self.bound_addr),
+            &self.discovery_ctx.ipc_socket,
+            self.discovery_ctx.proxy_token_path.clone(),
+            self.discovery_ctx.sandbox_backend.as_deref(),
+            &self.ai_router,
+        )
+        .await
     }
 
     /// Return the actual bound socket address.
@@ -295,6 +520,8 @@ impl ProxyServer {
     pub async fn run(&self) -> Result<()> {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let config = Arc::new(self.config.clone());
+        let discovery_ctx = Arc::new(self.discovery_ctx.clone());
+        let bound_addr = self.bound_addr;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -313,8 +540,18 @@ impl ProxyServer {
                             let cfg = Arc::clone(&config);
                             let router = self.ai_router.clone();
                             let audit_logger = Arc::clone(&self.audit_logger);
+                            let disc_ctx = Arc::clone(&discovery_ctx);
                             tokio::spawn(async move {
-                                if let Err(err) = handle_connection(stream, &cfg, &router, &audit_logger).await {
+                                if let Err(err) = handle_connection(
+                                    stream,
+                                    bound_addr,
+                                    &cfg,
+                                    &router,
+                                    &audit_logger,
+                                    &disc_ctx,
+                                )
+                                .await
+                                {
                                     debug!(peer = %peer_addr, error = %err, "proxy connection ended with error");
                                 }
                             });
@@ -352,9 +589,11 @@ enum ReadRequestError {
 
 async fn handle_connection(
     mut stream: TcpStream,
+    bound_addr: SocketAddr,
     config: &ProxyConfig,
     ai_router: &crate::ai::AiRouter,
     audit_logger: &AuditLogger,
+    discovery_ctx: &DiscoveryContext,
 ) -> Result<()> {
     let max_body_bytes = config.effective_max_body_bytes();
     let req = match read_http_request(&mut stream, max_body_bytes).await {
@@ -411,6 +650,55 @@ async fn handle_connection(
         }
         Err(ReadRequestError::Io(err)) => return Err(err.into()),
     };
+
+    if req.path == "/.well-known/mycel.json" {
+        let is_loopback = stream
+            .peer_addr()
+            .map(|addr| addr.ip().is_loopback())
+            .unwrap_or(false);
+        if !is_loopback {
+            write_json_error(
+                &mut stream,
+                false,
+                403,
+                "permission_error",
+                "loopback_only",
+                "/.well-known/mycel.json is restricted to loopback clients",
+            )
+            .await?;
+            return Ok(());
+        }
+        if req.method != "GET" {
+            write_json_error(
+                &mut stream,
+                false,
+                405,
+                "invalid_request_error",
+                "method_not_allowed",
+                "Method not allowed for this endpoint",
+            )
+            .await?;
+            return Ok(());
+        }
+        let manifest = build_discovery_manifest(
+            Some(bound_addr),
+            &discovery_ctx.ipc_socket,
+            discovery_ctx.proxy_token_path.clone(),
+            discovery_ctx.sandbox_backend.as_deref(),
+            ai_router,
+        )
+        .await;
+        let body = serde_json::to_vec_pretty(&manifest)?;
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            &[("Content-Type", "application/json")],
+            &body,
+        )
+        .await?;
+        return Ok(());
+    }
 
     let is_anthropic = req.path == "/v1/messages";
     let Some(client) = authenticate_proxy_request(&req.headers, config) else {
@@ -2560,6 +2848,177 @@ hard_ceiling_daily_usd = 1.5
         server.shutdown();
         let _ = server_join.await;
         upstream_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_discovery_path_for_socket_and_atomic_0600_write() {
+        assert_eq!(
+            discovery_path_for_socket("/tmp/mycel-dev.sock"),
+            PathBuf::from("/tmp/mycel-discovery.json")
+        );
+        assert_eq!(
+            discovery_path_for_socket("/run/user/1000/mycel/runtime.sock"),
+            PathBuf::from("/run/user/1000/mycel/discovery.json")
+        );
+        assert_eq!(
+            discovery_path_for_socket("/run/mycel/runtime.sock"),
+            PathBuf::from("/run/mycel/discovery.json")
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("mycel-discovery-write-{}", uuid::Uuid::new_v4()));
+        let disc_path = dir.join("nested").join("discovery.json");
+
+        let manifest = DiscoveryManifest {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: 4242,
+            openai_base_url: Some("http://127.0.0.1:11435/v1".to_string()),
+            anthropic_base_url: Some("http://127.0.0.1:11435".to_string()),
+            ipc_socket: "/run/user/1000/mycel/runtime.sock".to_string(),
+            proxy_token_path: Some("/home/user/.config/mycel/proxy.token".to_string()),
+            mcp_command: vec!["mycel".to_string(), "mcp-server".to_string()],
+            capabilities: vec!["openai-chat".to_string(), "dlp".to_string()],
+            models: vec!["auto".to_string(), "mycel/local".to_string()],
+        };
+
+        write_discovery_manifest_atomically(&disc_path, &manifest).unwrap();
+        assert!(disc_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&disc_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "discovery.json must have 0600 permissions");
+        }
+
+        let raw = std::fs::read_to_string(&disc_path).unwrap();
+        let roundtrip: DiscoveryManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(roundtrip, manifest);
+
+        // Overwriting atomically replaces the file and preserves 0600 permissions.
+        let mut updated = manifest.clone();
+        updated.pid = 9999;
+        write_discovery_manifest_atomically(&disc_path, &updated).unwrap();
+        let raw2 = std::fs::read_to_string(&disc_path).unwrap();
+        let roundtrip2: DiscoveryManifest = serde_json::from_str(&raw2).unwrap();
+        assert_eq!(roundtrip2.pid, 9999);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_discovery_manifest_serialization_and_well_known_endpoint() {
+        let dir =
+            std::env::temp_dir().join(format!("mycel-well-known-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let global_secret = "mycel_local_super_secret_global_token_1234";
+        let client_secret = "mycel_local_super_secret_client_token_5678";
+        let upstream_secret = "sk-proj-UpstreamSecretKeyShouldNeverLeak9999";
+
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+            llama_cpp_url: "http://127.0.0.1:9".to_string(),
+            local_model: "qwen3:8b".to_string(),
+            ipc_socket_path: dir.join("runtime.sock").to_string_lossy().to_string(),
+            ..MycelConfig::default()
+        };
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                api_key: Some(upstream_secret.to_string()),
+                ..Default::default()
+            },
+        );
+        let router = crate::ai::AiRouter::cloud_only(&cfg).await.unwrap();
+
+        let proxy_cfg = ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            token: global_secret.to_string(),
+            clients: vec![ProxyClientConfig {
+                name: "pi".to_string(),
+                key: client_secret.to_string(),
+                ..Default::default()
+            }],
+            ..ProxyConfig::default()
+        };
+
+        let tok_path = dir.join("proxy.token").to_string_lossy().to_string();
+        let server = Arc::new(
+            ProxyServer::bind(proxy_cfg, router)
+                .await
+                .unwrap()
+                .with_discovery_context(DiscoveryContext {
+                    ipc_socket: cfg.ipc_socket_path.clone(),
+                    proxy_token_path: Some(tok_path.clone()),
+                    sandbox_backend: Some("bwrap".to_string()),
+                }),
+        );
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let server_join = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        // Unauthenticated GET /.well-known/mycel.json succeeds with 200 OK JSON.
+        let (status, headers, body) = send_raw_http_request(
+            addr,
+            "GET /.well-known/mycel.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "unexpected status {status}: {body}");
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "missing JSON content-type: {headers}"
+        );
+
+        for secret in [global_secret, client_secret, upstream_secret] {
+            assert!(
+                !body.contains(secret),
+                "raw secret '{secret}' leaked into /.well-known/mycel.json:\n{body}"
+            );
+        }
+
+        let manifest: DiscoveryManifest = serde_json::from_str(&body).unwrap();
+        assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(manifest.pid, std::process::id());
+        assert_eq!(
+            manifest.openai_base_url.as_deref(),
+            Some(format!("http://{addr}/v1").as_str())
+        );
+        assert_eq!(
+            manifest.anthropic_base_url.as_deref(),
+            Some(format!("http://{addr}").as_str())
+        );
+        assert_eq!(manifest.ipc_socket, cfg.ipc_socket_path);
+        assert_eq!(
+            manifest.proxy_token_path.as_deref(),
+            Some(tok_path.as_str())
+        );
+        assert_eq!(manifest.mcp_command, vec!["mycel", "mcp-server"]);
+        assert!(manifest.capabilities.contains(&"openai-chat".to_string()));
+        assert!(manifest.capabilities.contains(&"dlp".to_string()));
+        assert!(manifest.capabilities.contains(&"sandbox:bwrap".to_string()));
+        assert!(manifest.models.contains(&"auto".to_string()));
+        assert!(manifest.models.contains(&"mycel/local".to_string()));
+        assert!(manifest.models.contains(&"mycel/frontier".to_string()));
+        assert!(manifest.models.contains(&"qwen3:8b".to_string()));
+
+        // POST /.well-known/mycel.json is rejected with 405 Method Not Allowed.
+        let (post_status, _, _) = send_raw_http_request(
+            addr,
+            "POST /.well-known/mycel.json HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(post_status, 405);
+
+        server.shutdown();
+        let _ = server_join.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

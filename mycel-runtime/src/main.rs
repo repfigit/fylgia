@@ -182,11 +182,22 @@ async fn main() -> Result<()> {
 
     let ipc_server = ipc::IpcServer::new(&runtime).await?;
 
+    let sandbox_backend = executor::resolve_backend(runtime.config.sandbox.backend)
+        .as_str()
+        .to_string();
+    let proxy_token_path = proxy::default_proxy_token_path();
+
     let proxy_handle = if runtime.config.proxy.enabled {
+        let discovery_ctx = proxy::DiscoveryContext {
+            ipc_socket: runtime.config.ipc_socket_path.clone(),
+            proxy_token_path: proxy_token_path.clone(),
+            sandbox_backend: Some(sandbox_backend.clone()),
+        };
         let server = std::sync::Arc::new(
             proxy::ProxyServer::bind(runtime.config.proxy.clone(), runtime.ai_router.clone())
                 .await?
-                .with_audit_logger(std::sync::Arc::clone(&runtime.audit_logger)),
+                .with_audit_logger(std::sync::Arc::clone(&runtime.audit_logger))
+                .with_discovery_context(discovery_ctx),
         );
         let server_task = std::sync::Arc::clone(&server);
         let join = tokio::spawn(async move {
@@ -198,6 +209,23 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    let discovery_path = proxy::discovery_path_for_socket(&runtime.config.ipc_socket_path);
+    let discovery_manifest = match proxy_handle {
+        Some((ref server, _)) => server.discovery_manifest().await,
+        None => {
+            proxy::build_discovery_manifest(
+                None,
+                &runtime.config.ipc_socket_path,
+                proxy_token_path,
+                Some(&sandbox_backend),
+                &runtime.ai_router,
+            )
+            .await
+        }
+    };
+    proxy::write_discovery_manifest_atomically(&discovery_path, &discovery_manifest)?;
+    tracing::info!("Discovery manifest written to {}", discovery_path.display());
 
     if args.dev {
         // Only spawn interactive CLI if running with a tty and not in daemon mode
@@ -252,6 +280,11 @@ async fn main() -> Result<()> {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_join).await;
     }
 
+    if let Err(e) = std::fs::remove_file(&discovery_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!("Failed to remove {}: {}", discovery_path.display(), e);
+        }
+    }
     ipc_server.cleanup();
 
     Ok(())

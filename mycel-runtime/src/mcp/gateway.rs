@@ -1,30 +1,49 @@
 //! Governed local MCP JSON-RPC 2.0 stdio gateway backed by [`MemoryService`].
 //!
 //! Strictly explicit and tool-driven: exposes memory CRUD/search/stats tools
-//! over newline-delimited JSON-RPC (`initialize`, `notifications/initialized`,
+//! plus read-only runtime introspection tools (`mycel_status`,
+//! `mycel_spend_report`, `mycel_list_models`, `mycel_policy_info`) over
+//! newline-delimited JSON-RPC (`initialize`, `notifications/initialized`,
 //! `tools/list`, `tools/call`) without mutating or injecting into prompts.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::ai::providers::ProviderRegistry;
+use crate::config::MycelConfig;
+use crate::executor::resolve_backend;
+use crate::ipc::{IpcRequest, IpcResponse};
 use crate::mcp::protocol::{
     error_codes, CallToolParams, CallToolResult, InitializeParams, InitializeResult, JsonRpcError,
     JsonRpcResponse, ListToolsResult, McpTool, RequestId, ServerCapabilities, ServerInfo,
     ToolContent, ToolsCapability,
 };
 use crate::memory::{MemoryScope, MemoryService};
+use crate::proxy::{discovery_path_for_socket, DiscoveryManifest};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
+const IPC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Optional overrides for where [`McpGateway`] looks up runtime state when
+/// serving read-only `mycel_*` introspection tools.
+#[derive(Clone, Debug, Default)]
+pub struct McpIntrospectionConfig {
+    pub socket_path: Option<String>,
+    pub discovery_path: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+}
 
 #[derive(Debug, Deserialize)]
 struct IncomingJsonRpc {
@@ -35,11 +54,13 @@ struct IncomingJsonRpc {
     params: Option<Value>,
 }
 
-/// Local MCP JSON-RPC 2.0 gateway exposing explicit `MemoryService` tools.
+/// Local MCP JSON-RPC 2.0 gateway exposing explicit `MemoryService` and
+/// read-only Mycel introspection tools.
 #[derive(Clone)]
 pub struct McpGateway {
     memory: MemoryService,
     initialized: Arc<AtomicBool>,
+    introspection: McpIntrospectionConfig,
 }
 
 impl McpGateway {
@@ -48,7 +69,42 @@ impl McpGateway {
         Self {
             memory,
             initialized: Arc::new(AtomicBool::new(false)),
+            introspection: McpIntrospectionConfig::default(),
         }
+    }
+
+    /// Create a new [`McpGateway`] with explicit introspection path overrides.
+    #[allow(dead_code)]
+    pub fn with_introspection(
+        memory: MemoryService,
+        introspection: McpIntrospectionConfig,
+    ) -> Self {
+        Self {
+            memory,
+            initialized: Arc::new(AtomicBool::new(false)),
+            introspection,
+        }
+    }
+
+    /// Override the IPC socket path used by `mycel_*` introspection tools.
+    #[allow(dead_code)]
+    pub fn with_socket_path(mut self, socket_path: impl Into<String>) -> Self {
+        self.introspection.socket_path = Some(socket_path.into());
+        self
+    }
+
+    /// Override the `discovery.json` path read by `mycel_status`.
+    #[allow(dead_code)]
+    pub fn with_discovery_path(mut self, discovery_path: impl Into<PathBuf>) -> Self {
+        self.introspection.discovery_path = Some(discovery_path.into());
+        self
+    }
+
+    /// Override the `config.toml` path read by `mycel_list_models` / `mycel_policy_info`.
+    #[allow(dead_code)]
+    pub fn with_config_path(mut self, config_path: impl Into<PathBuf>) -> Self {
+        self.introspection.config_path = Some(config_path.into());
+        self
     }
 
     /// Whether `notifications/initialized` has been received.
@@ -201,7 +257,7 @@ impl McpGateway {
 
     fn handle_tools_list(&self, id: RequestId) -> JsonRpcResponse {
         let result = ListToolsResult {
-            tools: memory_tool_definitions(),
+            tools: all_tool_definitions(),
         };
         match serde_json::to_value(result) {
             Ok(val) => ok_response(id, val),
@@ -232,6 +288,10 @@ impl McpGateway {
             "memory_list" => self.tool_memory_list(&call.arguments).await,
             "memory_forget" => self.tool_memory_forget(&call.arguments).await,
             "memory_stats" => self.tool_memory_stats().await,
+            "mycel_status" => self.tool_mycel_status().await,
+            "mycel_spend_report" => self.tool_mycel_spend_report().await,
+            "mycel_list_models" => self.tool_mycel_list_models().await,
+            "mycel_policy_info" => self.tool_mycel_policy_info().await,
             unknown => {
                 return err_response(
                     id,
@@ -342,6 +402,419 @@ impl McpGateway {
     async fn tool_memory_stats(&self) -> std::result::Result<CallToolResult, ToolArgError> {
         let stats = self.memory.stats().await;
         json_text_result(&stats)
+    }
+
+    fn resolve_socket_path(&self) -> String {
+        if let Some(ref s) = self.introspection.socket_path {
+            return s.clone();
+        }
+        crate::cli::resolve_socket_path(None)
+    }
+
+    fn resolve_discovery_path(&self, socket_path: &str) -> PathBuf {
+        if let Some(ref p) = self.introspection.discovery_path {
+            return p.clone();
+        }
+        let primary = discovery_path_for_socket(socket_path);
+        if primary.exists() || self.introspection.socket_path.is_some() {
+            return primary;
+        }
+        for candidate in [
+            PathBuf::from("/tmp/mycel-discovery.json"),
+            discovery_path_for_socket(&crate::config::default_ipc_path()),
+            PathBuf::from("/run/mycel/discovery.json"),
+        ] {
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        primary
+    }
+
+    fn read_discovery_manifest(
+        &self,
+        discovery_path: &std::path::Path,
+    ) -> Option<DiscoveryManifest> {
+        let raw = std::fs::read_to_string(discovery_path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn load_effective_config(&self) -> std::result::Result<MycelConfig, String> {
+        if let Some(ref explicit) = self.introspection.config_path {
+            if explicit.exists() {
+                return MycelConfig::load(&explicit.to_string_lossy(), false)
+                    .map_err(|e| format!("failed to load config '{}': {e}", explicit.display()));
+            }
+            return Ok(MycelConfig::default());
+        }
+
+        if let Ok(env_path) = std::env::var("MYCEL_CONFIG") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
+                return MycelConfig::load(trimmed, false)
+                    .map_err(|e| format!("failed to load config '{trimmed}': {e}"));
+            }
+        }
+
+        if let Some(home) = dirs::home_dir() {
+            let user_cfg = home.join(".config/mycel/config.toml");
+            if user_cfg.exists() {
+                return MycelConfig::load(&user_cfg.to_string_lossy(), false)
+                    .map_err(|e| format!("failed to load config '{}': {e}", user_cfg.display()));
+            }
+        }
+
+        let sys_cfg = std::path::Path::new("/etc/mycel/config.toml");
+        if sys_cfg.exists() {
+            return MycelConfig::load("/etc/mycel/config.toml", false)
+                .map_err(|e| format!("failed to load config '/etc/mycel/config.toml': {e}"));
+        }
+
+        Ok(MycelConfig::default())
+    }
+
+    async fn query_daemon(
+        &self,
+        socket_path: &str,
+        request: &IpcRequest,
+    ) -> std::result::Result<IpcResponse, String> {
+        match tokio::time::timeout(
+            IPC_PROBE_TIMEOUT,
+            crate::cli::send_request(socket_path, request, None),
+        )
+        .await
+        {
+            Ok(Ok(IpcResponse::Error { message })) => Err(message),
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("IPC request timed out".to_string()),
+        }
+    }
+
+    async fn tool_mycel_status(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+        let socket_path = self.resolve_socket_path();
+        let discovery_path = self.resolve_discovery_path(&socket_path);
+        let manifest = self.read_discovery_manifest(&discovery_path);
+        let cfg = self.load_effective_config().unwrap_or_default();
+
+        let (running, live_version, sessions, llm_model, cloud_spend_usd, error) =
+            match self.query_daemon(&socket_path, &IpcRequest::Status).await {
+                Ok(IpcResponse::Status {
+                    version,
+                    sessions,
+                    llm_model,
+                    cloud_spend_usd,
+                    ..
+                }) => (
+                    true,
+                    Some(version),
+                    Some(sessions),
+                    Some(llm_model),
+                    Some(cloud_spend_usd),
+                    None,
+                ),
+                Ok(other) => (
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(format!("unexpected IPC status response: {other:?}")),
+                ),
+                Err(msg) => (false, None, None, None, None, Some(msg)),
+            };
+
+        let effective_version = live_version
+            .or_else(|| manifest.as_ref().map(|m| m.version.clone()))
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+
+        let fallback_capabilities = || {
+            let mut caps = Vec::new();
+            if cfg.proxy.enabled {
+                caps.push("openai-chat".to_string());
+                caps.push("openai-responses".to_string());
+                caps.push("anthropic-messages".to_string());
+                caps.push("prometheus-metrics".to_string());
+            }
+            if cfg.effective_dlp_config().enabled {
+                caps.push("dlp".to_string());
+            }
+            caps.push("spend-governance".to_string());
+            caps.push("mcp-memory".to_string());
+            caps.push("mcp-introspection".to_string());
+            caps.push(format!(
+                "sandbox:{}",
+                resolve_backend(cfg.sandbox.backend).as_str()
+            ));
+            caps
+        };
+
+        let payload = json!({
+            "running": running,
+            "status": if running { "running" } else { "daemon not running" },
+            "version": effective_version,
+            "pid": manifest.as_ref().map(|m| m.pid),
+            "ipc_socket": manifest
+                .as_ref()
+                .map(|m| m.ipc_socket.as_str())
+                .unwrap_or(socket_path.as_str()),
+            "discovery_path": discovery_path.to_string_lossy(),
+            "discovery_manifest_present": manifest.is_some(),
+            "endpoints": {
+                "openai_base_url": manifest.as_ref().and_then(|m| m.openai_base_url.clone()),
+                "anthropic_base_url": manifest.as_ref().and_then(|m| m.anthropic_base_url.clone()),
+                "proxy_token_path": manifest.as_ref().and_then(|m| m.proxy_token_path.clone()),
+                "mcp_command": manifest
+                    .as_ref()
+                    .map(|m| m.mcp_command.clone())
+                    .unwrap_or_else(|| vec!["mycel".to_string(), "mcp-server".to_string()]),
+            },
+            "capabilities": manifest
+                .as_ref()
+                .map(|m| m.capabilities.clone())
+                .unwrap_or_else(fallback_capabilities),
+            "models": manifest.as_ref().map(|m| m.models.clone()).unwrap_or_default(),
+            "sessions": sessions,
+            "llm_model": llm_model,
+            "cloud_spend_usd": cloud_spend_usd,
+            "error": error,
+        });
+        json_text_result(&payload)
+    }
+
+    async fn tool_mycel_spend_report(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+        let socket_path = self.resolve_socket_path();
+        match self
+            .query_daemon(&socket_path, &IpcRequest::SpendReport)
+            .await
+        {
+            Ok(IpcResponse::SpendReport {
+                report,
+                pending_approvals,
+            }) => {
+                let payload = json!({
+                    "daemon_running": true,
+                    "date": report.date,
+                    "month": report.month,
+                    "daily": {
+                        "spent_usd": report.spent_today_usd,
+                        "soft_target_usd": report.soft_target_daily_usd,
+                        "effective_target_usd": report.effective_target_daily_usd,
+                        "hard_ceiling_usd": report.hard_ceiling_daily_usd,
+                        "active_grants_usd": report.active_grants_usd,
+                        "in_flight_usd": report.in_flight_usd,
+                        "velocity_5m_usd": report.velocity_5m_usd,
+                        "budget_state": report.budget_state.as_str(),
+                        "consecutive_failures": report.consecutive_failures,
+                    },
+                    "monthly": {
+                        "spent_usd": report.spent_month_usd,
+                        "budget_usd": report.monthly_budget_usd,
+                    },
+                    "per_tier": report.tiers,
+                    "by_client": report.by_client,
+                    "estimated_frontier_baseline_usd": report.estimated_frontier_baseline_usd,
+                    "estimated_savings_usd": report.estimated_savings_usd,
+                    "pending_approvals": pending_approvals,
+                });
+                json_text_result(&payload)
+            }
+            Ok(other) => json_text_result(&json!({
+                "daemon_running": false,
+                "status": "daemon not running",
+                "ipc_socket": socket_path,
+                "message": format!("unexpected IPC spend report response: {other:?}"),
+            })),
+            Err(err_msg) => json_text_result(&json!({
+                "daemon_running": false,
+                "status": "daemon not running",
+                "ipc_socket": socket_path,
+                "message": err_msg,
+            })),
+        }
+    }
+
+    async fn tool_mycel_list_models(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+        let cfg = self
+            .load_effective_config()
+            .map_err(ToolArgError::Execution)?;
+        let socket_path = self.resolve_socket_path();
+
+        let live_local_model = match self.query_daemon(&socket_path, &IpcRequest::Status).await {
+            Ok(IpcResponse::Status { llm_model, .. }) => Some(llm_model),
+            _ => None,
+        };
+
+        let (daemon_running, active_provider, active_model, providers) = match self
+            .query_daemon(&socket_path, &IpcRequest::ListProviders)
+            .await
+        {
+            Ok(IpcResponse::Providers {
+                active_provider,
+                active_model,
+                providers,
+            }) => (true, active_provider, active_model, providers),
+            _ => {
+                let registry = ProviderRegistry::from_config(&cfg);
+                let active = registry.auto_select();
+                let (ap, am) = match active {
+                    Some((p, m)) => (Some(p), Some(m)),
+                    None => (
+                        (!cfg.cloud_provider.trim().is_empty()).then(|| cfg.cloud_provider.clone()),
+                        (!cfg.cloud_model.trim().is_empty()).then(|| cfg.cloud_model.clone()),
+                    ),
+                };
+                (false, ap, am, registry.list_summaries())
+            }
+        };
+
+        let effective_local_model = live_local_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.local_model.trim());
+
+        let virtual_aliases = vec![
+            json!({
+                "id": "auto",
+                "tier": "auto",
+                "description": "Automatic routing across local, peer-local, cheap, and frontier tiers"
+            }),
+            json!({
+                "id": "mycel/local",
+                "tier": "local",
+                "description": "Force local inference backend (Ollama / llama.cpp)"
+            }),
+            json!({
+                "id": "mycel/peer-local",
+                "tier": "peer_local",
+                "description": "Force trusted mesh peer-local inference endpoint"
+            }),
+            json!({
+                "id": "mycel/cheap",
+                "tier": "cheap",
+                "description": "Force cost-optimized cloud tier"
+            }),
+            json!({
+                "id": "mycel/frontier",
+                "tier": "frontier",
+                "description": "Force frontier cloud tier"
+            }),
+        ];
+
+        let mut models = vec![
+            "auto".to_string(),
+            "mycel/auto".to_string(),
+            "mycel/local".to_string(),
+            "mycel/peer-local".to_string(),
+            "mycel/cheap".to_string(),
+            "mycel/frontier".to_string(),
+        ];
+        if !effective_local_model.is_empty() && !models.iter().any(|m| m == effective_local_model) {
+            models.push(effective_local_model.to_string());
+        }
+        if let Some(ref cm) = active_model {
+            let trimmed = cm.trim();
+            if !trimmed.is_empty() && !models.iter().any(|m| m == trimmed) {
+                models.push(trimmed.to_string());
+            }
+        }
+
+        let payload = json!({
+            "daemon_running": daemon_running || live_local_model.is_some(),
+            "virtual_aliases": virtual_aliases,
+            "local": {
+                "enabled": cfg.ai.local_enabled,
+                "backend": cfg.local_backend.as_str(),
+                "model": effective_local_model,
+            },
+            "peer_local": {
+                "configured": cfg.router.effective_peer_local_url().is_some(),
+                "model": cfg.router.effective_peer_local_model(),
+                "allow_sensitive": cfg.router.allow_peer_local_for_sensitive,
+            },
+            "cloud": {
+                "enabled": cfg.ai.cloud_enabled || active_provider.is_some(),
+                "active_provider": active_provider,
+                "active_model": active_model,
+                "cheap_provider": (!cfg.router.cheap_provider.is_empty()).then_some(cfg.router.cheap_provider.as_str()),
+                "cheap_model": (!cfg.router.cheap_model.is_empty()).then_some(cfg.router.cheap_model.as_str()),
+                "frontier_provider": (!cfg.router.frontier_provider.is_empty()).then_some(cfg.router.frontier_provider.as_str()),
+                "frontier_model": (!cfg.router.frontier_model.is_empty()).then_some(cfg.router.frontier_model.as_str()),
+                "providers": providers,
+            },
+            "models": models,
+        });
+        json_text_result(&payload)
+    }
+
+    async fn tool_mycel_policy_info(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+        let cfg = self
+            .load_effective_config()
+            .map_err(ToolArgError::Execution)?;
+        let dlp = cfg.effective_dlp_config();
+        let resolved_sandbox = resolve_backend(cfg.sandbox.backend);
+
+        let socket_path = self.resolve_socket_path();
+        let live_spend = match self
+            .query_daemon(&socket_path, &IpcRequest::SpendReport)
+            .await
+        {
+            Ok(IpcResponse::SpendReport { report, .. }) => Some(report),
+            _ => None,
+        };
+
+        let payload = json!({
+            "read_only": true,
+            "dlp": {
+                "enabled": dlp.enabled,
+                "mode": dlp.action.as_str(),
+                "min_entropy": dlp.min_entropy,
+                "redact_emails": dlp.redact_emails,
+                "rehydrate_responses": dlp.rehydrate_responses,
+                "custom_patterns_count": dlp.custom_patterns.len(),
+            },
+            "spend_governance": {
+                "soft_target_daily_usd": live_spend
+                    .as_ref()
+                    .map(|r| r.soft_target_daily_usd)
+                    .unwrap_or(cfg.router.soft_target_daily_usd),
+                "effective_target_daily_usd": live_spend
+                    .as_ref()
+                    .map(|r| r.effective_target_daily_usd),
+                "hard_ceiling_daily_usd": live_spend
+                    .as_ref()
+                    .map(|r| r.hard_ceiling_daily_usd)
+                    .unwrap_or(cfg.router.cloud_budget_daily_usd),
+                "monthly_budget_usd": live_spend
+                    .as_ref()
+                    .map(|r| r.monthly_budget_usd)
+                    .unwrap_or(cfg.policy.monthly_budget_usd),
+                "max_single_call_usd": cfg.policy.max_single_call_usd,
+                "single_call_confirm_usd": cfg.router.single_call_confirm_usd,
+                "conserve_threshold_pct": cfg.router.conserve_threshold_pct,
+                "runaway_velocity_usd_5m": cfg.router.runaway_velocity_usd_5m,
+                "runaway_max_repeat_failures": cfg.router.runaway_max_repeat_failures,
+                "live_budget_state": live_spend
+                    .as_ref()
+                    .map(|r| r.budget_state.as_str()),
+                "spent_today_usd": live_spend.as_ref().map(|r| r.spent_today_usd),
+                "spent_month_usd": live_spend.as_ref().map(|r| r.spent_month_usd),
+            },
+            "sandbox": {
+                "mode": cfg.sandbox.mode.as_str(),
+                "configured_backend": cfg.sandbox.backend.as_str(),
+                "backend": resolved_sandbox.as_str(),
+                "allow_network": cfg.sandbox.allow_network,
+            },
+            "org_policy": {
+                "active_org_id": cfg.policy.active_org_id,
+                "allowed_providers": cfg.policy.allowed_providers,
+                "denied_models": cfg.policy.denied_models,
+                "denied_commands_count": cfg.policy.denied_commands.len(),
+            },
+        });
+        json_text_result(&payload)
     }
 }
 
@@ -628,6 +1101,55 @@ pub fn memory_tool_definitions() -> Vec<McpTool> {
     ]
 }
 
+/// Return the read-only Mycel introspection tool schemas exposed by [`McpGateway`].
+pub fn introspection_tool_definitions() -> Vec<McpTool> {
+    vec![
+        McpTool {
+            name: "mycel_status".to_string(),
+            description: "Read the Mycel discovery manifest and probe live daemon IPC status (version, running state, endpoints, capabilities). Read-only.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        McpTool {
+            name: "mycel_spend_report".to_string(),
+            description: "Query the running Mycel daemon's SpendReport over IPC (daily/monthly spend, ceilings, per-tier breakdown, pending approvals), or return daemon-not-running status if offline. Read-only.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        McpTool {
+            name: "mycel_list_models".to_string(),
+            description: "List Mycel virtual model aliases (auto, mycel/local, mycel/peer-local, mycel/cheap, mycel/frontier) and active local/cloud model info. Read-only.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        McpTool {
+            name: "mycel_policy_info".to_string(),
+            description: "Inspect active DLP mode, spend governance summary, and sandbox backend. Read-only.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+/// Return all MCP tool schemas (memory tools + read-only Mycel introspection tools).
+pub fn all_tool_definitions() -> Vec<McpTool> {
+    let mut tools = memory_tool_definitions();
+    tools.extend(introspection_tool_definitions());
+    tools
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,7 +1242,11 @@ mod tests {
                 "memory_get",
                 "memory_list",
                 "memory_forget",
-                "memory_stats"
+                "memory_stats",
+                "mycel_status",
+                "mycel_spend_report",
+                "mycel_list_models",
+                "mycel_policy_info"
             ]
         );
 
@@ -935,6 +1461,264 @@ mod tests {
         .unwrap();
         assert_eq!(tool_err.error.unwrap().code, error_codes::INVALID_PARAMS);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn call_tool_json(gateway: &McpGateway, id: u64, name: &str) -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": {}
+            }
+        });
+        let line = gateway.handle_line(&req.to_string()).await.unwrap();
+        let resp: JsonRpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(
+            resp.error.is_none(),
+            "unexpected RPC error: {:?}",
+            resp.error
+        );
+        let res: CallToolResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+        assert!(
+            !res.is_error,
+            "tool {name} returned is_error=true: {:?}",
+            res.content
+        );
+        let ToolContent::Text { text } = &res.content[0] else {
+            panic!("expected text tool content");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_mcp_gateway_introspection_tools_offline_and_manifest() {
+        let (dir, store_path) = temp_store("introspect-offline");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+local_backend = "ollama"
+local_model = "qwen3:8b"
+cloud_provider = "openai"
+cloud_model = "gpt-4o-mini"
+
+[router]
+soft_target_daily_usd = 7.50
+cloud_budget_daily_usd = 25.00
+
+[dlp]
+enabled = true
+action = "block"
+
+[sandbox]
+mode = "bwrap"
+backend = "bwrap"
+"#,
+        )
+        .unwrap();
+
+        let sock_path = dir.join("runtime.sock");
+        let disc_path = dir.join("discovery.json");
+        let manifest = DiscoveryManifest {
+            version: "0.9.9-test".to_string(),
+            pid: 55123,
+            openai_base_url: Some("http://127.0.0.1:11435/v1".to_string()),
+            anthropic_base_url: Some("http://127.0.0.1:11435".to_string()),
+            ipc_socket: sock_path.to_string_lossy().to_string(),
+            proxy_token_path: Some("/home/user/.config/mycel/proxy.token".to_string()),
+            mcp_command: vec!["mycel".to_string(), "mcp-server".to_string()],
+            capabilities: vec!["openai-chat".to_string(), "dlp".to_string()],
+            models: vec!["auto".to_string(), "mycel/local".to_string()],
+        };
+        crate::proxy::write_discovery_manifest_atomically(&disc_path, &manifest).unwrap();
+
+        let memory = MemoryService::open(&store_path).await.unwrap();
+        let gateway = McpGateway::new(memory)
+            .with_socket_path(sock_path.to_string_lossy().to_string())
+            .with_discovery_path(&disc_path)
+            .with_config_path(&cfg_path);
+
+        // 1. tools/list includes all 4 mycel_* tools and zero mutation tools
+        let list_resp: JsonRpcResponse = serde_json::from_str(
+            &gateway
+                .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let tools_res: ListToolsResult = serde_json::from_value(list_resp.result.unwrap()).unwrap();
+        let names: Vec<&str> = tools_res.tools.iter().map(|t| t.name.as_str()).collect();
+        for expected in [
+            "mycel_status",
+            "mycel_spend_report",
+            "mycel_list_models",
+            "mycel_policy_info",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+
+        // 2. mycel_status reads manifest and reports offline daemon cleanly
+        let status = call_tool_json(&gateway, 2, "mycel_status").await;
+        assert_eq!(status["running"], false);
+        assert_eq!(status["status"], "daemon not running");
+        assert_eq!(status["version"], "0.9.9-test");
+        assert_eq!(status["pid"], 55123);
+        assert_eq!(status["discovery_manifest_present"], true);
+        assert_eq!(
+            status["endpoints"]["openai_base_url"],
+            "http://127.0.0.1:11435/v1"
+        );
+        assert_eq!(
+            status["endpoints"]["anthropic_base_url"],
+            "http://127.0.0.1:11435"
+        );
+        assert_eq!(status["capabilities"][0], "openai-chat");
+
+        // 3. mycel_spend_report returns clean "daemon not running" status when offline
+        let spend = call_tool_json(&gateway, 3, "mycel_spend_report").await;
+        assert_eq!(spend["daemon_running"], false);
+        assert_eq!(spend["status"], "daemon not running");
+
+        // 4. mycel_list_models returns the 5 virtual aliases + active local/cloud model info
+        let models = call_tool_json(&gateway, 4, "mycel_list_models").await;
+        let alias_ids: Vec<&str> = models["virtual_aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert_eq!(
+            alias_ids,
+            vec![
+                "auto",
+                "mycel/local",
+                "mycel/peer-local",
+                "mycel/cheap",
+                "mycel/frontier"
+            ]
+        );
+        assert_eq!(models["local"]["backend"], "ollama");
+        assert_eq!(models["local"]["model"], "qwen3:8b");
+        assert_eq!(models["cloud"]["active_provider"], "openai");
+        assert_eq!(models["cloud"]["active_model"], "gpt-4o-mini");
+
+        // 5. mycel_policy_info returns DLP mode, spend governance summary, and sandbox backend
+        let policy = call_tool_json(&gateway, 5, "mycel_policy_info").await;
+        assert_eq!(policy["read_only"], true);
+        assert_eq!(policy["dlp"]["enabled"], true);
+        assert_eq!(policy["dlp"]["mode"], "block");
+        assert_eq!(policy["spend_governance"]["soft_target_daily_usd"], 7.50);
+        assert_eq!(policy["spend_governance"]["hard_ceiling_daily_usd"], 25.00);
+        assert_eq!(policy["sandbox"]["mode"], "bwrap");
+        assert_eq!(policy["sandbox"]["backend"], "bwrap");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_gateway_introspection_tools_with_live_ipc_daemon() {
+        let (dir, store_path) = temp_store("introspect-live");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("runtime.sock");
+
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+            llama_cpp_url: "http://127.0.0.1:9".to_string(),
+            local_model: "qwen3:14b".to_string(),
+            ipc_socket_path: sock_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        cfg.mcp.enabled = false;
+        cfg.sandbox.mode = crate::config::SandboxMode::Host;
+        cfg.router.soft_target_daily_usd = 12.0;
+        cfg.router.cloud_budget_daily_usd = 40.0;
+
+        let context_manager = crate::context::ContextManager::new(&cfg).await.unwrap();
+        let ai_router = crate::ai::AiRouter::cloud_only(&cfg).await.unwrap();
+        let executor = crate::executor::CodeExecutor::new(&cfg).unwrap();
+        let policy_evaluator = crate::policy::PolicyEvaluator::with_defaults();
+        let confirmations = crate::policy::ConfirmationStore::new();
+        let ui_factory = crate::ui::UiFactory::new(&cfg).unwrap();
+        let (event_bus, _) = tokio::sync::broadcast::channel(16);
+        let mcp_manager = crate::mcp::McpManager::new(&cfg.mcp, ".", event_bus.clone())
+            .await
+            .unwrap();
+        let sync_service = crate::sync::SyncService::new(&cfg, None, event_bus.clone())
+            .await
+            .unwrap();
+        let selfdev =
+            crate::selfdev::SelfDevService::new(cfg.selfdev.clone(), dir.join("selfdev.json"))
+                .await;
+        let command_registry =
+            crate::commands::CommandRegistry::load(dir.join("commands.json")).await;
+        let audit_logger = Arc::new(crate::audit::AuditLogger::in_memory());
+        #[cfg(feature = "collective")]
+        let collective_service = crate::collective::CollectiveService::new(&cfg, false)
+            .await
+            .unwrap();
+
+        let runtime = crate::MycelRuntime {
+            config: cfg.clone(),
+            context_manager,
+            ai_router,
+            executor,
+            policy_evaluator,
+            confirmations,
+            ui_factory,
+            sync_service,
+            mcp_manager,
+            selfdev,
+            command_registry,
+            audit_logger,
+            #[cfg(feature = "collective")]
+            collective_service,
+            event_bus,
+        };
+
+        let ipc_server = Arc::new(crate::ipc::IpcServer::new(&runtime).await.unwrap());
+        let ipc_task = {
+            let s = Arc::clone(&ipc_server);
+            tokio::spawn(async move {
+                let _ = s.run().await;
+            })
+        };
+        tokio::task::yield_now().await;
+
+        let disc_path = crate::proxy::discovery_path_for_socket(&cfg.ipc_socket_path);
+        let manifest = crate::proxy::build_discovery_manifest(
+            None,
+            &cfg.ipc_socket_path,
+            None,
+            Some("bwrap"),
+            &runtime.ai_router,
+        )
+        .await;
+        crate::proxy::write_discovery_manifest_atomically(&disc_path, &manifest).unwrap();
+
+        let memory = MemoryService::open(&store_path).await.unwrap();
+        let gateway = McpGateway::new(memory)
+            .with_socket_path(&cfg.ipc_socket_path)
+            .with_discovery_path(&disc_path);
+
+        let status = call_tool_json(&gateway, 1, "mycel_status").await;
+        assert_eq!(status["running"], true);
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["llm_model"], "qwen3:14b");
+
+        let spend = call_tool_json(&gateway, 2, "mycel_spend_report").await;
+        assert_eq!(spend["daemon_running"], true);
+        assert_eq!(spend["daily"]["soft_target_usd"], 12.0);
+        assert_eq!(spend["daily"]["hard_ceiling_usd"], 40.0);
+        assert_eq!(spend["daily"]["budget_state"], "normal");
+
+        ipc_task.abort();
+        drop(ipc_server);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
