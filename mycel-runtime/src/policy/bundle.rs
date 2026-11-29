@@ -165,11 +165,11 @@ pub fn decode_hex(hex_str: &str) -> Result<Vec<u8>> {
     }
     let bytes = trimmed.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let hi = hex_nibble(chunk[0])
-            .ok_or_else(|| anyhow!("invalid hex character '{}'", chunk[0] as char))?;
-        let lo = hex_nibble(chunk[1])
-            .ok_or_else(|| anyhow!("invalid hex character '{}'", chunk[1] as char))?;
+    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
+        let hi =
+            hex_nibble(hi_b).ok_or_else(|| anyhow!("invalid hex character '{}'", hi_b as char))?;
+        let lo =
+            hex_nibble(lo_b).ok_or_else(|| anyhow!("invalid hex character '{}'", lo_b as char))?;
         out.push((hi << 4) | lo);
     }
     Ok(out)
