@@ -1825,7 +1825,7 @@ Reply (1-2 sentences max):"#,
 
         let requested = req.requested_model.trim();
         let (requested_tier, explicit_spec) = match requested {
-            "" | "mycel/auto" => (None, None),
+            "" | "auto" | "mycel/auto" => (None, None),
             "mycel/local" => (Some(ModelTier::Local), None),
             "mycel/peer-local" | "mycel/peer_local" => (Some(ModelTier::PeerLocal), None),
             "mycel/cheap" => (Some(ModelTier::Cheap), None),
