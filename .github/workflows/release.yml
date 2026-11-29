@@ -12,17 +12,18 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # Windows (x86_64-pc-windows-msvc) is explicitly deferred until `nix` is cfg(unix)-gated.
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact_name: mycel-runtime
-            asset_name: mycel-runtime-linux-x86_64
-          - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            artifact_name: mycel-runtime
-            asset_name: mycel-runtime-linux-x86_64-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
 
     steps:
       - uses: actions/checkout@v4
@@ -33,18 +34,32 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get install -y musl-tools
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
 
-      - name: Build release binary
+      - name: Build release binaries
         working-directory: mycel-runtime
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }} --bin mycel --bin mycel-runtime
+
+      - name: Package release tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="mycel-${TAG}-${TARGET}.tar.gz"
+          STAGE="dist/${TARGET}"
+          mkdir -p "${STAGE}" dist
+          cp "mycel-runtime/target/${TARGET}/release/mycel" "${STAGE}/mycel"
+          cp "mycel-runtime/target/${TARGET}/release/mycel-runtime" "${STAGE}/mycel-runtime"
+          chmod +x "${STAGE}/mycel" "${STAGE}/mycel-runtime"
+          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" mycel mycel-runtime
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_name }}
-          path: mycel-runtime/target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
+          name: mycel-${{ matrix.target }}
+          path: dist/mycel-*.tar.gz
 
   release:
     name: Create Release
@@ -60,14 +75,18 @@ jobs:
         with:
           path: artifacts
 
-      - name: Prepare release assets
+      - name: Prepare release assets and SHA-256 checksums
         run: |
+          set -euo pipefail
           mkdir -p release
-          for dir in artifacts/*/; do
-            name=$(basename "$dir")
-            cp "$dir"/* "release/$name"
-            chmod +x "release/$name"
-          done
+          find artifacts -type f -name '*.tar.gz' -exec cp {} release/ \;
+          (
+            cd release
+            for f in *.tar.gz; do
+              sha256sum "$f" > "${f}.sha256"
+            done
+            sha256sum *.tar.gz > SHA256SUMS.txt
+          )
           ls -la release/
 
       - name: Create Release
