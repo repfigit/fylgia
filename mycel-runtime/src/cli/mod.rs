@@ -1736,7 +1736,7 @@ fn save_env_key_0600(path: &Path, env_var: &str, value: &str) -> Result<()> {
     });
 
     let quoted = format!("'{}'", value.replace('\'', "'\"'\"'"));
-    lines.push(format!("export {env_var}={quoted}"));
+    lines.push(format!("{env_var}={quoted}"));
     let mut content = lines.join("\n");
     content.push('\n');
     write_secret_file_0600(path, &content)
@@ -4060,7 +4060,7 @@ mod tests {
             .any(|p| p.id == "anthropic"));
 
         let env_contents = std::fs::read_to_string(&paths.env_file_path).unwrap();
-        assert!(env_contents.contains("export ANTHROPIC_API_KEY='sk-ant-interactive-secret'"));
+        assert!(env_contents.contains("ANTHROPIC_API_KEY='sk-ant-interactive-secret'"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -184,7 +184,7 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
          NoNewPrivileges=yes\n\
          PrivateTmp=yes\n\
          ProtectSystem=strict\n\
-         ReadWritePaths=%h/.local/share/mycel %h/.cache/mycel %t/mycel\n\
+         ReadWritePaths=-%h/.local/share/mycel -%h/.cache/mycel -%t/mycel\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
