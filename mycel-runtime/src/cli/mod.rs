@@ -5,6 +5,8 @@
 //! is an explicit alias for starting the daemon. Client subcommands talk to
 //! a running daemon over its Unix domain socket using token authentication.
 
+pub mod wire;
+
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::collections::HashMap;
@@ -148,6 +150,8 @@ pub enum Command {
     },
     /// Zero-config onboarding: detect API keys and generate ~/.config/mycel/config.toml
     Up(UpArgs),
+    /// Survey installed AI coding harnesses and wire them to Mycel's loopback proxy
+    Wire(wire::WireArgs),
     /// Print loopback OpenAI-compatible proxy setup snippet for an agent harness
     Init {
         /// Target agent harness
@@ -420,7 +424,7 @@ pub enum CollectiveCommand {
     },
 }
 
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Harness {
     #[value(name = "claude-code")]
     ClaudeCode,
@@ -686,6 +690,7 @@ pub async fn send_request(
 pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<()> {
     match command {
         Command::Up(args) => return cmd_up(args).await,
+        Command::Wire(args) => return wire::cmd_wire(args),
         Command::Init { harness } => {
             print!("{}", render_init_snippet(*harness));
             return Ok(());
@@ -701,6 +706,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
     match command {
         Command::Serve(_)
         | Command::Up(_)
+        | Command::Wire(_)
         | Command::Init { .. }
         | Command::Memory(_)
         | Command::McpServer(_)
@@ -1618,7 +1624,7 @@ pub fn generate_local_proxy_token() -> String {
     format!("mycel_local_{hex}")
 }
 
-fn write_secret_file_0600(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_secret_file_0600(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
@@ -2480,30 +2486,14 @@ pub fn format_up_report(report: &UpReport) -> String {
             render_up_harness_snippet(harness, report.port, &report.proxy_token)
         );
     } else {
-        let token_quoted = format!("'{}'", report.proxy_token.replace('\'', "'\"'\"'"));
-        let port = report.port;
+        let port_flag = if report.port == 11435 {
+            String::new()
+        } else {
+            format!(" --port {}", report.port)
+        };
         let _ = writeln!(
             out,
-            "Ready-to-copy harness exports (MYCEL_PROXY_API_KEY wired):"
-        );
-        let _ = writeln!(out, "  export MYCEL_PROXY_API_KEY={token_quoted}");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  # claude-code:");
-        let _ = writeln!(out, "  export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}");
-        let _ = writeln!(out, "  export ANTHROPIC_API_KEY=\"$MYCEL_PROXY_API_KEY\"");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  # codex:");
-        let _ = writeln!(out, "  export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1");
-        let _ = writeln!(out, "  export OPENAI_API_KEY=\"$MYCEL_PROXY_API_KEY\"");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  # opencode / pi:");
-        let _ = writeln!(
-            out,
-            "  mycel init --harness opencode   # ~/.config/opencode/opencode.json (http://127.0.0.1:{port}/v1)"
-        );
-        let _ = writeln!(
-            out,
-            "  mycel init --harness pi         # ~/.pi/agent/models.json (http://127.0.0.1:{port}/v1)"
+            "Next: run `mycel wire{port_flag}` to auto-configure installed coding harnesses."
         );
     }
 
@@ -3608,11 +3598,8 @@ mod tests {
         assert!(!dry_text.contains("venice-secret"));
         assert!(!dry_text.contains("sk-ant-secret"));
         assert!(dry_text.contains("mycel serve --daemon"));
-        assert!(dry_text.contains("export MYCEL_PROXY_API_KEY="));
-        assert!(dry_text.contains("claude-code"));
-        assert!(dry_text.contains("codex"));
-        assert!(dry_text.contains("opencode"));
-        assert!(dry_text.contains("pi"));
+        assert!(dry_text.contains("mycel wire"));
+        assert!(!dry_text.contains("Ready-to-copy harness exports"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

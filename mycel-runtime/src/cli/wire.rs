@@ -1,0 +1,1623 @@
+//! `mycel wire` — Auto-survey installed AI coding harnesses and wire them to Mycel's loopback proxy.
+
+use std::collections::HashSet;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::Args;
+use serde_json::{json, Map, Value};
+
+use super::{prompt_yes_no, write_secret_file_0600, Harness};
+
+/// Harnesses automatically surveyed when `--only` is not specified.
+const SURVEY_HARNESSES: [Harness; 6] = [
+    Harness::Pi,
+    Harness::ClaudeCode,
+    Harness::Opencode,
+    Harness::Codex,
+    Harness::Hermes,
+    Harness::Goose,
+];
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct WireArgs {
+    /// Preview detected harnesses and config changes without writing files
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Wire all detected harnesses without prompting
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
+    /// Loopback proxy listen port [default: 11435]
+    #[arg(long, default_value_t = 11435)]
+    pub port: u16,
+
+    /// Limit wiring to specific harness(es) (comma-separated or repeated)
+    #[arg(long, value_enum, value_delimiter = ',', num_args = 1..)]
+    pub only: Vec<Harness>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedHarness {
+    pub harness: Harness,
+    pub binary_found: bool,
+    pub config_dir_exists: bool,
+    pub target_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyTokenSource {
+    Env,
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireOutcome {
+    Created,
+    Updated { backup_path: PathBuf },
+    AlreadyWired,
+    DryRunCreate,
+    DryRunUpdate { backup_path: PathBuf },
+    ManualSnippet { snippet: String },
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireEntry {
+    pub harness: Harness,
+    pub target_path: PathBuf,
+    pub outcome: WireOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireReport {
+    pub port: u16,
+    pub dry_run: bool,
+    pub aborted: bool,
+    pub entries: Vec<WireEntry>,
+}
+
+struct HarnessSpec {
+    binary_name: Option<&'static str>,
+    config_dir: Option<PathBuf>,
+    target_path: PathBuf,
+}
+
+fn harness_spec(harness: Harness, home_dir: &Path) -> HarnessSpec {
+    match harness {
+        Harness::Pi => HarnessSpec {
+            binary_name: Some("pi"),
+            config_dir: Some(home_dir.join(".pi/agent")),
+            target_path: home_dir.join(".pi/agent/models.json"),
+        },
+        Harness::ClaudeCode => HarnessSpec {
+            binary_name: Some("claude"),
+            config_dir: Some(home_dir.join(".claude")),
+            target_path: home_dir.join(".claude/settings.json"),
+        },
+        Harness::Opencode => HarnessSpec {
+            binary_name: Some("opencode"),
+            config_dir: Some(home_dir.join(".config/opencode")),
+            target_path: home_dir.join(".config/opencode/opencode.json"),
+        },
+        Harness::Codex => HarnessSpec {
+            binary_name: Some("codex"),
+            config_dir: Some(home_dir.join(".codex")),
+            target_path: home_dir.join(".codex/config.toml"),
+        },
+        Harness::Hermes => HarnessSpec {
+            binary_name: Some("hermes"),
+            config_dir: Some(home_dir.join(".hermes")),
+            target_path: home_dir.join(".hermes/config.yaml"),
+        },
+        Harness::Goose => HarnessSpec {
+            binary_name: Some("goose"),
+            config_dir: Some(home_dir.join(".config/goose")),
+            target_path: home_dir.join(".config/goose/config.yaml"),
+        },
+        Harness::Openclaw => HarnessSpec {
+            binary_name: Some("openclaw"),
+            config_dir: Some(home_dir.join(".openclaw")),
+            target_path: home_dir.join(".openclaw/openclaw.json"),
+        },
+        Harness::Cline => HarnessSpec {
+            binary_name: None,
+            config_dir: None,
+            target_path: PathBuf::from("VS Code Cline Provider Settings"),
+        },
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_binary_in_path(bin: &str, path_env: Option<&str>) -> bool {
+    let Some(raw_path) = path_env else {
+        return false;
+    };
+    for dir in std::env::split_paths(raw_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(bin);
+        if is_executable_file(&candidate) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{bin}.{ext}"));
+                if is_executable_file(&with_ext) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Survey `home_dir` and `path_env` for installed AI coding harnesses.
+pub fn detect_installed_harnesses(home_dir: &Path, path_env: Option<&str>) -> Vec<DetectedHarness> {
+    SURVEY_HARNESSES
+        .iter()
+        .filter_map(|&harness| {
+            let spec = harness_spec(harness, home_dir);
+            let binary_found = spec
+                .binary_name
+                .is_some_and(|bin| find_binary_in_path(bin, path_env));
+            let config_dir_exists = spec.config_dir.as_ref().is_some_and(|dir| dir.is_dir());
+            if binary_found || config_dir_exists {
+                Some(DetectedHarness {
+                    harness,
+                    binary_found,
+                    config_dir_exists,
+                    target_path: spec.target_path,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Resolve proxy token from `MYCEL_PROXY_API_KEY` or `<home>/.config/mycel/proxy.token`.
+pub fn resolve_proxy_token_for_wire<F>(
+    home_dir: &Path,
+    env: &F,
+) -> Result<(String, ProxyTokenSource)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(tok) = env("MYCEL_PROXY_API_KEY")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok((tok, ProxyTokenSource::Env));
+    }
+
+    let token_path = home_dir.join(".config/mycel/proxy.token");
+    if token_path.exists() {
+        let raw = std::fs::read_to_string(&token_path)
+            .with_context(|| format!("failed to read '{}'", token_path.display()))?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_string(), ProxyTokenSource::File(token_path)));
+        }
+    }
+
+    bail!(
+        "No Mycel proxy token found (checked MYCEL_PROXY_API_KEY and {}). Run `mycel up` first to initialize Mycel and generate a proxy token.",
+        token_path.display()
+    );
+}
+
+fn backup_path_for(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".mycel.bak");
+    PathBuf::from(os)
+}
+
+fn write_config_file(path: &Path, content: &str, contains_secret: bool) -> Result<()> {
+    if contains_secret {
+        return write_secret_file_0600(path, content);
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
+    }
+    std::fs::write(path, content).with_context(|| format!("failed to write '{}'", path.display()))
+}
+
+enum PlannedWrite {
+    Unchanged,
+    Write {
+        content: String,
+        contains_secret: bool,
+    },
+    ManualSnippet(String),
+}
+
+fn parse_existing_json_object(existing: Option<&str>, path: &Path) -> Result<Map<String, Value>> {
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(Map::new()),
+        Some(raw) => {
+            let val: Value = serde_json::from_str(raw)
+                .with_context(|| format!("invalid JSON in '{}'", path.display()))?;
+            match val {
+                Value::Object(map) => Ok(map),
+                _ => bail!("expected top-level JSON object in '{}'", path.display()),
+            }
+        }
+    }
+}
+
+fn ensure_nested_object<'a>(
+    parent: &'a mut Map<String, Value>,
+    key: &str,
+    path: &Path,
+) -> Result<&'a mut Map<String, Value>> {
+    if !parent.contains_key(key) || parent.get(key).is_some_and(Value::is_null) {
+        parent.insert(key.to_string(), Value::Object(Map::new()));
+    }
+    match parent.get_mut(key) {
+        Some(Value::Object(map)) => Ok(map),
+        _ => bail!(
+            "expected '{}' in '{}' to be a JSON object",
+            key,
+            path.display()
+        ),
+    }
+}
+
+fn plan_pi_json(
+    existing: Option<&str>,
+    path: &Path,
+    port: u16,
+    proxy_token: &str,
+) -> Result<PlannedWrite> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let providers = ensure_nested_object(&mut root, "providers", path)?;
+
+    let desired_mycel = json!({
+        "name": "Mycel Sidecar",
+        "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+        "api": "openai-completions",
+        "apiKey": proxy_token,
+        "models": [
+            {
+                "id": "auto",
+                "name": "Mycel Auto Router",
+                "reasoning": false,
+                "input": ["text"],
+                "contextWindow": 200000,
+                "maxTokens": 8192
+            }
+        ]
+    });
+
+    if providers.get("mycel") == Some(&desired_mycel) {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    providers.insert("mycel".to_string(), desired_mycel);
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
+    rendered.push('\n');
+    Ok(PlannedWrite::Write {
+        content: rendered,
+        contains_secret: true,
+    })
+}
+
+fn plan_claude_code_json(
+    existing: Option<&str>,
+    path: &Path,
+    port: u16,
+    proxy_token: &str,
+) -> Result<PlannedWrite> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let env_obj = ensure_nested_object(&mut root, "env", path)?;
+
+    let desired_url = format!("http://127.0.0.1:{port}");
+    let url_matches =
+        env_obj.get("ANTHROPIC_BASE_URL").and_then(Value::as_str) == Some(&desired_url);
+    let key_matches = env_obj.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(proxy_token);
+
+    if url_matches && key_matches {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    env_obj.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(desired_url));
+    env_obj.insert(
+        "ANTHROPIC_API_KEY".to_string(),
+        Value::String(proxy_token.to_string()),
+    );
+
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
+    rendered.push('\n');
+    Ok(PlannedWrite::Write {
+        content: rendered,
+        contains_secret: true,
+    })
+}
+
+fn plan_opencode_json(
+    existing: Option<&str>,
+    path: &Path,
+    port: u16,
+    proxy_token: &str,
+) -> Result<PlannedWrite> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let provider = ensure_nested_object(&mut root, "provider", path)?;
+    let mycel = ensure_nested_object(provider, "mycel", path)?;
+
+    let desired_url = format!("http://127.0.0.1:{port}/v1");
+    let desired_npm = "@ai-sdk/openai-compatible";
+    let desired_auto_model = json!({ "name": "Mycel Auto Router" });
+
+    let npm_matches = mycel.get("npm").and_then(Value::as_str) == Some(desired_npm);
+    let options_matches = mycel
+        .get("options")
+        .and_then(Value::as_object)
+        .is_some_and(|opts| {
+            opts.get("baseURL").and_then(Value::as_str) == Some(&desired_url)
+                && opts.get("apiKey").and_then(Value::as_str) == Some(proxy_token)
+        });
+    let models_matches = mycel
+        .get("models")
+        .and_then(Value::as_object)
+        .is_some_and(|models| models.get("auto") == Some(&desired_auto_model));
+
+    if npm_matches && options_matches && models_matches {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    mycel.insert("npm".to_string(), Value::String(desired_npm.to_string()));
+    mycel
+        .entry("name".to_string())
+        .or_insert_with(|| Value::String("Mycel Sidecar".to_string()));
+
+    let options = ensure_nested_object(mycel, "options", path)?;
+    options.insert("baseURL".to_string(), Value::String(desired_url));
+    options.insert("apiKey".to_string(), Value::String(proxy_token.to_string()));
+
+    let models = ensure_nested_object(mycel, "models", path)?;
+    models.insert("auto".to_string(), desired_auto_model);
+
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
+    rendered.push('\n');
+    Ok(PlannedWrite::Write {
+        content: rendered,
+        contains_secret: true,
+    })
+}
+
+fn plan_openclaw_json(
+    existing: Option<&str>,
+    path: &Path,
+    port: u16,
+    proxy_token: &str,
+) -> Result<PlannedWrite> {
+    let mut root = parse_existing_json_object(existing, path)?;
+    let models = ensure_nested_object(&mut root, "models", path)?;
+    let providers = ensure_nested_object(models, "providers", path)?;
+
+    let desired_mycel = json!({
+        "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+        "apiKey": proxy_token,
+        "api": "openai-completions"
+    });
+
+    if providers.get("mycel") == Some(&desired_mycel) {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    providers.insert("mycel".to_string(), desired_mycel);
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root))?;
+    rendered.push('\n');
+    Ok(PlannedWrite::Write {
+        content: rendered,
+        contains_secret: true,
+    })
+}
+
+fn codex_mycel_block(port: u16) -> String {
+    format!(
+        "[model_providers.mycel]\n\
+         name = \"Mycel Sidecar\"\n\
+         base_url = \"http://127.0.0.1:{port}/v1\"\n\
+         env_key = \"MYCEL_PROXY_API_KEY\"\n\
+         wire_api = \"responses\"\n"
+    )
+}
+
+fn plan_codex_toml(existing: Option<&str>, path: &Path, port: u16) -> Result<PlannedWrite> {
+    let raw = existing.unwrap_or("");
+    let mut table: toml::Table = if raw.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(raw).with_context(|| format!("invalid TOML in '{}'", path.display()))?
+    };
+
+    let desired_base_url = format!("http://127.0.0.1:{port}/v1");
+    let already_wired = table
+        .get("model_providers")
+        .and_then(|v| v.as_table())
+        .and_then(|mp| mp.get("mycel"))
+        .and_then(|v| v.as_table())
+        .is_some_and(|mycel| {
+            mycel.get("base_url").and_then(|v| v.as_str()) == Some(&desired_base_url)
+                && mycel.get("env_key").and_then(|v| v.as_str()) == Some("MYCEL_PROXY_API_KEY")
+        });
+
+    if already_wired {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    let block = codex_mycel_block(port);
+    let lines: Vec<&str> = raw.lines().collect();
+    let header_idx = lines
+        .iter()
+        .position(|line| line.trim() == "[model_providers.mycel]");
+
+    let rendered = if let Some(start) = header_idx {
+        let mut end = lines.len();
+        for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']')
+                || (trimmed.starts_with("[[") && trimmed.ends_with("]]"))
+            {
+                end = idx;
+                break;
+            }
+        }
+        let mut out = String::new();
+        for line in &lines[..start] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&block);
+        if end < lines.len() {
+            out.push('\n');
+            for line in &lines[end..] {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    } else if table
+        .get("model_providers")
+        .and_then(|v| v.as_table())
+        .and_then(|mp| mp.get("mycel"))
+        .is_some()
+    {
+        // Existing inline/dotted definition without a `[model_providers.mycel]` header:
+        // merge via TOML table.
+        let mp = table
+            .entry("model_providers")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let mp_table = mp.as_table_mut().ok_or_else(|| {
+            anyhow!(
+                "expected 'model_providers' in '{}' to be a table",
+                path.display()
+            )
+        })?;
+        let mut mycel = toml::Table::new();
+        mycel.insert(
+            "name".to_string(),
+            toml::Value::String("Mycel Sidecar".to_string()),
+        );
+        mycel.insert(
+            "base_url".to_string(),
+            toml::Value::String(desired_base_url),
+        );
+        mycel.insert(
+            "env_key".to_string(),
+            toml::Value::String("MYCEL_PROXY_API_KEY".to_string()),
+        );
+        mycel.insert(
+            "wire_api".to_string(),
+            toml::Value::String("responses".to_string()),
+        );
+        mp_table.insert("mycel".to_string(), toml::Value::Table(mycel));
+        toml::to_string_pretty(&table)?
+    } else if raw.trim().is_empty() {
+        block
+    } else {
+        let mut out = raw.trim_end().to_string();
+        out.push_str("\n\n");
+        out.push_str(&block);
+        out
+    };
+
+    // Sanity check that the resulting TOML is strictly valid.
+    let _: toml::Table = toml::from_str(&rendered).with_context(|| {
+        format!(
+            "internal error: generated invalid TOML for '{}'",
+            path.display()
+        )
+    })?;
+
+    Ok(PlannedWrite::Write {
+        content: rendered,
+        contains_secret: false,
+    })
+}
+
+fn hermes_yaml_snippet(port: u16) -> String {
+    format!(
+        "model:\n\
+         \x20 provider: openai\n\
+         \x20 base_url: \"http://127.0.0.1:{port}/v1\"\n\
+         \x20 api_key_env: MYCEL_PROXY_API_KEY\n\
+         \x20 name: auto\n"
+    )
+}
+
+fn plan_hermes_yaml(existing: Option<&str>, path: &Path, port: u16) -> PlannedWrite {
+    let snippet = hermes_yaml_snippet(port);
+    let raw = existing.unwrap_or("");
+    if raw.trim().is_empty() {
+        return PlannedWrite::Write {
+            content: snippet,
+            contains_secret: false,
+        };
+    }
+
+    let expected_url = format!("http://127.0.0.1:{port}/v1");
+    if raw.contains(&expected_url) && raw.contains("MYCEL_PROXY_API_KEY") {
+        return PlannedWrite::Unchanged;
+    }
+
+    let has_top_level_model = raw.lines().any(|line| {
+        !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !line.trim_start().starts_with('#')
+            && (line.trim() == "model:" || line.starts_with("model:"))
+    });
+    let has_yaml_doc_end = raw.lines().any(|line| line.trim() == "...");
+
+    if has_top_level_model || has_yaml_doc_end {
+        return PlannedWrite::ManualSnippet(format!(
+            "# Add or update in {}:\n{}",
+            path.display(),
+            snippet.trim_end()
+        ));
+    }
+
+    let mut out = raw.trim_end().to_string();
+    out.push_str("\n\n");
+    out.push_str(&snippet);
+    PlannedWrite::Write {
+        content: out,
+        contains_secret: false,
+    }
+}
+
+fn escape_yaml_double_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn goose_yaml_snippet(port: u16, proxy_token: &str) -> String {
+    let escaped_tok = escape_yaml_double_quoted(proxy_token);
+    format!(
+        "GOOSE_PROVIDER: openai\n\
+         OPENAI_HOST: \"http://127.0.0.1:{port}/v1\"\n\
+         OPENAI_API_KEY: \"{escaped_tok}\"\n\
+         GOOSE_MODEL: auto\n"
+    )
+}
+
+fn strip_yaml_quotes(val: &str) -> &str {
+    let trimmed = val.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn plan_goose_yaml(
+    existing: Option<&str>,
+    path: &Path,
+    port: u16,
+    proxy_token: &str,
+) -> PlannedWrite {
+    let desired = [
+        ("GOOSE_PROVIDER", "openai".to_string()),
+        ("OPENAI_HOST", format!("http://127.0.0.1:{port}/v1")),
+        ("OPENAI_API_KEY", proxy_token.to_string()),
+        ("GOOSE_MODEL", "auto".to_string()),
+    ];
+
+    let raw = existing.unwrap_or("");
+    if raw.trim().is_empty() {
+        return PlannedWrite::Write {
+            content: goose_yaml_snippet(port, proxy_token),
+            contains_secret: true,
+        };
+    }
+
+    let manual = || {
+        PlannedWrite::ManualSnippet(format!(
+            "# Add or update in {} (chmod 0600):\n{}",
+            path.display(),
+            goose_yaml_snippet(port, proxy_token).trim_end()
+        ))
+    };
+
+    // Refuse unsafe merge if document looks like a YAML list or multi-document file.
+    let first_meaningful = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'));
+    if first_meaningful.is_some_and(|l| l.starts_with("- ") || l == "---")
+        || raw.lines().any(|l| l.trim() == "...")
+    {
+        return manual();
+    }
+
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut seen_counts: [usize; 4] = [0; 4];
+    let mut matched: [bool; 4] = [false; 4];
+    let mut new_lines: Vec<String> = Vec::with_capacity(lines.len() + 4);
+
+    for (idx, line) in lines.iter().enumerate() {
+        let is_top_level = !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !line.trim_start().starts_with('#')
+            && !line.trim().is_empty();
+
+        if is_top_level {
+            if let Some((key, rest)) = line.split_once(':') {
+                let key_trimmed = key.trim();
+                if let Some(pos) = desired.iter().position(|(k, _)| *k == key_trimmed) {
+                    seen_counts[pos] += 1;
+                    if seen_counts[pos] > 1 {
+                        return manual();
+                    }
+                    let rest_no_comment = rest.split('#').next().unwrap_or("").trim();
+                    if rest_no_comment.is_empty() {
+                        // Block scalar or nested mapping under this key — don't clobber.
+                        let next_indented = lines
+                            .iter()
+                            .skip(idx + 1)
+                            .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                            .is_some_and(|l| l.starts_with(' ') || l.starts_with('\t'));
+                        if next_indented {
+                            return manual();
+                        }
+                    }
+                    let existing_val = strip_yaml_quotes(rest_no_comment);
+                    let target_val = &desired[pos].1;
+                    if existing_val == target_val {
+                        matched[pos] = true;
+                        new_lines.push((*line).to_string());
+                    } else {
+                        let rendered_val = if *key_trimmed == *"GOOSE_PROVIDER"
+                            || *key_trimmed == *"GOOSE_MODEL"
+                        {
+                            target_val.clone()
+                        } else {
+                            format!("\"{}\"", escape_yaml_double_quoted(target_val))
+                        };
+                        new_lines.push(format!("{key_trimmed}: {rendered_val}"));
+                    }
+                    continue;
+                }
+            }
+        }
+        new_lines.push((*line).to_string());
+    }
+
+    if matched.iter().all(|&m| m) && seen_counts.iter().all(|&c| c == 1) {
+        return PlannedWrite::Unchanged;
+    }
+
+    for (idx, (key, val)) in desired.iter().enumerate() {
+        if seen_counts[idx] == 0 {
+            let rendered_val = if *key == "GOOSE_PROVIDER" || *key == "GOOSE_MODEL" {
+                val.clone()
+            } else {
+                format!("\"{}\"", escape_yaml_double_quoted(val))
+            };
+            new_lines.push(format!("{key}: {rendered_val}"));
+        }
+    }
+
+    let mut rendered = new_lines.join("\n");
+    rendered.push('\n');
+    PlannedWrite::Write {
+        content: rendered,
+        contains_secret: true,
+    }
+}
+
+fn plan_harness(
+    harness: Harness,
+    existing: Option<&str>,
+    target_path: &Path,
+    port: u16,
+    proxy_token: &str,
+) -> Result<PlannedWrite> {
+    match harness {
+        Harness::Pi => plan_pi_json(existing, target_path, port, proxy_token),
+        Harness::ClaudeCode => plan_claude_code_json(existing, target_path, port, proxy_token),
+        Harness::Opencode => plan_opencode_json(existing, target_path, port, proxy_token),
+        Harness::Openclaw => plan_openclaw_json(existing, target_path, port, proxy_token),
+        Harness::Codex => plan_codex_toml(existing, target_path, port),
+        Harness::Hermes => Ok(plan_hermes_yaml(existing, target_path, port)),
+        Harness::Goose => Ok(plan_goose_yaml(existing, target_path, port, proxy_token)),
+        Harness::Cline => Ok(PlannedWrite::ManualSnippet(format!(
+            "# Cline (VS Code Provider Settings):\n\
+             API Provider: OpenAI Compatible\n\
+             Base URL:     http://127.0.0.1:{port}/v1\n\
+             API Key:      {proxy_token}\n\
+             Model ID:     auto"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_wire_with<F, R, W>(
+    args: &WireArgs,
+    home_dir: &Path,
+    path_env: Option<&str>,
+    is_tty: bool,
+    env: F,
+    reader: &mut R,
+    prompt_out: &mut W,
+) -> Result<WireReport>
+where
+    F: Fn(&str) -> Option<String>,
+    R: BufRead,
+    W: Write,
+{
+    if args.port == 0 {
+        bail!("--port must be between 1 and 65535");
+    }
+
+    let (proxy_token, _) = resolve_proxy_token_for_wire(home_dir, &env)?;
+
+    let targets: Vec<DetectedHarness> = if args.only.is_empty() {
+        detect_installed_harnesses(home_dir, path_env)
+    } else {
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
+        for &h in &args.only {
+            if !seen.insert(h) {
+                continue;
+            }
+            let spec = harness_spec(h, home_dir);
+            let binary_found = spec
+                .binary_name
+                .is_some_and(|bin| find_binary_in_path(bin, path_env));
+            let config_dir_exists = spec.config_dir.as_ref().is_some_and(|dir| dir.is_dir());
+            selected.push(DetectedHarness {
+                harness: h,
+                binary_found,
+                config_dir_exists,
+                target_path: spec.target_path,
+            });
+        }
+        selected
+    };
+
+    if targets.is_empty() {
+        return Ok(WireReport {
+            port: args.port,
+            dry_run: args.dry_run,
+            aborted: false,
+            entries: Vec::new(),
+        });
+    }
+
+    let interactive = is_tty && !args.yes && !args.dry_run;
+    if interactive {
+        let names: Vec<&str> = targets.iter().map(|t| t.harness.as_str()).collect();
+        writeln!(prompt_out, "Detected harnesses:")?;
+        for t in &targets {
+            writeln!(
+                prompt_out,
+                "  - {} -> {}",
+                t.harness.as_str(),
+                t.target_path.display()
+            )?;
+        }
+        let confirmed = prompt_yes_no(
+            reader,
+            prompt_out,
+            &format!("Wire up {}? [Y/n]: ", names.join(", ")),
+            true,
+        )?;
+        if !confirmed {
+            return Ok(WireReport {
+                port: args.port,
+                dry_run: args.dry_run,
+                aborted: true,
+                entries: Vec::new(),
+            });
+        }
+    }
+
+    let mut entries = Vec::with_capacity(targets.len());
+
+    for target in targets {
+        let exists = target.target_path.exists();
+        let existing_content = if exists && target.harness != Harness::Cline {
+            match std::fs::read_to_string(&target.target_path) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    entries.push(WireEntry {
+                        harness: target.harness,
+                        target_path: target.target_path,
+                        outcome: WireOutcome::Failed {
+                            error: format!("failed to read file: {e}"),
+                        },
+                    });
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        let planned = match plan_harness(
+            target.harness,
+            existing_content.as_deref(),
+            &target.target_path,
+            args.port,
+            &proxy_token,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                entries.push(WireEntry {
+                    harness: target.harness,
+                    target_path: target.target_path,
+                    outcome: WireOutcome::Failed {
+                        error: e.to_string(),
+                    },
+                });
+                continue;
+            }
+        };
+
+        let outcome = match planned {
+            PlannedWrite::Unchanged => WireOutcome::AlreadyWired,
+            PlannedWrite::ManualSnippet(snippet) => WireOutcome::ManualSnippet { snippet },
+            PlannedWrite::Write {
+                content,
+                contains_secret,
+            } => {
+                if args.dry_run {
+                    if exists {
+                        WireOutcome::DryRunUpdate {
+                            backup_path: backup_path_for(&target.target_path),
+                        }
+                    } else {
+                        WireOutcome::DryRunCreate
+                    }
+                } else if exists {
+                    let backup_path = backup_path_for(&target.target_path);
+                    let prev = existing_content.as_deref().unwrap_or("");
+                    if let Err(e) = write_secret_file_0600(&backup_path, prev) {
+                        WireOutcome::Failed {
+                            error: format!("failed to write backup: {e}"),
+                        }
+                    } else if let Err(e) =
+                        write_config_file(&target.target_path, &content, contains_secret)
+                    {
+                        WireOutcome::Failed {
+                            error: format!("failed to write config: {e}"),
+                        }
+                    } else {
+                        WireOutcome::Updated { backup_path }
+                    }
+                } else if let Err(e) =
+                    write_config_file(&target.target_path, &content, contains_secret)
+                {
+                    WireOutcome::Failed {
+                        error: format!("failed to write config: {e}"),
+                    }
+                } else {
+                    WireOutcome::Created
+                }
+            }
+        };
+
+        entries.push(WireEntry {
+            harness: target.harness,
+            target_path: target.target_path,
+            outcome,
+        });
+    }
+
+    Ok(WireReport {
+        port: args.port,
+        dry_run: args.dry_run,
+        aborted: false,
+        entries,
+    })
+}
+
+pub fn format_wire_report(report: &WireReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if report.aborted {
+        let _ = writeln!(out, "Aborted. No files were modified.");
+        return out;
+    }
+    if report.entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "No supported AI coding harnesses detected (checked pi, claude-code, opencode, codex, hermes, goose)."
+        );
+        return out;
+    }
+
+    let mut snippets = Vec::new();
+    let mut needs_env_note = Vec::new();
+
+    for entry in &report.entries {
+        let name = entry.harness.as_str();
+        let target = entry.target_path.display();
+        match &entry.outcome {
+            WireOutcome::Created => {
+                let _ = writeln!(out, "[wired] {name} -> {target}");
+                if matches!(entry.harness, Harness::Codex | Harness::Hermes) {
+                    needs_env_note.push(name);
+                }
+            }
+            WireOutcome::Updated { backup_path } => {
+                let _ = writeln!(
+                    out,
+                    "[wired] {name} -> {target} (backup: {})",
+                    backup_path.display()
+                );
+                if matches!(entry.harness, Harness::Codex | Harness::Hermes) {
+                    needs_env_note.push(name);
+                }
+            }
+            WireOutcome::AlreadyWired => {
+                let _ = writeln!(out, "[ok] {name} -> {target} (already wired)");
+            }
+            WireOutcome::DryRunCreate => {
+                let _ = writeln!(out, "[dry-run] {name} -> {target} (would create)");
+            }
+            WireOutcome::DryRunUpdate { backup_path } => {
+                let _ = writeln!(
+                    out,
+                    "[dry-run] {name} -> {target} (would update, backup: {})",
+                    backup_path.display()
+                );
+            }
+            WireOutcome::ManualSnippet { snippet } => {
+                let _ = writeln!(
+                    out,
+                    "[manual] {name} -> {target} (existing config preserved; see snippet below)"
+                );
+                snippets.push(snippet.as_str());
+            }
+            WireOutcome::Failed { error } => {
+                let _ = writeln!(out, "[error] {name} -> {target} ({error})");
+            }
+        }
+    }
+
+    if !needs_env_note.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nNote: {} read MYCEL_PROXY_API_KEY from your environment (set in ~/.config/mycel/env or export MYCEL_PROXY_API_KEY).",
+            needs_env_note.join("/")
+        );
+    }
+
+    for snippet in snippets {
+        let _ = writeln!(out, "\n{snippet}");
+    }
+
+    out
+}
+
+pub fn cmd_wire(args: &WireArgs) -> Result<()> {
+    let home_dir = dirs::home_dir()
+        .ok_or_else(|| anyhow!("Unable to determine user home directory ($HOME is unset)"))?;
+    let path_env = std::env::var("PATH").ok();
+    let is_tty = std::io::stdin().is_terminal();
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = std::io::stdout();
+
+    let report = execute_wire_with(
+        args,
+        &home_dir,
+        path_env.as_deref(),
+        is_tty,
+        |k| std::env::var(k).ok(),
+        &mut reader,
+        &mut stdout,
+    )?;
+
+    print!("{}", format_wire_report(&report));
+
+    let failed_count = report
+        .entries
+        .iter()
+        .filter(|e| matches!(e.outcome, WireOutcome::Failed { .. }))
+        .count();
+    if failed_count > 0 {
+        bail!("{failed_count} harness(es) failed to wire");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mycel-wire-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create_mock_bin(bin_dir: &Path, name: &str) {
+        std::fs::create_dir_all(bin_dir).unwrap();
+        let path = bin_dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn seed_proxy_token(home: &Path, token: &str) {
+        let tok_path = home.join(".config/mycel/proxy.token");
+        std::fs::create_dir_all(tok_path.parent().unwrap()).unwrap();
+        std::fs::write(&tok_path, format!("{token}\n")).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn assert_mode_0600(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "expected 0600 permissions on {}, got {mode:04o}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn test_wire_cli_parsing() {
+        let default = Cli::try_parse_from(["mycel", "wire"]).unwrap();
+        assert_eq!(
+            default.command,
+            Some(Command::Wire(WireArgs {
+                dry_run: false,
+                yes: false,
+                port: 11435,
+                only: Vec::new(),
+            }))
+        );
+
+        let full = Cli::try_parse_from([
+            "mycel",
+            "wire",
+            "--dry-run",
+            "--yes",
+            "--port",
+            "12435",
+            "--only",
+            "pi,claude-code",
+            "opencode",
+        ])
+        .unwrap();
+        assert_eq!(
+            full.command,
+            Some(Command::Wire(WireArgs {
+                dry_run: true,
+                yes: true,
+                port: 12435,
+                only: vec![Harness::Pi, Harness::ClaudeCode, Harness::Opencode],
+            }))
+        );
+    }
+
+    #[test]
+    fn test_detect_installed_harnesses_from_path_and_home_dirs() {
+        let root = make_temp_dir("detect");
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Empty home + empty PATH -> nothing detected
+        assert!(detect_installed_harnesses(&home, Some(&bin_dir.to_string_lossy())).is_empty());
+
+        // Create mock `pi` binary on PATH, `~/.claude` config dir, and `codex` binary on PATH
+        create_mock_bin(&bin_dir, "pi");
+        create_mock_bin(&bin_dir, "codex");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+
+        // Non-executable file in PATH should NOT count as installed binary
+        std::fs::write(bin_dir.join("goose"), "not-executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                bin_dir.join("goose"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+
+        let detected = detect_installed_harnesses(&home, Some(&bin_dir.to_string_lossy()));
+        let ids: Vec<Harness> = detected.iter().map(|d| d.harness).collect();
+        assert_eq!(ids, vec![Harness::Pi, Harness::ClaudeCode, Harness::Codex]);
+
+        assert!(detected[0].binary_found);
+        assert!(!detected[0].config_dir_exists);
+        assert_eq!(detected[0].target_path, home.join(".pi/agent/models.json"));
+
+        assert!(!detected[1].binary_found);
+        assert!(detected[1].config_dir_exists);
+        assert_eq!(detected[1].target_path, home.join(".claude/settings.json"));
+
+        assert!(detected[2].binary_found);
+        assert!(!detected[2].config_dir_exists);
+        assert_eq!(detected[2].target_path, home.join(".codex/config.toml"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_missing_proxy_token_hints_mycel_up() {
+        let root = make_temp_dir("notoken");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let err = execute_wire_with(&args, &home, None, false, |_| None, &mut input, &mut out)
+            .unwrap_err();
+        assert!(err.to_string().contains("mycel up"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_non_destructive_json_merge_pi_claude_opencode_and_backups() {
+        let root = make_temp_dir("merge");
+        let home = root.join("home");
+        let token = "mycel_local_0123456789abcdef0123456789abcdef";
+        seed_proxy_token(&home, token);
+
+        // Seed existing configs with user settings & other providers
+        let pi_path = home.join(".pi/agent/models.json");
+        std::fs::create_dir_all(pi_path.parent().unwrap()).unwrap();
+        let pi_orig = r#"{
+  "defaultProvider": "anthropic",
+  "providers": {
+    "anthropic": {
+      "baseUrl": "https://api.anthropic.com",
+      "apiKey": "sk-ant-user"
+    }
+  }
+}
+"#;
+        std::fs::write(&pi_path, pi_orig).unwrap();
+
+        let claude_path = home.join(".claude/settings.json");
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let claude_orig = r#"{
+  "model": "sonnet",
+  "permissions": { "allow": ["Bash(cargo test)"] },
+  "env": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}
+"#;
+        std::fs::write(&claude_path, claude_orig).unwrap();
+
+        let opencode_path = home.join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(opencode_path.parent().unwrap()).unwrap();
+        let opencode_orig = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "catppuccin",
+  "provider": {
+    "openai": {
+      "options": { "apiKey": "{env:OPENAI_API_KEY}" }
+    }
+  }
+}
+"#;
+        std::fs::write(&opencode_path, opencode_orig).unwrap();
+
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let report =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut input, &mut out).unwrap();
+
+        assert_eq!(report.entries.len(), 3);
+        assert!(report
+            .entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::Updated { .. })));
+
+        // Verify pi merge + backup
+        let pi_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pi_path).unwrap()).unwrap();
+        assert_eq!(pi_json["defaultProvider"], "anthropic");
+        assert_eq!(pi_json["providers"]["anthropic"]["apiKey"], "sk-ant-user");
+        assert_eq!(pi_json["providers"]["mycel"]["api"], "openai-completions");
+        assert_eq!(
+            pi_json["providers"]["mycel"]["baseUrl"],
+            "http://127.0.0.1:11435/v1"
+        );
+        assert_eq!(pi_json["providers"]["mycel"]["apiKey"], token);
+        assert_eq!(pi_json["providers"]["mycel"]["name"], "Mycel Sidecar");
+        assert_eq!(pi_json["providers"]["mycel"]["models"][0]["id"], "auto");
+        assert_eq!(
+            pi_json["providers"]["mycel"]["models"][0]["name"],
+            "Mycel Auto Router"
+        );
+        let pi_bak = backup_path_for(&pi_path);
+        assert_eq!(std::fs::read_to_string(&pi_bak).unwrap(), pi_orig);
+
+        // Verify claude-code merge + backup
+        let claude_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(claude_json["model"], "sonnet");
+        assert_eq!(claude_json["permissions"]["allow"][0], "Bash(cargo test)");
+        assert_eq!(
+            claude_json["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"],
+            "1"
+        );
+        assert_eq!(
+            claude_json["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:11435"
+        );
+        assert_eq!(claude_json["env"]["ANTHROPIC_API_KEY"], token);
+        let claude_bak = backup_path_for(&claude_path);
+        assert_eq!(std::fs::read_to_string(&claude_bak).unwrap(), claude_orig);
+
+        // Verify opencode merge + backup
+        let oc_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&opencode_path).unwrap()).unwrap();
+        assert_eq!(oc_json["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(oc_json["theme"], "catppuccin");
+        assert_eq!(
+            oc_json["provider"]["openai"]["options"]["apiKey"],
+            "{env:OPENAI_API_KEY}"
+        );
+        assert_eq!(
+            oc_json["provider"]["mycel"]["options"]["baseURL"],
+            "http://127.0.0.1:11435/v1"
+        );
+        assert_eq!(oc_json["provider"]["mycel"]["options"]["apiKey"], token);
+        let oc_bak = backup_path_for(&opencode_path);
+        assert_eq!(std::fs::read_to_string(&oc_bak).unwrap(), opencode_orig);
+
+        #[cfg(unix)]
+        {
+            assert_mode_0600(&pi_path);
+            assert_mode_0600(&pi_bak);
+            assert_mode_0600(&claude_path);
+            assert_mode_0600(&claude_bak);
+            assert_mode_0600(&opencode_path);
+            assert_mode_0600(&oc_bak);
+        }
+
+        let summary = format_wire_report(&report);
+        assert!(summary.contains("[wired] pi ->"));
+        assert!(summary.contains("[wired] claude-code ->"));
+        assert!(summary.contains("[wired] opencode ->"));
+        assert!(summary.contains("(backup:"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_idempotent_rerun_does_not_duplicate_or_clobber_backup() {
+        let root = make_temp_dir("idempotent");
+        let home = root.join("home");
+        let token = "mycel_local_fedcba9876543210fedcba9876543210";
+
+        let pi_path = home.join(".pi/agent/models.json");
+        std::fs::create_dir_all(pi_path.parent().unwrap()).unwrap();
+        std::fs::write(&pi_path, "{\"providers\":{\"other\":{\"apiKey\":\"x\"}}}\n").unwrap();
+
+        let codex_path = home.join(".codex/config.toml");
+        std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_path,
+            "model = \"o3\"\n\n[model_providers.openai]\nname = \"OpenAI\"\n",
+        )
+        .unwrap();
+
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let env = |k: &str| (k == "MYCEL_PROXY_API_KEY").then(|| token.to_string());
+        let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out1 = Vec::new();
+        let first = execute_wire_with(&args, &home, None, false, env, &mut in1, &mut out1).unwrap();
+        assert_eq!(first.entries.len(), 2);
+        assert!(first
+            .entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::Updated { .. })));
+
+        let pi_after_first = std::fs::read_to_string(&pi_path).unwrap();
+        let codex_after_first = std::fs::read_to_string(&codex_path).unwrap();
+        assert_eq!(
+            codex_after_first.matches("[model_providers.mycel]").count(),
+            1
+        );
+        assert!(codex_after_first.contains("model = \"o3\""));
+        assert!(codex_after_first.contains("[model_providers.openai]"));
+
+        // Second run must be completely idempotent and leave files & original backups untouched
+        let mut in2 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out2 = Vec::new();
+        let second =
+            execute_wire_with(&args, &home, None, false, env, &mut in2, &mut out2).unwrap();
+        assert_eq!(second.entries.len(), 2);
+        assert!(second
+            .entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::AlreadyWired)));
+
+        assert_eq!(std::fs::read_to_string(&pi_path).unwrap(), pi_after_first);
+        assert_eq!(
+            std::fs::read_to_string(&codex_path).unwrap(),
+            codex_after_first
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&pi_path)).unwrap(),
+            "{\"providers\":{\"other\":{\"apiKey\":\"x\"}}}\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_dry_run_makes_zero_filesystem_writes() {
+        let root = make_temp_dir("dryrun");
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        let token = "mycel_local_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        seed_proxy_token(&home, token);
+        create_mock_bin(&bin_dir, "pi");
+        create_mock_bin(&bin_dir, "claude");
+
+        let claude_path = home.join(".claude/settings.json");
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let claude_orig = "{\"model\":\"opus\"}\n";
+        std::fs::write(&claude_path, claude_orig).unwrap();
+
+        let args = WireArgs {
+            dry_run: true,
+            yes: false,
+            port: 11435,
+            only: Vec::new(),
+        };
+        // Even with is_tty=true and stdin containing "n\n", --dry-run must not prompt or write anything
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        let mut out = Vec::new();
+        let report = execute_wire_with(
+            &args,
+            &home,
+            Some(&bin_dir.to_string_lossy()),
+            true,
+            |_| None,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(input.position(), 0);
+        assert!(out.is_empty());
+        assert!(!report.aborted);
+        assert_eq!(report.entries.len(), 2);
+        assert!(matches!(
+            report.entries[0].outcome,
+            WireOutcome::DryRunCreate
+        ));
+        assert!(matches!(
+            report.entries[1].outcome,
+            WireOutcome::DryRunUpdate { .. }
+        ));
+
+        // Zero filesystem writes occurred
+        assert!(!home.join(".pi").exists());
+        assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), claude_orig);
+        assert!(!backup_path_for(&claude_path).exists());
+
+        let summary = format_wire_report(&report);
+        assert!(summary.contains("[dry-run] pi ->"));
+        assert!(summary.contains("(would create)"));
+        assert!(summary.contains("[dry-run] claude-code ->"));
+        assert!(summary.contains("(would update, backup:"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_interactive_prompt_confirmation_and_only_filter() {
+        let root = make_temp_dir("interactive");
+        let home = root.join("home");
+        let token = "mycel_local_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        seed_proxy_token(&home, token);
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+
+        // 1. Interactive 'n' aborts without writing
+        let args_all = WireArgs {
+            dry_run: false,
+            yes: false,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut no_in = std::io::Cursor::new(b"n\n".to_vec());
+        let mut no_out = Vec::new();
+        let aborted = execute_wire_with(
+            &args_all,
+            &home,
+            None,
+            true,
+            |_| None,
+            &mut no_in,
+            &mut no_out,
+        )
+        .unwrap();
+        assert!(aborted.aborted);
+        let prompt_str = String::from_utf8(no_out).unwrap();
+        assert!(prompt_str.contains("Wire up pi, claude-code? [Y/n]: "));
+        assert!(!home.join(".pi/agent/models.json").exists());
+        assert!(!home.join(".claude/settings.json").exists());
+
+        // 2. Interactive Enter (default Y) + --only pi wires only pi
+        let args_only_pi = WireArgs {
+            dry_run: false,
+            yes: false,
+            port: 12435,
+            only: vec![Harness::Pi],
+        };
+        let mut yes_in = std::io::Cursor::new(b"\n".to_vec());
+        let mut yes_out = Vec::new();
+        let wired = execute_wire_with(
+            &args_only_pi,
+            &home,
+            None,
+            true,
+            |_| None,
+            &mut yes_in,
+            &mut yes_out,
+        )
+        .unwrap();
+        assert!(!wired.aborted);
+        assert_eq!(wired.entries.len(), 1);
+        assert!(matches!(wired.entries[0].outcome, WireOutcome::Created));
+        assert!(home.join(".pi/agent/models.json").exists());
+        assert!(!home.join(".claude/settings.json").exists());
+
+        let pi_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".pi/agent/models.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            pi_json["providers"]["mycel"]["baseUrl"],
+            "http://127.0.0.1:12435/v1"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_hermes_and_goose_yaml_merge_and_safe_fallback() {
+        let root = make_temp_dir("yaml");
+        let home = root.join("home");
+        let token = "mycel_local_cccccccccccccccccccccccccccccccc";
+        seed_proxy_token(&home, token);
+
+        // Hermes with existing `model:` block falls back to manual snippet without modifying file
+        let hermes_path = home.join(".hermes/config.yaml");
+        std::fs::create_dir_all(hermes_path.parent().unwrap()).unwrap();
+        let hermes_orig = "model:\n  provider: anthropic\n  name: claude-sonnet-4\n";
+        std::fs::write(&hermes_path, hermes_orig).unwrap();
+
+        // Goose with simple scalar keys merges cleanly and creates 0600 backup
+        let goose_path = home.join(".config/goose/config.yaml");
+        std::fs::create_dir_all(goose_path.parent().unwrap()).unwrap();
+        let goose_orig = "GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-3-5\n";
+        std::fs::write(&goose_path, goose_orig).unwrap();
+
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let report =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut input, &mut out).unwrap();
+
+        assert_eq!(report.entries.len(), 2);
+        assert!(matches!(
+            report.entries[0].outcome,
+            WireOutcome::ManualSnippet { .. }
+        ));
+        assert!(matches!(
+            report.entries[1].outcome,
+            WireOutcome::Updated { .. }
+        ));
+
+        // Hermes file untouched
+        assert_eq!(std::fs::read_to_string(&hermes_path).unwrap(), hermes_orig);
+        assert!(!backup_path_for(&hermes_path).exists());
+
+        // Goose file updated with 0600 + backup
+        let goose_updated = std::fs::read_to_string(&goose_path).unwrap();
+        assert!(goose_updated.contains("GOOSE_PROVIDER: openai"));
+        assert!(goose_updated.contains("OPENAI_HOST: \"http://127.0.0.1:11435/v1\""));
+        assert!(goose_updated.contains(&format!("OPENAI_API_KEY: \"{token}\"")));
+        assert!(goose_updated.contains("GOOSE_MODEL: auto"));
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&goose_path)).unwrap(),
+            goose_orig
+        );
+        #[cfg(unix)]
+        {
+            assert_mode_0600(&goose_path);
+            assert_mode_0600(&backup_path_for(&goose_path));
+        }
+
+        let summary = format_wire_report(&report);
+        assert!(summary.contains("[manual] hermes ->"));
+        assert!(summary.contains("api_key_env: MYCEL_PROXY_API_KEY"));
+        assert!(summary.contains("[wired] goose ->"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
