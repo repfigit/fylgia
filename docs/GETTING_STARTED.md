@@ -1,21 +1,29 @@
-# Getting Started with Mycel
+# Getting Started with Fylgia
 
-This guide covers installing `fylgia` (`fylgia-runtime`), configuring local and cloud inference providers, connecting AI coding harnesses to the loopback governance proxy, handling spend and execution approvals, syncing across devices, and deploying as a non-root service.
+> Site: [fylgia.dev](https://fylgia.dev) · GitHub Releases: [v0.1.0](https://github.com/repfigit/fylgia/releases)
+
+This guide covers installing `fylgia` (`fylgia-runtime`), configuring local and cloud inference providers, auto-wiring AI coding harnesses to the loopback governance proxy + MCP gateway, handling spend and execution approvals, syncing across devices, and deploying as a non-root service.
 
 ---
 
-## 1. Prerequisites
+## 1. Prerequisites & Fast Install
 
-- **Linux** (Ubuntu 22.04+, Debian 12+, Void Linux, Arch, Fedora, etc.)
-- **`bubblewrap` (`bwrap`)** — required for sandboxed code execution:
+### One-Line Install (Linux & macOS — zero Rust or Python required)
+
+```sh
+curl -fsSL https://fylgia.dev/install.sh | sh
+fylgia up
+fylgia wire
+```
+
+### Optional Host Dependencies
+- **`bubblewrap` (`bwrap`)** on Linux — required for sandboxed code execution:
   ```bash
   sudo apt-get install -y bubblewrap   # Debian / Ubuntu
   # sudo xbps-install -y bubblewrap    # Void Linux
   ```
-- **Rust toolchain** (to build from source) and **Python 3.10+** (for `tools/mycel-cli.py`)
-- **Optional local LLM server:**
-  - **Ollama** (`ollama pull qwen3:8b`), or
-  - **`llama-server`** (`llama.cpp` OpenAI-compatible server on `http://127.0.0.1:8080/v1`)
+- **Rust toolchain** — only needed if building from source
+- **Optional local LLM server:** **Ollama** (`ollama pull qwen3:8b`), **LM Studio**, **`llama-server`**, or **`omlx`** (auto-discovered by `fylgia up`)
 
 ---
 
@@ -38,7 +46,7 @@ cargo test --bin fylgia
 
 ## 3. Configure Providers & Spend Governance
 
-Copy `config/config.toml` to `~/.config/mycel/config.toml` (or edit a local dev copy). `MycelConfig` validates unknown keys strictly so typos are caught immediately.
+Copy `config/config.toml` to `~/.config/fylgia/config.toml` (or run `fylgia up` to generate one automatically). `MycelConfig` validates unknown keys strictly so typos are caught immediately.
 
 ### Local Inference (`auto`, `llama-cpp`, or `ollama`)
 

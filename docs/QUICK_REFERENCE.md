@@ -5,22 +5,19 @@
 ## Run the Sidecar (TL;DR)
 
 ```bash
-# 1. Build (from fylgia-runtime/)
-cd fylgia-runtime && cargo build --release --bin fylgia && cd ..
+# 1. One-line install (Linux x86_64/aarch64 musl & macOS arm64/x86_64, SHA-256 verified)
+curl -fsSL https://fylgia.dev/install.sh | sh
 
-# 2. Zero-config onboarding & harness wiring
-./fylgia-runtime/target/release/fylgia up
-./fylgia-runtime/target/release/fylgia wire
+# 2. Zero-config onboarding & 26-harness auto-wiring
+fylgia up
+fylgia wire
 
-# 3. Or run in dev daemon mode (auto-creates /tmp/mycel-dev.sock + 0600 /tmp/mycel-dev.token)
-./fylgia-runtime/target/release/fylgia serve --dev --daemon --config ~/.config/fylgia/config.toml
-
-# 4. Talk to it via the built-in Rust CLI (token is auto-discovered, zero Python required)
-./fylgia-runtime/target/release/fylgia status
-./fylgia-runtime/target/release/fylgia providers
-./fylgia-runtime/target/release/fylgia report
-./fylgia-runtime/target/release/fylgia memory search "query"
-./fylgia-runtime/target/release/fylgia chat
+# 3. Talk to it via the built-in Rust CLI (token is auto-discovered, zero Python required)
+fylgia status
+fylgia providers
+fylgia report
+fylgia memory search "query"
+fylgia chat
 ```
 
 ---
@@ -58,7 +55,7 @@ cd fylgia-runtime && cargo build --release --bin fylgia && cd ..
 ### Onboarding, Harness Wiring & Core
 ```bash
 fylgia up [--port 11435] [--daily-target 5.0] [--install-service] [--dry-run]
-fylgia wire [--only pi,claude-code,opencode,codex,hermes,goose] [--dry-run] [-y]
+fylgia wire [--only pi,claude-code,opencode,codex,hermes,agy,grok,cursor-agent,...] [--dry-run] [-y]
 fylgia chat                        # interactive chat (streaming)
 fylgia run "list files in /tmp"    # single query
 fylgia run "@local hello"          # force local tier
@@ -83,13 +80,16 @@ fylgia approve-spend <id> deny                     # deny pending spend request
 fylgia init --harness opencode                     # print proxy setup (claude-code|codex|opencode|hermes|pi|openclaw|cline|goose)
 ```
 
-### Personal Mesh Sync
+### Sovereign Mesh Sync, Revocation, Export & Nuke
 ```bash
-fylgia mesh status       # device ID, transport, peers, public endpoint, relay state
-fylgia mesh add-device   # generate mycel-pair-v1:... pairing code
-fylgia mesh join         # pair using a pairing code
-fylgia mesh pair <id>    # add a trusted peer directly
-fylgia mesh sync         # trigger catch-up sync
+fylgia mesh status             # device ID, transport, peers, public endpoint, relay state
+fylgia mesh add-device         # generate pairing code
+fylgia mesh join               # pair using a pairing code
+fylgia mesh pair <id>          # add a trusted peer directly
+fylgia mesh sync               # trigger catch-up sync
+fylgia mesh revoke <device_id> # revoke lost/compromised peer (persisted to 0600 revoked_peers.json)
+fylgia export <path>           # ChaCha20-Poly1305 encrypted sovereign backup archive (0600)
+fylgia nuke --confirm [--dry-run] # overwrite & wipe local keys, journals, spend, and peer state
 ```
 
 ### Memory Gateway (`fylgia-mcp`), Service & Policy CLI
@@ -119,6 +119,9 @@ fylgia collective status|patterns|share
   - `X-Mycel-Spend-Today-Usd`: settled + in-flight USD today
   - `X-Mycel-Downshifted`: `true` | `false`
   - `X-Mycel-Dlp-Hits`: count of structured DLP detections/redactions (when > 0)
+  - `X-Fylgia-Phase`: detected coding phase (`plan` | `debug` | `implement` | `test` | `refactor` | `document` | `small_edit` | `general`)
+  - `X-Fylgia-Continuity-Lock`: active SAAR lock (`none` | `active_tool_loop` | `non_portable_provider_state` | `warm_cache_hysteresis`)
+  - `X-Fylgia-Escalated`: `true` | `false` (verification-driven tier escalation on tool failure)
 - **Governance status codes (fail-fast, never `429`):**
   - `401` — missing/invalid proxy client bearer key
   - `402` — `approval_required`, `runaway_paused`, or `budget_exceeded` (includes `approval_id` and `fylgia approve-spend <id>`)

@@ -2,7 +2,9 @@
 
 **The single-binary Rust sidecar that stops coding agents from burning $100 in a runaway loop or leaking `.env` secrets — in 60 seconds, with zero infra.** ([fylgia.dev](https://fylgia.dev))
 
-Fylgia (`fylgia`, also built with backwards-compatible `mycel` / `mycel-runtime` aliases) sits on loopback (`127.0.0.1:11435`) between your coding agents (**Claude Code, Codex, OpenCode, Hermes Agent, Pi, OpenClaw, Cline, Goose**, and custom clients) and upstream providers—delivering **3-layer spend governance** (daily/monthly/per-client ceilings + runaway breakers), **multi-protocol loopback proxy** (OpenAI `/v1/chat/completions`, `/v1/responses`, and native Anthropic `/v1/messages`), **structured outbound DLP & credential brokering**, **local-first MCP memory (`fylgia-mcp`) + Agent Bus**, **pluggable cross-OS sandboxing** (`bwrap`, macOS Seatbelt, opt-in rootless Podman/Docker), and **signed corporate policy bundles**.
+Fylgia (`fylgia`, also built with backwards-compatible `mycel` / `mycel-runtime` aliases) sits on loopback (`127.0.0.1:11435`) between your coding agents (**Pi, Claude Code, OpenCode, Codex, Hermes, Agy, Grok, Cursor Agent**, and 18+ more harnesses) and upstream providers—delivering **SAAR session-aware auto-routing**, **3-layer spend governance** (daily/monthly/per-client ceilings + runaway breakers), **multi-protocol loopback proxy** (OpenAI `/v1/chat/completions`, `/v1/responses`, and native Anthropic `/v1/messages`), **structured outbound DLP & credential brokering**, **local-first MCP memory (`fylgia-mcp`) + Agent Bus**, **sovereign multi-device CRDT sync**, **pluggable cross-OS sandboxing** (`bwrap`, macOS Seatbelt, opt-in rootless Podman/Docker), and **signed corporate policy bundles**.
+
+> **Why "Fylgia"?** From Old Norse *fylgja* (`/ˈfɪl.ɡjɑ/`, "the follower") — the unseen companion double that watches your threshold, carries your memory, and steps in when something is about to go wrong. Quiet in the background — routing requests, capping spend, and catching leaked secrets before they leave your machine. ([fylgia.dev](https://fylgia.dev/#lore))
 
 ---
 
@@ -12,7 +14,9 @@ Fylgia (`fylgia`, also built with backwards-compatible `mycel` / `mycel-runtime`
   - Exposes `GET /.well-known/fylgia.json` (plus legacy `/.well-known/mycel.json`), `GET /v1/models`, `GET /metrics`, `POST /v1/chat/completions`, `POST /v1/responses`, and native Anthropic `POST /v1/messages` (JSON + SSE streaming, `Transfer-Encoding: chunked`, configurable `max_body_bytes` default 16 MiB).
   - Supports virtual model aliases `auto` / `fylgia/auto`, `fylgia/local`, `fylgia/peer-local`, `fylgia/cheap`, and `fylgia/frontier` (plus legacy `mycel/*` aliases).
   - Lossless passthrough for `tools`, `tool_calls`, `tool_call_id`, multimodal payloads, and provider prompt-cache headers (`cache_control`, `cache_read_input_tokens`), with bidirectional cross-protocol SSE translation when routed tiers differ.
-  - Transparent governance headers (`X-Mycel-Tier`, `X-Mycel-Budget-State`, `X-Mycel-Spend-Today-Usd`, `X-Mycel-Downshifted`, `X-Mycel-Dlp-Hits`) and fail-fast **HTTP `402`** (never `429`) on runaway/approval pauses.
+  - Transparent governance & routing headers (`X-Mycel-Tier`, `X-Mycel-Budget-State`, `X-Mycel-Spend-Today-Usd`, `X-Mycel-Downshifted`, `X-Mycel-Dlp-Hits`, `X-Fylgia-Phase`, `X-Fylgia-Continuity-Lock`, `X-Fylgia-Escalated`) and fail-fast **HTTP `402`** (never `429`) on runaway/approval pauses.
+- **5-Layer SAAR Auto-Router & Automatic Failover (`src/ai/saar.rs`):**
+  - Hard continuity locks across active tool-call loops and non-portable provider state (`thinking`, `reasoning_content`, `previous_response_id`), `<3ms` coding-phase detection (`plan`, `debug`, `implement`, `test`, `refactor`, `document`, `small_edit`), prefix-cache-aware switch pricing, verification-driven tier escalation on failing tool outputs, local sovereign EWMA bandit scoring (zero cloud telemetry), and automatic cross-provider failover on `404`/`429`/`5xx` with zero-cost rollback on failed calls.
 - **3-Layer Spend Governance, Monthly/Per-Client Ceilings & Audit:**
   1. **Runaway / Loop Breaker:** Rolling 5-minute burn velocity (`runaway_velocity_usd_5m`) and repeated identical-failure breaker (`runaway_max_repeat_failures`).
   2. **Soft Daily Pacing & Monthly Ceilings:** Gently tightens Frontier eligibility at `75–100%` (`Conserve`), prompts above daily target, and fails closed to local-only on monthly (`monthly_budget_usd`) or per-client hard ceilings.
@@ -30,6 +34,8 @@ Fylgia (`fylgia`, also built with backwards-compatible `mycel` / `mycel-runtime`
 - **Pluggable Cross-OS Sandboxing & Native Service Installer:**
   - `SandboxBackend`: Linux `bwrap` (fail-closed default), macOS `sandbox-exec` Seatbelt, and opt-in rootless `podman`/`docker` exec-driver (never mounting `docker.sock`).
   - `fylgia service install|uninstall|status` for `systemd --user` (`fylgia.service`), `runit`, `launchd` (`dev.fylgia.runtime.plist`), and Windows Task Scheduler, plus optional `docker/Dockerfile.sidecar`.
+- **Sovereign Same-User Multi-Device Coordination (Personal Data Sovereignty):**
+  - Zero mandatory cloud; E2E-encrypted (`x25519` + `ChaCha20-Poly1305` with XEd25519 origin signatures and AEAD AAD binding) CRDT fleet spend G-Counters, `DeviceLocal`-by-default `MemoryService` LWW replication with persistent tombstones and send+receive DLP, SSRF-proof authenticated `InferenceLease` (`PeerLocal`), opt-in Nostr identity & encrypted mailbox (`relays = []` by default), plus `fylgia mesh revoke`, `fylgia export`, and `fylgia nuke`.
 - **Corporate / Team Control Plane Primitives:**
   - Signed org policy bundles (`fylgia policy verify`) with monotonic floor enforcement (local users can tighten limits, never loosen org ceilings or DLP).
   - Optional central upstream Fylgia Gateway client (`OidcTokenFile` live reload, org/team/user headers, non-blocking redacted `AuditShipper`).
@@ -74,7 +80,7 @@ export FYLGIA_PROXY_API_KEY="pick-a-local-secret"
 #    with loopback proxy (127.0.0.1:11435), $5.00/day soft target, and DLP redact enabled:
 fylgia up
 
-# 2) Auto-survey installed coding harnesses (pi, claude-code, opencode, codex, hermes, goose)
+# 2) Auto-survey all 26 supported coding harnesses (pi, claude-code, opencode, codex, hermes, agy, grok, cursor-agent, omp, kilo, gemini, copilot, devin, droid, kimi, qwen, kiro, amp, goose, cline, ...)
 #    and wire both their LLM provider and `fylgia mcp-server` (with .fylgia.bak backups):
 fylgia wire
 ```
