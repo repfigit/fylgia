@@ -158,6 +158,8 @@ impl ActiveLocalBackend {
     }
 }
 
+type LiveCloudOverride = Option<(String, Option<String>)>;
+
 /// Main AI router that handles all LLM interactions
 #[derive(Clone)]
 pub struct AiRouter {
@@ -171,6 +173,7 @@ pub struct AiRouter {
     last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
     provider_registry: Arc<providers::ProviderRegistry>,
     active_cloud: Arc<RwLock<Option<(String, String)>>>,
+    live_cloud_override: Arc<RwLock<LiveCloudOverride>>,
 }
 
 use std::pin::Pin;
@@ -297,6 +300,7 @@ impl AiRouter {
         let spend_tracker = SpendTracker::load(Self::spend_path(config)).await;
         let provider_registry = Arc::new(providers::ProviderRegistry::from_config(config));
         let active_cloud = Arc::new(RwLock::new(provider_registry.auto_select()));
+        let live_cloud_override = Arc::new(RwLock::new(None));
 
         let router = Self {
             config: config.clone(),
@@ -309,6 +313,7 @@ impl AiRouter {
             last_pacing: Arc::new(std::sync::Mutex::new(None)),
             provider_registry,
             active_cloud,
+            live_cloud_override,
         };
 
         // Preload the model in the background so the first user request
@@ -356,13 +361,24 @@ impl AiRouter {
 
     /// Create a cloud-only router
     pub async fn cloud_only(config: &MycelConfig) -> Result<Self> {
+        Self::cloud_only_with_env(config, |k| std::env::var(k).ok()).await
+    }
+
+    /// Create a cloud-only router with an injectable environment lookup (hermetic in tests).
+    pub async fn cloud_only_with_env(
+        config: &MycelConfig,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         let http_client = Client::builder()
             .timeout(std::time::Duration::from_secs(300)) // 5 min for slow CPU inference
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()?;
 
-        let provider_registry = Arc::new(providers::ProviderRegistry::from_config(config));
+        let provider_registry = Arc::new(providers::ProviderRegistry::from_config_with_env(
+            config, env,
+        ));
         let active_cloud = Arc::new(RwLock::new(provider_registry.auto_select()));
+        let live_cloud_override = Arc::new(RwLock::new(None));
 
         Ok(Self {
             config: config.clone(),
@@ -375,6 +391,7 @@ impl AiRouter {
             last_pacing: Arc::new(std::sync::Mutex::new(None)),
             provider_registry,
             active_cloud,
+            live_cloud_override,
         })
     }
 
@@ -1042,6 +1059,7 @@ Provide a helpful response based on these results. Include relevant details, com
             Ok(s) => s,
             Err(e) => {
                 self.spend_tracker.record_upstream_failure();
+                reservation.cancel();
                 return Err(e);
             }
         };
@@ -1759,6 +1777,7 @@ Reply (1-2 sentences max):"#,
             Ok(out) => out,
             Err(e) => {
                 self.spend_tracker.record_upstream_failure();
+                reservation.cancel();
                 return Err(e);
             }
         };
@@ -1795,11 +1814,18 @@ Reply (1-2 sentences max):"#,
         let selection = self
             .provider_registry
             .validate_selection(provider_or_spec, model_override)?;
+        let has_explicit_model = model_override.map(str::trim).is_some_and(|s| !s.is_empty())
+            || self
+                .provider_registry
+                .split_provider_model(provider_or_spec)
+                .is_some();
+        let pinned_model = has_explicit_model.then(|| selection.1.clone());
         info!(
             "Active cloud provider set to {}/{}",
             selection.0, selection.1
         );
         *self.active_cloud.write().await = Some(selection.clone());
+        *self.live_cloud_override.write().await = Some((selection.0.clone(), pinned_model));
         Ok(selection)
     }
 
@@ -1860,17 +1886,9 @@ Reply (1-2 sentences max):"#,
         mut req: crate::proxy::ProxyRequest,
     ) -> crate::proxy::ProxyExecutionOutcome {
         use crate::policy::dlp::{DlpAction, DlpScanner};
-        use crate::proxy::protocol::{
-            anthropic_to_openai_chat_request, anthropic_to_openai_chat_response,
-            extract_anthropic_usage, extract_openai_chat_usage, extract_openai_responses_usage,
-            extract_routing_text, openai_chat_to_anthropic_request,
-            openai_chat_to_anthropic_response, openai_chat_to_responses_response,
-            prepare_passthrough_body, responses_to_openai_chat_request, text_to_protocol_response,
-            ProxyProtocol,
-        };
-        use crate::proxy::{ClientMode, ProxyExecutionOutcome, ProxyMetadata};
-        use providers::ProviderApi;
-        use spend::{ModelTier, SpendBlockReason, TokenUsage};
+        use crate::proxy::protocol::{extract_routing_text, ProxyProtocol};
+        use crate::proxy::{ClientMode, ProxyExecutionOutcome};
+        use spend::ModelTier;
 
         let mut dlp_cfg = self.effective_dlp_config();
         if let Some(action) = req.dlp_action {
@@ -2026,6 +2044,8 @@ Reply (1-2 sentences max):"#,
             explicit_spec.is_some_and(|s| s.to_ascii_lowercase().starts_with("claude-"));
         let explicit_cloud_provider = !self.config.cloud_provider.trim().is_empty()
             || !self.config.router.frontier_provider.trim().is_empty();
+        let active_prov = self.active_cloud_selection().await.map(|(p, _)| p);
+        let live_override = self.live_cloud_override.read().await.clone();
 
         let resolved = if !selection.downshifted {
             if let Some(spec) = explicit_spec {
@@ -2034,12 +2054,13 @@ Reply (1-2 sentences max):"#,
                 } else if req.protocol == ProxyProtocol::AnthropicMessages
                     && is_claude_model
                     && !explicit_cloud_provider
+                    && live_override.is_none()
                     && self.provider_registry.is_provider_configured("anthropic")
                 {
                     Some(("anthropic".to_string(), spec.to_string()))
-                } else if let Some((active_prov, _)) = self.active_cloud_selection().await {
+                } else if let Some(ref ap) = active_prov {
                     self.provider_registry
-                        .validate_selection(&active_prov, Some(spec))
+                        .validate_selection(ap, Some(spec))
                         .ok()
                 } else {
                     None
@@ -2050,27 +2071,48 @@ Reply (1-2 sentences max):"#,
         } else {
             None
         }
-        .or_else(|| match selection.tier {
-            ModelTier::Cheap => self.provider_registry.resolve_tier_provider(
-                &self.config.router.cheap_provider,
-                &self.config.router.cheap_model,
-            ),
-            ModelTier::Frontier => {
-                if req.protocol == ProxyProtocol::AnthropicMessages
-                    && !explicit_cloud_provider
-                    && self.provider_registry.is_provider_configured("anthropic")
-                {
-                    self.provider_registry
-                        .validate_selection("anthropic", None)
-                        .ok()
-                } else {
-                    self.provider_registry.resolve_tier_provider(
-                        &self.config.router.frontier_provider,
-                        &self.config.router.frontier_model,
-                    )
+        .or_else(|| {
+            if let Some((ref live_prov, ref live_pinned_model)) = live_override {
+                if self.provider_registry.is_provider_configured(live_prov) {
+                    if let Some(pinned) = live_pinned_model {
+                        return Some((live_prov.clone(), pinned.clone()));
+                    }
+                    let is_frontier = selection.tier == ModelTier::Frontier;
+                    return self.provider_registry.resolve_tier_for(
+                        is_frontier,
+                        live_prov,
+                        "",
+                        None,
+                    );
                 }
             }
-            ModelTier::Local | ModelTier::PeerLocal => None,
+
+            match selection.tier {
+                ModelTier::Cheap => self.provider_registry.resolve_tier_for(
+                    false,
+                    &self.config.router.cheap_provider,
+                    &self.config.router.cheap_model,
+                    active_prov.as_deref(),
+                ),
+                ModelTier::Frontier => {
+                    if req.protocol == ProxyProtocol::AnthropicMessages
+                        && !explicit_cloud_provider
+                        && self.provider_registry.is_provider_configured("anthropic")
+                        && self.config.router.frontier_model.trim().is_empty()
+                    {
+                        self.provider_registry
+                            .resolve_tier_for(true, "anthropic", "", None)
+                    } else {
+                        self.provider_registry.resolve_tier_for(
+                            true,
+                            &self.config.router.frontier_provider,
+                            &self.config.router.frontier_model,
+                            active_prov.as_deref(),
+                        )
+                    }
+                }
+                ModelTier::Local | ModelTier::PeerLocal => None,
+            }
         });
 
         let Some((provider_id, model)) = resolved else {
@@ -2080,93 +2122,193 @@ Reply (1-2 sentences max):"#,
             };
         };
 
-        // 4. Atomic pre-flight spend reservation BEFORE any upstream connect
-        let max_comp = req.max_tokens.max(1) as u64;
-        let reservation = match self.spend_tracker.reserve_spend(
-            &model,
-            selection.tier,
-            est_prompt,
-            max_comp,
-            &limits,
-        ) {
-            Ok(res) => res,
-            Err(block) => {
-                let (reason, estimated_usd, choices) = match &block {
-                    SpendBlockReason::RunawayVelocity { worst_case_usd, .. } => (
-                        "runaway_paused",
-                        *worst_case_usd,
-                        vec!["approve_bump".to_string(), "deny".to_string()],
-                    ),
-                    SpendBlockReason::RunawayLoop { .. } => (
-                        "runaway_paused",
-                        0.0,
-                        vec!["approve_bump".to_string(), "deny".to_string()],
-                    ),
-                    SpendBlockReason::HardCeilingExceeded { projected_usd, .. } => (
-                        "budget_exceeded",
-                        *projected_usd,
-                        vec!["approve_bump".to_string(), "deny".to_string()],
-                    ),
-                    SpendBlockReason::SoftTargetExceeded { projected_usd, .. } => (
-                        "approval_required",
-                        *projected_usd,
-                        vec![
-                            "approve_bump".to_string(),
-                            "run_cheap".to_string(),
-                            "run_local".to_string(),
-                            "deny".to_string(),
-                        ],
-                    ),
-                    SpendBlockReason::SingleCallThreshold { worst_case_usd, .. } => (
-                        "approval_required",
-                        *worst_case_usd,
-                        vec![
-                            "approve_bump".to_string(),
-                            "run_cheap".to_string(),
-                            "run_local".to_string(),
-                            "deny".to_string(),
-                        ],
-                    ),
+        let allow_failover = explicit_spec.is_none();
+        let mut candidates = vec![(provider_id, model)];
+        if allow_failover {
+            for fb_prov in self
+                .provider_registry
+                .fallback_cloud_providers(&candidates[0].0, 2)
+            {
+                let fb_model = match selection.tier {
+                    ModelTier::Cheap => self.provider_registry.cheap_model(&fb_prov),
+                    ModelTier::Frontier => self.provider_registry.default_frontier_model(&fb_prov),
+                    ModelTier::Local | ModelTier::PeerLocal => None,
                 };
-
-                // Pending approvals reserve $0!
-                let approval = self
-                    .spend_approvals
-                    .insert(
-                        &req.client_name,
-                        reason,
-                        estimated_usd,
-                        selection.tier.as_str(),
-                        choices.clone(),
-                    )
-                    .await;
-
-                if let Some(bus) = &self.event_bus {
-                    let _ = bus.send(crate::events::SystemEvent::SpendApprovalRequired {
-                        id: approval.id.clone(),
-                        scope: approval.scope.clone(),
-                        reason: reason.to_string(),
-                        estimated_usd,
-                        choices: choices.clone(),
-                    });
+                if let Some(m) = fb_model {
+                    candidates.push((fb_prov, m));
                 }
-
-                return ProxyExecutionOutcome::PaymentRequired {
-                    error_type: reason.to_string(),
-                    message: format!("Spend governance blocked request: {:?}", block),
-                    approval_id: Some(approval.id),
-                    choices,
-                };
             }
+        }
+
+        let max_comp = req.max_tokens.max(1) as u64;
+        let mut last_failure: Option<ProxyExecutionOutcome> = None;
+
+        for (idx, (cand_provider, cand_model)) in candidates.iter().enumerate() {
+            // 4. Atomic pre-flight spend reservation BEFORE any upstream connect
+            let reservation = match self.spend_tracker.reserve_spend(
+                cand_model,
+                selection.tier,
+                est_prompt,
+                max_comp,
+                &limits,
+            ) {
+                Ok(res) => res,
+                Err(block) => {
+                    if idx > 0 {
+                        if let Some(prev) = last_failure {
+                            return prev;
+                        }
+                    }
+                    return self
+                        .handle_spend_block(&req.client_name, selection.tier, block)
+                        .await;
+                }
+            };
+
+            match self
+                .execute_cloud_proxy_attempt(
+                    &req,
+                    cand_provider,
+                    cand_model,
+                    selection.tier,
+                    selection.downshifted,
+                    direct_dlp_hits,
+                    reservation,
+                    limits.clone(),
+                )
+                .await
+            {
+                Ok(outcome) => return outcome,
+                Err(failure) => {
+                    let can_retry =
+                        failure.failover_eligible && allow_failover && idx + 1 < candidates.len();
+                    if can_retry {
+                        warn!(
+                            provider = %cand_provider,
+                            model = %cand_model,
+                            "Cloud proxy request failed with failover-eligible status; failing over to next configured provider"
+                        );
+                        last_failure = Some(failure.outcome);
+                        continue;
+                    }
+                    return failure.outcome;
+                }
+            }
+        }
+
+        last_failure.unwrap_or_else(|| ProxyExecutionOutcome::ServiceError {
+            status_code: 503,
+            message: "No cloud provider configured".to_string(),
+        })
+    }
+
+    async fn handle_spend_block(
+        &self,
+        client_name: &str,
+        tier: spend::ModelTier,
+        block: spend::SpendBlockReason,
+    ) -> crate::proxy::ProxyExecutionOutcome {
+        use crate::proxy::ProxyExecutionOutcome;
+        use spend::SpendBlockReason;
+
+        let (reason, estimated_usd, choices) = match &block {
+            SpendBlockReason::RunawayVelocity { worst_case_usd, .. } => (
+                "runaway_paused",
+                *worst_case_usd,
+                vec!["approve_bump".to_string(), "deny".to_string()],
+            ),
+            SpendBlockReason::RunawayLoop { .. } => (
+                "runaway_paused",
+                0.0,
+                vec!["approve_bump".to_string(), "deny".to_string()],
+            ),
+            SpendBlockReason::HardCeilingExceeded { projected_usd, .. } => (
+                "budget_exceeded",
+                *projected_usd,
+                vec!["approve_bump".to_string(), "deny".to_string()],
+            ),
+            SpendBlockReason::SoftTargetExceeded { projected_usd, .. } => (
+                "approval_required",
+                *projected_usd,
+                vec![
+                    "approve_bump".to_string(),
+                    "run_cheap".to_string(),
+                    "run_local".to_string(),
+                    "deny".to_string(),
+                ],
+            ),
+            SpendBlockReason::SingleCallThreshold { worst_case_usd, .. } => (
+                "approval_required",
+                *worst_case_usd,
+                vec![
+                    "approve_bump".to_string(),
+                    "run_cheap".to_string(),
+                    "run_local".to_string(),
+                    "deny".to_string(),
+                ],
+            ),
         };
+
+        // Pending approvals reserve $0!
+        let approval = self
+            .spend_approvals
+            .insert(
+                client_name,
+                reason,
+                estimated_usd,
+                tier.as_str(),
+                choices.clone(),
+            )
+            .await;
+
+        if let Some(bus) = &self.event_bus {
+            let _ = bus.send(crate::events::SystemEvent::SpendApprovalRequired {
+                id: approval.id.clone(),
+                scope: approval.scope.clone(),
+                reason: reason.to_string(),
+                estimated_usd,
+                choices: choices.clone(),
+            });
+        }
+
+        ProxyExecutionOutcome::PaymentRequired {
+            error_type: reason.to_string(),
+            message: format!("Spend governance blocked request: {:?}", block),
+            approval_id: Some(approval.id),
+            choices,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_cloud_proxy_attempt(
+        &self,
+        req: &crate::proxy::ProxyRequest,
+        provider_id: &str,
+        model: &str,
+        tier: spend::ModelTier,
+        downshifted: bool,
+        direct_dlp_hits: usize,
+        reservation: spend::SpendReservation,
+        limits: spend::SpendLimits,
+    ) -> std::result::Result<crate::proxy::ProxyExecutionOutcome, CloudProxyAttemptFailure> {
+        use crate::proxy::protocol::{
+            anthropic_to_openai_chat_request, anthropic_to_openai_chat_response,
+            extract_anthropic_usage, extract_openai_chat_usage, extract_openai_responses_usage,
+            openai_chat_to_anthropic_request, openai_chat_to_anthropic_response,
+            openai_chat_to_responses_response, prepare_passthrough_body,
+            responses_to_openai_chat_request, text_to_protocol_response, ProxyProtocol,
+        };
+        use crate::proxy::{ProxyExecutionOutcome, ProxyMetadata};
+        use providers::ProviderApi;
+        use spend::TokenUsage;
 
         // 5. Determine upstream wire protocol and execute (passthrough or translated)
         let default_api = self
             .provider_registry
-            .provider_api(&provider_id)
+            .provider_api(provider_id)
             .unwrap_or(ProviderApi::OpenAiCompletions);
         let upstream_api = if req.protocol == ProxyProtocol::OpenAiResponses
-            && self.provider_registry.supports_responses_api(&provider_id)
+            && self.provider_registry.supports_responses_api(provider_id)
         {
             ProviderApi::OpenAiResponses
         } else {
@@ -2185,10 +2327,10 @@ Reply (1-2 sentences max):"#,
             };
             return self
                 .execute_fallback_cloud_proxy(
-                    &provider_id,
-                    &model,
-                    selection.tier,
-                    selection.downshifted,
+                    provider_id,
+                    model,
+                    tier,
+                    downshifted,
                     direct_dlp_hits,
                     req.protocol,
                     req.stream,
@@ -2210,31 +2352,34 @@ Reply (1-2 sentences max):"#,
         );
 
         let body_bytes = if is_passthrough {
-            match prepare_passthrough_body(req.protocol, &req.raw_payload, &model, req.stream) {
+            match prepare_passthrough_body(req.protocol, &req.raw_payload, model, req.stream) {
                 Ok(b) => b,
                 Err(e) => {
-                    drop(reservation);
-                    return ProxyExecutionOutcome::ServiceError {
-                        status_code: 400,
-                        message: e.to_string(),
-                    };
+                    reservation.cancel();
+                    return Err(CloudProxyAttemptFailure {
+                        failover_eligible: false,
+                        outcome: ProxyExecutionOutcome::ServiceError {
+                            status_code: 400,
+                            message: e.to_string(),
+                        },
+                    });
                 }
             }
         } else {
             let translated_json = match (req.protocol, upstream_api) {
                 (ProxyProtocol::OpenAiChat, ProviderApi::AnthropicMessages) => {
-                    openai_chat_to_anthropic_request(&req.raw_payload, &model, req.stream)
+                    openai_chat_to_anthropic_request(&req.raw_payload, model, req.stream)
                 }
                 (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiCompletions) => {
-                    anthropic_to_openai_chat_request(&req.raw_payload, &model, req.stream)
+                    anthropic_to_openai_chat_request(&req.raw_payload, model, req.stream)
                 }
                 (ProxyProtocol::OpenAiResponses, ProviderApi::OpenAiCompletions) => {
-                    responses_to_openai_chat_request(&req.raw_payload, &model, req.stream)
+                    responses_to_openai_chat_request(&req.raw_payload, model, req.stream)
                 }
                 (ProxyProtocol::OpenAiResponses, ProviderApi::AnthropicMessages) => {
                     let chat =
-                        responses_to_openai_chat_request(&req.raw_payload, &model, req.stream);
-                    openai_chat_to_anthropic_request(&chat, &model, req.stream)
+                        responses_to_openai_chat_request(&req.raw_payload, model, req.stream);
+                    openai_chat_to_anthropic_request(&chat, model, req.stream)
                 }
                 (ProxyProtocol::OpenAiChat, ProviderApi::OpenAiResponses)
                 | (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiResponses) => {
@@ -2245,10 +2390,10 @@ Reply (1-2 sentences max):"#,
                     };
                     return self
                         .execute_fallback_cloud_proxy(
-                            &provider_id,
-                            &model,
-                            selection.tier,
-                            selection.downshifted,
+                            provider_id,
+                            model,
+                            tier,
+                            downshifted,
                             direct_dlp_hits,
                             req.protocol,
                             req.stream,
@@ -2263,11 +2408,14 @@ Reply (1-2 sentences max):"#,
             match serde_json::to_vec(&translated_json) {
                 Ok(b) => b,
                 Err(e) => {
-                    drop(reservation);
-                    return ProxyExecutionOutcome::ServiceError {
-                        status_code: 500,
-                        message: e.to_string(),
-                    };
+                    reservation.cancel();
+                    return Err(CloudProxyAttemptFailure {
+                        failover_eligible: false,
+                        outcome: ProxyExecutionOutcome::ServiceError {
+                            status_code: 500,
+                            message: e.to_string(),
+                        },
+                    });
                 }
             }
         };
@@ -2276,9 +2424,9 @@ Reply (1-2 sentences max):"#,
             .provider_registry
             .send_raw_json(
                 &self.http_client,
-                &provider_id,
+                provider_id,
                 Some(upstream_api),
-                &model,
+                model,
                 body_bytes,
                 &req.passthrough_headers,
             )
@@ -2287,11 +2435,14 @@ Reply (1-2 sentences max):"#,
             Ok(r) => r,
             Err(e) => {
                 self.spend_tracker.record_upstream_failure();
-                drop(reservation);
-                return ProxyExecutionOutcome::ServiceError {
-                    status_code: 502,
-                    message: e.to_string(),
-                };
+                reservation.cancel();
+                return Err(CloudProxyAttemptFailure {
+                    failover_eligible: false,
+                    outcome: ProxyExecutionOutcome::ServiceError {
+                        status_code: 502,
+                        message: e.to_string(),
+                    },
+                });
             }
         };
 
@@ -2308,18 +2459,20 @@ Reply (1-2 sentences max):"#,
             if status.is_server_error() || status_code == 429 {
                 self.spend_tracker.record_upstream_failure();
             }
-            drop(reservation);
+            // Zero-cost rollback: failed 4xx/5xx upstream responses must NEVER charge spend.
+            reservation.cancel();
+            let failover_eligible = is_failover_status(status_code);
             let report = self.spend_tracker.report(&limits);
             let meta = ProxyMetadata {
-                tier: selection.tier.as_str().to_string(),
-                model,
+                tier: tier.as_str().to_string(),
+                model: model.to_string(),
                 budget_state: report.budget_state.as_str().to_string(),
                 spend_today_usd: report.spent_today_usd,
-                downshifted: selection.downshifted,
+                downshifted,
                 dlp_hits: direct_dlp_hits,
             };
-            if err_bytes.is_empty() {
-                return ProxyExecutionOutcome::ServiceError {
+            let outcome = if err_bytes.is_empty() {
+                ProxyExecutionOutcome::ServiceError {
                     status_code: if status.is_server_error() {
                         502
                     } else {
@@ -2329,25 +2482,30 @@ Reply (1-2 sentences max):"#,
                         "Upstream provider '{}' returned HTTP {}",
                         provider_id, status
                     ),
-                };
-            }
-            return ProxyExecutionOutcome::Complete {
-                meta,
-                status_code,
-                content_type,
-                body: err_bytes,
+                }
+            } else {
+                ProxyExecutionOutcome::Complete {
+                    meta,
+                    status_code,
+                    content_type,
+                    body: err_bytes,
+                }
             };
+            return Err(CloudProxyAttemptFailure {
+                failover_eligible,
+                outcome,
+            });
         }
 
         if req.stream {
             self.maybe_emit_pacing_change(&limits);
             let report = self.spend_tracker.report(&limits);
             let meta = ProxyMetadata {
-                tier: selection.tier.as_str().to_string(),
-                model: model.clone(),
+                tier: tier.as_str().to_string(),
+                model: model.to_string(),
                 budget_state: report.budget_state.as_str().to_string(),
                 spend_today_usd: report.spent_today_usd,
-                downshifted: selection.downshifted,
+                downshifted,
                 dlp_hits: direct_dlp_hits,
             };
             let mode = if is_passthrough {
@@ -2356,23 +2514,29 @@ Reply (1-2 sentences max):"#,
                 match (req.protocol, upstream_api) {
                     (ProxyProtocol::OpenAiChat, ProviderApi::AnthropicMessages) => {
                         ProxySseMode::AnthropicToOpenAi(
-                            crate::proxy::protocol::AnthropicToOpenAiSseTranslator::new(model),
+                            crate::proxy::protocol::AnthropicToOpenAiSseTranslator::new(
+                                model.to_string(),
+                            ),
                         )
                     }
                     (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiCompletions) => {
                         ProxySseMode::OpenAiToAnthropic(
-                            crate::proxy::protocol::OpenAiToAnthropicSseTranslator::new(model),
+                            crate::proxy::protocol::OpenAiToAnthropicSseTranslator::new(
+                                model.to_string(),
+                            ),
                         )
                     }
                     (ProxyProtocol::OpenAiResponses, ProviderApi::OpenAiCompletions) => {
                         ProxySseMode::OpenAiChatToResponses(
-                            crate::proxy::protocol::OpenAiChatToResponsesSseTranslator::new(model),
+                            crate::proxy::protocol::OpenAiChatToResponsesSseTranslator::new(
+                                model.to_string(),
+                            ),
                         )
                     }
                     _ => ProxySseMode::Passthrough(upstream_api),
                 }
             };
-            return ProxyExecutionOutcome::Stream {
+            return Ok(ProxyExecutionOutcome::Stream {
                 meta,
                 content_type: "text/event-stream".to_string(),
                 stream: Box::pin(RawSseProxyStream::new(
@@ -2384,7 +2548,7 @@ Reply (1-2 sentences max):"#,
                     limits,
                     self.last_pacing.clone(),
                 )),
-            };
+            });
         }
 
         // Non-streaming 2xx response
@@ -2392,11 +2556,14 @@ Reply (1-2 sentences max):"#,
             Ok(b) => b.to_vec(),
             Err(e) => {
                 self.spend_tracker.record_upstream_failure();
-                drop(reservation);
-                return ProxyExecutionOutcome::ServiceError {
-                    status_code: 502,
-                    message: format!("Failed reading upstream response: {e}"),
-                };
+                reservation.cancel();
+                return Err(CloudProxyAttemptFailure {
+                    failover_eligible: false,
+                    outcome: ProxyExecutionOutcome::ServiceError {
+                        status_code: 502,
+                        message: format!("Failed reading upstream response: {e}"),
+                    },
+                });
             }
         };
 
@@ -2414,11 +2581,11 @@ Reply (1-2 sentences max):"#,
         self.maybe_emit_pacing_change(&limits);
         let report = self.spend_tracker.report(&limits);
         let meta = ProxyMetadata {
-            tier: selection.tier.as_str().to_string(),
-            model: model.clone(),
+            tier: tier.as_str().to_string(),
+            model: model.to_string(),
             budget_state: report.budget_state.as_str().to_string(),
             spend_today_usd: report.spent_today_usd,
-            downshifted: selection.downshifted,
+            downshifted,
             dlp_hits: direct_dlp_hits,
         };
 
@@ -2427,29 +2594,29 @@ Reply (1-2 sentences max):"#,
         } else {
             let translated = match (req.protocol, upstream_api) {
                 (ProxyProtocol::OpenAiChat, ProviderApi::AnthropicMessages) => {
-                    anthropic_to_openai_chat_response(&parsed_json, &model)
+                    anthropic_to_openai_chat_response(&parsed_json, model)
                 }
                 (ProxyProtocol::AnthropicMessages, ProviderApi::OpenAiCompletions) => {
-                    openai_chat_to_anthropic_response(&parsed_json, &model)
+                    openai_chat_to_anthropic_response(&parsed_json, model)
                 }
                 (ProxyProtocol::OpenAiResponses, ProviderApi::OpenAiCompletions) => {
-                    openai_chat_to_responses_response(&parsed_json, &model)
+                    openai_chat_to_responses_response(&parsed_json, model)
                 }
                 (ProxyProtocol::OpenAiResponses, ProviderApi::AnthropicMessages) => {
-                    let chat = anthropic_to_openai_chat_response(&parsed_json, &model);
-                    openai_chat_to_responses_response(&chat, &model)
+                    let chat = anthropic_to_openai_chat_response(&parsed_json, model);
+                    openai_chat_to_responses_response(&chat, model)
                 }
-                _ => text_to_protocol_response(req.protocol, "", &model, usage),
+                _ => text_to_protocol_response(req.protocol, "", model, usage),
             };
             serde_json::to_vec(&translated).unwrap_or(raw_bytes)
         };
 
-        ProxyExecutionOutcome::Complete {
+        Ok(ProxyExecutionOutcome::Complete {
             meta,
             status_code: 200,
             content_type: "application/json".to_string(),
             body: out_bytes,
-        }
+        })
     }
 
     async fn execute_local_proxy_request(
@@ -2706,7 +2873,7 @@ Reply (1-2 sentences max):"#,
         prompt: &str,
         reservation: spend::SpendReservation,
         limits: spend::SpendLimits,
-    ) -> crate::proxy::ProxyExecutionOutcome {
+    ) -> std::result::Result<crate::proxy::ProxyExecutionOutcome, CloudProxyAttemptFailure> {
         use crate::proxy::protocol::text_to_protocol_response;
         use crate::proxy::{ProxyExecutionOutcome, ProxyMetadata};
 
@@ -2727,7 +2894,7 @@ Reply (1-2 sentences max):"#,
                         downshifted,
                         dlp_hits,
                     };
-                    ProxyExecutionOutcome::Stream {
+                    Ok(ProxyExecutionOutcome::Stream {
                         meta,
                         content_type: "text/event-stream".to_string(),
                         stream: Box::pin(FallbackAccountedProxyStream::new(
@@ -2740,16 +2907,9 @@ Reply (1-2 sentences max):"#,
                             limits,
                             self.last_pacing.clone(),
                         )),
-                    }
+                    })
                 }
-                Err(e) => {
-                    self.spend_tracker.record_upstream_failure();
-                    drop(reservation);
-                    ProxyExecutionOutcome::ServiceError {
-                        status_code: 502,
-                        message: e.to_string(),
-                    }
-                }
+                Err(e) => Err(self.classify_fallback_cloud_error(e, reservation)),
             }
         } else {
             match self
@@ -2782,22 +2942,50 @@ Reply (1-2 sentences max):"#,
                         },
                     ))
                     .unwrap_or_default();
-                    ProxyExecutionOutcome::Complete {
+                    Ok(ProxyExecutionOutcome::Complete {
                         meta,
                         status_code: 200,
                         content_type: "application/json".to_string(),
                         body,
-                    }
+                    })
                 }
-                Err(e) => {
-                    self.spend_tracker.record_upstream_failure();
-                    drop(reservation);
-                    ProxyExecutionOutcome::ServiceError {
-                        status_code: 502,
-                        message: e.to_string(),
-                    }
-                }
+                Err(e) => Err(self.classify_fallback_cloud_error(e, reservation)),
             }
+        }
+    }
+
+    fn classify_fallback_cloud_error(
+        &self,
+        err: anyhow::Error,
+        reservation: spend::SpendReservation,
+    ) -> CloudProxyAttemptFailure {
+        use crate::proxy::ProxyExecutionOutcome;
+
+        reservation.cancel();
+        if let Some(http_err) = err.downcast_ref::<providers::UpstreamHttpError>() {
+            let code = http_err.status.as_u16();
+            if http_err.status.is_server_error() || code == 429 {
+                self.spend_tracker.record_upstream_failure();
+            }
+            return CloudProxyAttemptFailure {
+                failover_eligible: is_failover_status(code),
+                outcome: ProxyExecutionOutcome::ServiceError {
+                    status_code: if http_err.status.is_server_error() {
+                        502
+                    } else {
+                        code
+                    },
+                    message: http_err.to_string(),
+                },
+            };
+        }
+        self.spend_tracker.record_upstream_failure();
+        CloudProxyAttemptFailure {
+            failover_eligible: false,
+            outcome: ProxyExecutionOutcome::ServiceError {
+                status_code: 502,
+                message: err.to_string(),
+            },
         }
     }
 
@@ -2908,6 +3096,15 @@ Provide a concise final response based on these tool results."#,
     async fn has_cloud_api(&self) -> bool {
         self.active_cloud.read().await.is_some()
     }
+}
+
+struct CloudProxyAttemptFailure {
+    failover_eligible: bool,
+    outcome: crate::proxy::ProxyExecutionOutcome,
+}
+
+fn is_failover_status(status_code: u16) -> bool {
+    status_code == 404 || status_code == 429 || (500..=599).contains(&status_code)
 }
 
 fn openai_compat_chat_completions_url(base_url: &str) -> String {
@@ -5567,6 +5764,368 @@ mod tests {
         assert!(local_captured.lock().await.len() >= 8);
         assert_eq!(cloud_captured.load(std::sync::atomic::Ordering::SeqCst), 4);
         cloud_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_failed_4xx_5xx_upstream_releases_spend_reservation_zero_cost() {
+        for status_code in [404u16, 500u16, 401u16, 429u16] {
+            let (base_url, _captured, handle) = spawn_recording_mock_server(move |_req| {
+                let body = serde_json::json!({
+                    "error": { "message": format!("mock {status_code}") }
+                })
+                .to_string();
+                (status_code, "application/json", body)
+            })
+            .await;
+
+            let (cfg, dir) = cloud_test_config(format!("{base_url}/v1"), "gpt-4o");
+            let router = AiRouter::cloud_only_with_env(&cfg, |_| None).await.unwrap();
+
+            let outcome = router
+                .execute_proxy_request(crate::proxy::ProxyRequest {
+                    client_name: "test-client".to_string(),
+                    protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                    requested_model: "auto".to_string(),
+                    raw_payload: serde_json::json!({
+                        "model": "auto",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 100
+                    }),
+                    routing_query: "hi".to_string(),
+                    estimated_prompt_tokens: 10,
+                    max_tokens: 100,
+                    ..Default::default()
+                })
+                .await;
+
+            match outcome {
+                crate::proxy::ProxyExecutionOutcome::Complete {
+                    meta,
+                    status_code: returned_status,
+                    ..
+                } => {
+                    assert_eq!(returned_status, status_code);
+                    assert_eq!(meta.spend_today_usd, 0.0);
+                }
+                _ => panic!("expected Complete error payload for {status_code}"),
+            }
+
+            let spent = router.cloud_spend_today().await;
+            assert_eq!(
+                spent, 0.0,
+                "failed {status_code} response must charge $0.00, got {spent}"
+            );
+            let report = router.spend_report();
+            assert_eq!(report.spent_today_usd, 0.0);
+            assert_eq!(report.spent_month_usd, 0.0);
+            assert_eq!(report.in_flight_usd, 0.0);
+
+            handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cross_provider_failover_on_404_429_5xx_and_respects_pinned_model() {
+        // Primary: venice (returns 404), Fallback 1: anthropic (returns 503), Fallback 2: openai (returns 200)
+        let (venice_url, venice_reqs, venice_handle) = spawn_recording_mock_server(|_req| {
+            (
+                404,
+                "application/json",
+                r#"{"error":{"message":"model retired"}}"#.to_string(),
+            )
+        })
+        .await;
+        let (anth_url, anth_reqs, anth_handle) = spawn_recording_mock_server(|_req| {
+            (
+                503,
+                "application/json",
+                r#"{"error":{"message":"overloaded"}}"#.to_string(),
+            )
+        })
+        .await;
+        let (oai_url, oai_reqs, oai_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let model = v["model"].as_str().unwrap_or("");
+            let body = serde_json::json!({
+                "id": "chatcmpl-failover",
+                "object": "chat.completion",
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("ok-from-{model}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("mycel-failover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            cloud_provider: "venice".to_string(),
+            ..MycelConfig::default()
+        };
+        cfg.providers.insert(
+            "venice".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("{venice_url}/v1")),
+                api_key: Some("v-key".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "anthropic".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(anth_url),
+                api_key: Some("a-key".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("{oai_url}/v1")),
+                api_key: Some("o-key".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = AiRouter::cloud_only_with_env(&cfg, |_| None).await.unwrap();
+
+        // 1. Unpinned `auto` fails over venice(404) -> anthropic(503) -> openai(200)
+        let outcome = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "test".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "auto".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 64
+                }),
+                routing_query: "hello".to_string(),
+                estimated_prompt_tokens: 4,
+                max_tokens: 64,
+                ..Default::default()
+            })
+            .await;
+
+        match outcome {
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                meta,
+                status_code,
+                body,
+                ..
+            } => {
+                assert_eq!(status_code, 200);
+                assert_eq!(meta.model, "gpt-4o-mini");
+                assert!(String::from_utf8_lossy(&body).contains("ok-from-gpt-4o-mini"));
+            }
+            _ => panic!("expected failover Complete 200 from openai"),
+        }
+        assert_eq!(venice_reqs.lock().await.len(), 1);
+        assert_eq!(anth_reqs.lock().await.len(), 1);
+        assert_eq!(oai_reqs.lock().await.len(), 1);
+
+        // Only openai's actual usage was charged; venice(404) and anthropic(503) charged $0.00.
+        let expected_oai = spend::pricing_for("gpt-4o-mini").cost_usd_usage(spend::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            ..Default::default()
+        });
+        assert!((router.cloud_spend_today().await - expected_oai).abs() < 1e-9);
+
+        // 2. Explicit pinned provider/model does NOT fail over
+        let pinned_outcome = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "test".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "venice/llama-3.3-70b".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "venice/llama-3.3-70b",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 64
+                }),
+                routing_query: "hello".to_string(),
+                estimated_prompt_tokens: 4,
+                max_tokens: 64,
+                ..Default::default()
+            })
+            .await;
+
+        match pinned_outcome {
+            crate::proxy::ProxyExecutionOutcome::Complete { status_code, .. } => {
+                assert_eq!(status_code, 404);
+            }
+            _ => panic!("expected 404 when explicit provider/model is pinned"),
+        }
+        assert_eq!(venice_reqs.lock().await.len(), 2);
+        assert_eq!(anth_reqs.lock().await.len(), 1);
+        assert_eq!(oai_reqs.lock().await.len(), 1);
+
+        venice_handle.abort();
+        anth_handle.abort();
+        oai_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_live_provider_hot_switch_reflected_immediately_in_proxy() {
+        let (or_url, or_reqs, or_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let model = v["model"].as_str().unwrap_or("");
+            let body = serde_json::json!({
+                "id": "or-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("openrouter:{model}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let (venice_url, venice_reqs, venice_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let model = v["model"].as_str().unwrap_or("");
+            let body = serde_json::json!({
+                "id": "ven-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("venice:{model}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("mycel-hotswitch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            cloud_provider: "openrouter".to_string(),
+            ..MycelConfig::default()
+        };
+        cfg.providers.insert(
+            "openrouter".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("{or_url}/v1")),
+                api_key: Some("or-key".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "venice".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("{venice_url}/v1")),
+                api_key: Some("ven-key".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = AiRouter::cloud_only_with_env(&cfg, |_| None).await.unwrap();
+
+        // Bind a live ProxyServer sharing `router`
+        let proxy_cfg = crate::proxy::ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            clients: vec![crate::proxy::ProxyClientConfig {
+                name: "default".to_string(),
+                key: "hot-tok".to_string(),
+                ..Default::default()
+            }],
+            ..crate::proxy::ProxyConfig::default()
+        };
+        let server = Arc::new(
+            crate::proxy::ProxyServer::bind(proxy_cfg, router.clone())
+                .await
+                .unwrap(),
+        );
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let sj = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        let payload =
+            r#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
+
+        // 1. Initial provider is openrouter (cheap model openai/gpt-4o-mini)
+        let (s1, h1, b1) =
+            http_post_raw(addr, "/v1/chat/completions", Some("hot-tok"), payload).await;
+        assert_eq!(s1, 200, "body: {b1}");
+        assert!(b1.contains("openrouter:openai/gpt-4o-mini"));
+        assert!(h1
+            .to_ascii_lowercase()
+            .contains("x-mycel-model: openai/gpt-4o-mini"));
+        assert_eq!(or_reqs.lock().await.len(), 1);
+        assert_eq!(venice_reqs.lock().await.len(), 0);
+
+        // 2. Live switch via AiRouter::set_cloud_provider (same method IPC `fylgia provider` invokes)
+        router
+            .set_cloud_provider("venice", Some("llama-3.3-70b"))
+            .await
+            .unwrap();
+
+        // 3. Next proxy request immediately routes to venice / llama-3.3-70b without restart!
+        let (s2, h2, b2) =
+            http_post_raw(addr, "/v1/chat/completions", Some("hot-tok"), payload).await;
+        assert_eq!(s2, 200, "body: {b2}");
+        assert!(b2.contains("venice:llama-3.3-70b"));
+        assert!(h2
+            .to_ascii_lowercase()
+            .contains("x-mycel-model: llama-3.3-70b"));
+        assert_eq!(or_reqs.lock().await.len(), 1);
+        assert_eq!(venice_reqs.lock().await.len(), 1);
+
+        // 4. `execute_proxy_request` directly also uses venice/llama-3.3-70b for fylgia/frontier
+        let outcome = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "default".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "fylgia/frontier".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "fylgia/frontier",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16
+                }),
+                routing_query: "hi".to_string(),
+                estimated_prompt_tokens: 4,
+                max_tokens: 16,
+                ..Default::default()
+            })
+            .await;
+        match outcome {
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                meta,
+                status_code,
+                body,
+                ..
+            } => {
+                assert_eq!(status_code, 200);
+                assert_eq!(meta.model, "llama-3.3-70b");
+                assert!(String::from_utf8_lossy(&body).contains("venice:llama-3.3-70b"));
+            }
+            _ => panic!("expected Complete from venice after hot-switch"),
+        }
+        assert_eq!(venice_reqs.lock().await.len(), 2);
+
+        server.shutdown();
+        let _ = sj.await;
+        or_handle.abort();
+        venice_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

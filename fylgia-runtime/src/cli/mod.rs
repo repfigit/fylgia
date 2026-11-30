@@ -1633,6 +1633,7 @@ pub struct UpReport {
     pub env_file_path: PathBuf,
     pub env_file_written: bool,
     pub env_file_exists: bool,
+    pub imported_pi_providers: Vec<(String, String)>,
     pub status: UpWriteStatus,
     pub port: u16,
     pub daily_target_usd: f64,
@@ -1814,6 +1815,120 @@ fn save_env_key_0600(path: &Path, env_var: &str, value: &str) -> Result<()> {
     let mut content = lines.join("\n");
     content.push('\n');
     write_secret_file_0600(path, &content)
+}
+
+/// Discovered upstream API key from `~/.pi/agent/auth.json`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DiscoveredPiAuthKey {
+    pub provider_id: String,
+    pub env_var: String,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for DiscoveredPiAuthKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveredPiAuthKey")
+            .field("provider_id", &self.provider_id)
+            .field("env_var", &self.env_var)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Discover static API keys from a Pi `auth.json` file (`~/.pi/agent/auth.json`).
+///
+/// Supports `{"<provider>": {"type": "api_key", "key": "..."}}`, `apiKey` /
+/// `api_key` fields, or bare string values. Skips OAuth entries, env-var
+/// placeholders, and local proxy entries (`fylgia` / `mycel`).
+pub fn discover_pi_auth_keys(auth_json_path: &Path) -> Vec<DiscoveredPiAuthKey> {
+    let Ok(raw) = std::fs::read_to_string(auth_json_path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+
+    let registry = crate::ai::providers::ProviderRegistry::from_config_with_env(
+        &crate::config::MycelConfig::default(),
+        |_| None,
+    );
+    let mut provider_env: HashMap<String, String> = HashMap::new();
+    for summary in registry.list_summaries() {
+        if summary.id != "llama-cpp" && !summary.env_var.is_empty() {
+            provider_env.insert(summary.id, summary.env_var);
+        }
+    }
+
+    let mut by_env: HashMap<String, DiscoveredPiAuthKey> = HashMap::new();
+    for (raw_provider, entry) in map {
+        let trimmed_raw = raw_provider.trim().to_ascii_lowercase();
+        if trimmed_raw.is_empty() || trimmed_raw == "fylgia" || trimmed_raw == "mycel" {
+            continue;
+        }
+        let provider_id = match trimmed_raw.as_str() {
+            "gemini" | "google-gemini" => "google",
+            "z-ai" => "zai",
+            "moonshot" => "moonshotai",
+            other => other,
+        };
+        let Some(env_var) = provider_env.get(provider_id) else {
+            continue;
+        };
+
+        let raw_key = match entry {
+            serde_json::Value::String(s) => Some(s),
+            serde_json::Value::Object(obj) => {
+                if obj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("oauth"))
+                {
+                    None
+                } else {
+                    obj.get("key")
+                        .or_else(|| obj.get("apiKey"))
+                        .or_else(|| obj.get("api_key"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                }
+            }
+            _ => None,
+        };
+
+        let Some(secret) = raw_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        if secret.starts_with("env:") || secret.starts_with('$') || secret.starts_with('!') {
+            continue;
+        }
+
+        let replace = match by_env.get(env_var) {
+            None => true,
+            Some(existing) => existing.provider_id != trimmed_raw && provider_id == trimmed_raw,
+        };
+        if replace {
+            by_env.insert(
+                env_var.clone(),
+                DiscoveredPiAuthKey {
+                    provider_id: provider_id.to_string(),
+                    env_var: env_var.clone(),
+                    api_key: secret,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<DiscoveredPiAuthKey> = by_env.into_values().collect();
+    out.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+    out
+}
+
+fn default_pi_auth_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".pi/agent/auth.json"))
 }
 
 pub fn detect_env_providers_with<F>(env: F) -> (Vec<DetectedEnvProvider>, Option<(String, String)>)
@@ -2204,10 +2319,51 @@ fn prompt_provider_key<R: BufRead, W: Write>(
     Ok(Some((env_var.to_string(), key)))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_up_with_full_options<F, R, W, S, H, P>(
     args: &UpArgs,
     paths: UpPaths,
+    is_tty: bool,
+    env: F,
+    reader: &mut R,
+    prompt_out: &mut W,
+    endpoints: &local_models::LocalServerEndpoints,
+    proxy_probe_port: u16,
+    install_service_fn: S,
+    detect_hw_fn: H,
+    pull_model_fn: P,
+) -> Result<UpReport>
+where
+    F: Fn(&str) -> Option<String>,
+    R: BufRead,
+    W: Write,
+    S: FnOnce(bool) -> Result<service::ServiceActionReport>,
+    H: FnOnce() -> local_models::HardwareProfile,
+    P: FnMut(&str) -> Result<()>,
+{
+    execute_up_with_pi_auth(
+        args,
+        paths,
+        None,
+        is_tty,
+        env,
+        reader,
+        prompt_out,
+        endpoints,
+        proxy_probe_port,
+        install_service_fn,
+        detect_hw_fn,
+        pull_model_fn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_up_with_pi_auth<F, R, W, S, H, P>(
+    args: &UpArgs,
+    paths: UpPaths,
+    pi_auth_path: Option<&Path>,
     is_tty: bool,
     env: F,
     reader: &mut R,
@@ -2240,7 +2396,7 @@ where
         resolve_or_create_proxy_token(&paths.proxy_token_path, args.dry_run, &env)?;
     let proxy_key_set = matches!(proxy_token_status, ProxyTokenStatus::FromEnv);
 
-    // Step 2 — Auto-detect cloud env vars, saved env file, & local LLM servers
+    // Step 2 — Auto-detect cloud env vars, saved env file, Pi auth.json, & local LLM servers
     let mut env_file_map = if paths.env_file_path.exists() {
         read_env_file_map(&paths.env_file_path)
     } else if let Some(legacy_env) = legacy_mycel_fallback_path(&paths.env_file_path, "env") {
@@ -2249,6 +2405,51 @@ where
         HashMap::new()
     };
     let mut env_file_written = false;
+    let mut imported_pi_providers: Vec<(String, String)> = Vec::new();
+
+    if let Some(auth_path) = pi_auth_path {
+        let importable: Vec<DiscoveredPiAuthKey> = discover_pi_auth_keys(auth_path)
+            .into_iter()
+            .filter(|k| {
+                !env_file_map.contains_key(&k.env_var)
+                    && env(&k.env_var).map(|v| v.trim().is_empty()).unwrap_or(true)
+            })
+            .collect();
+
+        if !importable.is_empty() {
+            let should_import = if interactive {
+                writeln!(
+                    prompt_out,
+                    "\nDetected existing API keys in {}:",
+                    auth_path.display()
+                )?;
+                for item in &importable {
+                    writeln!(prompt_out, "  - {} ({})", item.provider_id, item.env_var)?;
+                }
+                prompt_yes_no(
+                    reader,
+                    prompt_out,
+                    &format!(
+                        "Import these {} key(s) into {} (0600)? [Y/n]: ",
+                        importable.len(),
+                        paths.env_file_path.display()
+                    ),
+                    true,
+                )?
+            } else {
+                args.yes && !args.dry_run
+            };
+
+            if should_import {
+                for item in importable {
+                    save_env_key_0600(&paths.env_file_path, &item.env_var, &item.api_key)?;
+                    env_file_map.insert(item.env_var.clone(), item.api_key);
+                    imported_pi_providers.push((item.provider_id, item.env_var));
+                    env_file_written = true;
+                }
+            }
+        }
+    }
 
     let (mut detected_providers, mut primary_selection) =
         detect_env_providers_with(|k| env(k).or_else(|| env_file_map.get(k).cloned()));
@@ -2387,6 +2588,7 @@ where
         env_file_path: paths.env_file_path,
         env_file_written,
         env_file_exists,
+        imported_pi_providers,
         status,
         port: args.port,
         daily_target_usd: args.daily_target,
@@ -2705,11 +2907,25 @@ pub fn format_up_report(report: &UpReport) -> String {
     }
 
     if report.env_file_written {
-        let _ = writeln!(
-            out,
-            "Saved provider key to {} (0600)",
-            report.env_file_path.display()
-        );
+        if !report.imported_pi_providers.is_empty() {
+            let names: Vec<String> = report
+                .imported_pi_providers
+                .iter()
+                .map(|(p, e)| format!("{p} ({e})"))
+                .collect();
+            let _ = writeln!(
+                out,
+                "Imported Pi auth keys into {} (0600): {}",
+                report.env_file_path.display(),
+                names.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Saved provider key to {} (0600)",
+                report.env_file_path.display()
+            );
+        }
     }
 
     let path_str = report.config_path.display();
@@ -2833,9 +3049,11 @@ async fn cmd_up(args: &UpArgs) -> Result<()> {
     let mut stdout = std::io::stdout();
 
     let endpoints = local_models::LocalServerEndpoints::default();
-    let report = execute_up_with_full_options(
+    let pi_auth = default_pi_auth_path();
+    let report = execute_up_with_pi_auth(
         args,
         paths,
+        pi_auth.as_deref(),
         is_tty,
         |k| std::env::var(k).ok(),
         &mut reader,
@@ -5194,6 +5412,220 @@ mod tests {
         let disk_cfg2: crate::config::MycelConfig =
             toml::from_str(&std::fs::read_to_string(&paths2.config_path).unwrap()).unwrap();
         assert!(!disk_cfg2.ai.local_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_up_discovers_and_imports_pi_auth_json_keys_0600() {
+        let dir = std::env::temp_dir().join(format!("fylgia-pi-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+
+        let auth_json = serde_json::json!({
+            "google": { "type": "api_key", "key": "goog-secret-value-1" },
+            "openrouter": { "type": "api_key", "key": "or-secret-value-2" },
+            "venice": { "type": "api_key", "key": "venice-secret-value-3" },
+            "anthropic": { "type": "api_key", "key": "anth-secret-value-4" },
+            "openai": { "type": "api_key", "key": "oai-secret-value-5" },
+            "deepseek": { "type": "api_key", "key": "ds-secret-value-6" },
+            "groq": { "type": "api_key", "key": "groq-secret-value-7" },
+            "openai-codex": { "type": "oauth", "access": "oauth-should-skip" },
+            "fylgia": { "type": "api_key", "key": "fylgia_local_proxy_skip" },
+            "xai": { "type": "api_key", "key": "env:XAI_API_KEY" }
+        });
+        std::fs::write(
+            &auth_path,
+            serde_json::to_string_pretty(&auth_json).unwrap(),
+        )
+        .unwrap();
+
+        let discovered = discover_pi_auth_keys(&auth_path);
+        assert_eq!(discovered.len(), 7);
+        for (pid, env_var) in [
+            ("anthropic", "ANTHROPIC_API_KEY"),
+            ("deepseek", "DEEPSEEK_API_KEY"),
+            ("google", "GEMINI_API_KEY"),
+            ("groq", "GROQ_API_KEY"),
+            ("openai", "OPENAI_API_KEY"),
+            ("openrouter", "OPENROUTER_API_KEY"),
+            ("venice", "VENICE_API_KEY"),
+        ] {
+            assert!(
+                discovered
+                    .iter()
+                    .any(|k| k.provider_id == pid && k.env_var == env_var),
+                "missing discovered key for {pid}/{env_var}: {discovered:?}"
+            );
+        }
+        // Debug impl must never leak raw secrets
+        let dbg = format!("{discovered:?}");
+        assert!(!dbg.contains("goog-secret-value-1"));
+        assert!(!dbg.contains("or-secret-value-2"));
+
+        // 1. Interactive `fylgia up` offers import (Y) and writes 0600 env file without printing secrets
+        let paths1 = UpPaths {
+            config_path: dir.join("cfg1/config.toml"),
+            proxy_token_path: dir.join("cfg1/proxy.token"),
+            env_file_path: dir.join("cfg1/env"),
+        };
+        let args1 = UpArgs {
+            config: Some(paths1.config_path.clone()),
+            port: 11435,
+            daily_target: 5.0,
+            dry_run: false,
+            yes: false,
+            non_interactive: false,
+            install_service: false,
+            harness: None,
+        };
+        let endpoints = local_models::LocalServerEndpoints {
+            ollama_addr: "127.0.0.1:1".to_string(),
+            lm_studio_addr: String::new(),
+            llama_cpp_addr: "127.0.0.1:1".to_string(),
+            omlx_addr: String::new(),
+        };
+        let mut in1 = std::io::Cursor::new(b"y\nn\n".to_vec());
+        let mut out1 = Vec::new();
+        let report1 = execute_up_with_pi_auth(
+            &args1,
+            paths1.clone(),
+            Some(&auth_path),
+            true,
+            |_| None,
+            &mut in1,
+            &mut out1,
+            &endpoints,
+            1,
+            |_| unreachable!(),
+            local_models::detect_hardware_profile,
+            local_models::run_ollama_pull,
+        )
+        .await
+        .unwrap();
+
+        assert!(report1.env_file_written);
+        assert_eq!(report1.imported_pi_providers.len(), 7);
+        for pid in [
+            "anthropic",
+            "deepseek",
+            "google",
+            "groq",
+            "openai",
+            "openrouter",
+            "venice",
+        ] {
+            assert!(
+                report1.detected_providers.iter().any(|p| p.id == pid),
+                "expected detected provider {pid}"
+            );
+        }
+        assert!(paths1.env_file_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&paths1.env_file_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "env file must have 0600 permissions");
+        }
+
+        let env_disk = std::fs::read_to_string(&paths1.env_file_path).unwrap();
+        assert!(env_disk.contains("GEMINI_API_KEY='goog-secret-value-1'"));
+        assert!(env_disk.contains("OPENROUTER_API_KEY='or-secret-value-2'"));
+        assert!(env_disk.contains("VENICE_API_KEY='venice-secret-value-3'"));
+
+        let prompt_str = String::from_utf8_lossy(&out1);
+        let report_str = format_up_report(&report1);
+        for raw_secret in [
+            "goog-secret-value-1",
+            "or-secret-value-2",
+            "venice-secret-value-3",
+            "anth-secret-value-4",
+            "oai-secret-value-5",
+            "ds-secret-value-6",
+            "groq-secret-value-7",
+        ] {
+            assert!(
+                !prompt_str.contains(raw_secret),
+                "raw secret leaked in prompt output"
+            );
+            assert!(
+                !report_str.contains(raw_secret),
+                "raw secret leaked in report output"
+            );
+        }
+        assert!(prompt_str.contains("OPENROUTER_API_KEY"));
+        assert!(report_str.contains("Imported Pi auth keys"));
+
+        // 2. Interactive user declining ('n') skips importing Pi keys
+        let paths2 = UpPaths {
+            config_path: dir.join("cfg2/config.toml"),
+            proxy_token_path: dir.join("cfg2/proxy.token"),
+            env_file_path: dir.join("cfg2/env"),
+        };
+        let mut in2 = std::io::Cursor::new(b"n\n\nn\n".to_vec());
+        let mut out2 = Vec::new();
+        let report2 = execute_up_with_pi_auth(
+            &args1,
+            paths2.clone(),
+            Some(&auth_path),
+            true,
+            |_| None,
+            &mut in2,
+            &mut out2,
+            &endpoints,
+            1,
+            |_| unreachable!(),
+            local_models::detect_hardware_profile,
+            local_models::run_ollama_pull,
+        )
+        .await
+        .unwrap();
+        assert!(!report2.env_file_written);
+        assert!(report2.imported_pi_providers.is_empty());
+        assert!(!paths2.env_file_path.exists());
+
+        // 3. `--yes` imports automatically without prompting
+        let paths3 = UpPaths {
+            config_path: dir.join("cfg3/config.toml"),
+            proxy_token_path: dir.join("cfg3/proxy.token"),
+            env_file_path: dir.join("cfg3/env"),
+        };
+        let args_yes = UpArgs {
+            config: Some(paths3.config_path.clone()),
+            port: 11435,
+            daily_target: 5.0,
+            dry_run: false,
+            yes: true,
+            non_interactive: false,
+            install_service: false,
+            harness: None,
+        };
+        let mut empty_in = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out3 = Vec::new();
+        let report3 = execute_up_with_pi_auth(
+            &args_yes,
+            paths3.clone(),
+            Some(&auth_path),
+            false,
+            |_| None,
+            &mut empty_in,
+            &mut out3,
+            &endpoints,
+            1,
+            |_| unreachable!(),
+            local_models::detect_hardware_profile,
+            local_models::run_ollama_pull,
+        )
+        .await
+        .unwrap();
+        assert!(report3.env_file_written);
+        assert_eq!(report3.imported_pi_providers.len(), 7);
+        assert!(paths3.env_file_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -345,7 +345,7 @@ pub struct MycelConfig {
     #[serde(default)]
     pub cloud_provider: String,
 
-    /// Cloud model to use (OpenRouter model name, e.g. "anthropic/claude-3.5-sonnet")
+    /// Cloud model to use (OpenRouter model name, e.g. "anthropic/claude-sonnet-4")
     #[serde(default = "default_cloud_model")]
     pub cloud_model: String,
 
@@ -924,7 +924,7 @@ fn default_local_model() -> String {
 }
 
 fn default_cloud_model() -> String {
-    "anthropic/claude-3.5-sonnet".to_string() // OpenRouter model format
+    "anthropic/claude-sonnet-4".to_string() // OpenRouter model format
 }
 
 fn default_context_path() -> String {

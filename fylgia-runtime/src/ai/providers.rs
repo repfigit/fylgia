@@ -22,9 +22,32 @@ use tracing::debug;
 
 use crate::config::{CustomProviderConfig, MycelConfig};
 
-const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-3.5-sonnet";
+const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-sonnet-4";
+const LEGACY_OPENROUTER_MODEL: &str = "anthropic/claude-3.5-sonnet";
 const DEFAULT_AZURE_API_VERSION: &str = "2024-10-21";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
+/// Structured error returned when an upstream provider responds with a non-2xx HTTP status.
+#[derive(Debug, Clone)]
+pub struct UpstreamHttpError {
+    pub provider: String,
+    pub status: reqwest::StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for UpstreamHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Provider '{}' returned HTTP {}: {}",
+            self.provider,
+            self.status,
+            truncate_error(&self.body)
+        )
+    }
+}
+
+impl std::error::Error for UpstreamHttpError {}
 
 /// Wire protocol spoken by a provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,12 +703,7 @@ impl ProviderRegistry {
         if !self.legacy_openrouter_key.is_empty() {
             if let Some(p) = self.providers.get("openrouter") {
                 if p.configured {
-                    let model = if self.configured_cloud_model.is_empty() {
-                        p.default_model.clone()
-                    } else {
-                        self.configured_cloud_model.clone()
-                    };
-                    return Some(("openrouter".to_string(), model));
+                    return Some(("openrouter".to_string(), self.model_for_provider(p)));
                 }
             }
         }
@@ -714,14 +732,114 @@ impl ProviderRegistry {
             .map(|p| (p.id.clone(), self.model_for_provider(p)))
     }
 
+    fn has_explicit_cloud_model(&self) -> bool {
+        !self.configured_cloud_model.is_empty()
+            && self.configured_cloud_model != DEFAULT_OPENROUTER_MODEL
+            && self.configured_cloud_model != LEGACY_OPENROUTER_MODEL
+    }
+
     fn model_for_provider(&self, p: &ResolvedProvider) -> String {
-        if self.configured_cloud_model.is_empty() {
-            return p.default_model.clone();
-        }
-        if p.id != "openrouter" && self.configured_cloud_model == DEFAULT_OPENROUTER_MODEL {
+        if self.configured_cloud_model.is_empty()
+            || self.configured_cloud_model == DEFAULT_OPENROUTER_MODEL
+            || self.configured_cloud_model == LEGACY_OPENROUTER_MODEL
+        {
             return p.default_model.clone();
         }
         self.configured_cloud_model.clone()
+    }
+
+    /// Return the default cheap-tier model for a registered provider.
+    pub fn cheap_model(&self, provider_id: &str) -> Option<String> {
+        let p = self.providers.get(provider_id)?;
+        let model = match provider_id {
+            "openrouter" => "openai/gpt-4o-mini",
+            "google" | "google-vertex" => "gemini-2.5-flash",
+            "venice" => "llama-3.3-70b",
+            "anthropic" => "claude-haiku-4-5",
+            "openai" => "gpt-4o-mini",
+            "deepseek" => "deepseek-chat",
+            "xai" => "grok-3-mini",
+            "mistral" => "mistral-small-latest",
+            "groq" => "llama-3.1-8b-instant",
+            _ => return Some(p.default_model.clone()),
+        };
+        Some(model.to_string())
+    }
+
+    /// Return the frontier-tier model for a registered provider, honoring an
+    /// explicit `cloud_model` configuration override when applicable.
+    pub fn frontier_model(&self, provider_id: &str) -> Option<String> {
+        let _p = self.providers.get(provider_id)?;
+        if self.has_explicit_cloud_model()
+            && (self.configured_cloud_provider == provider_id
+                || self.configured_cloud_provider.is_empty())
+        {
+            return Some(self.configured_cloud_model.clone());
+        }
+        self.default_frontier_model(provider_id)
+    }
+
+    /// Return the built-in frontier-tier model for a provider without applying
+    /// `cloud_model` overrides (used for cross-provider fallbacks).
+    pub fn default_frontier_model(&self, provider_id: &str) -> Option<String> {
+        let p = self.providers.get(provider_id)?;
+        let model = match provider_id {
+            "openrouter" => DEFAULT_OPENROUTER_MODEL,
+            "google" | "google-vertex" => "gemini-2.5-pro",
+            "venice" => "claude-opus-4-6",
+            "anthropic" => "claude-sonnet-4-20250514",
+            "openai" => "gpt-4o",
+            "deepseek" => "deepseek-reasoner",
+            "xai" => "grok-3",
+            "mistral" => "mistral-large-latest",
+            "groq" => "llama-3.3-70b-versatile",
+            _ => return Some(p.default_model.clone()),
+        };
+        Some(model.to_string())
+    }
+
+    /// Return up to `max_fallbacks` configured cloud providers other than `primary_provider`.
+    pub fn fallback_cloud_providers(
+        &self,
+        primary_provider: &str,
+        max_fallbacks: usize,
+    ) -> Vec<String> {
+        const PRIORITY: &[&str] = &["venice", "anthropic", "openai", "google", "openrouter"];
+        let mut out = Vec::new();
+        if max_fallbacks == 0 {
+            return out;
+        }
+        for &id in PRIORITY {
+            if id == primary_provider {
+                continue;
+            }
+            if let Some(p) = self.providers.get(id) {
+                if p.configured {
+                    out.push(id.to_string());
+                    if out.len() >= max_fallbacks {
+                        return out;
+                    }
+                }
+            }
+        }
+        let mut rest: Vec<&ResolvedProvider> = self
+            .providers
+            .values()
+            .filter(|p| {
+                p.configured
+                    && p.id != primary_provider
+                    && !PRIORITY.contains(&p.id.as_str())
+                    && (p.id != "llama-cpp" || p.explicitly_configured)
+            })
+            .collect();
+        rest.sort_by(|a, b| a.id.cmp(&b.id));
+        for p in rest {
+            out.push(p.id.clone());
+            if out.len() >= max_fallbacks {
+                break;
+            }
+        }
+        out
     }
 
     /// Split a `provider/model` specification if the prefix is a registered provider ID.
@@ -786,6 +904,7 @@ impl ProviderRegistry {
     ///
     /// Respects explicit `configured_provider` / `configured_model` overrides when valid and
     /// configured, falling back cleanly to `auto_select()`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn resolve_tier_provider(
         &self,
         configured_provider: &str,
@@ -814,6 +933,61 @@ impl ProviderRegistry {
             };
             (pid, chosen_m)
         })
+    }
+
+    /// Resolve `(provider_id, model)` for a specific tier (`is_frontier`), using
+    /// `preferred_provider` (live active provider) when `configured_provider` is empty,
+    /// and choosing distinct per-provider `cheap_model` / `frontier_model` defaults
+    /// when `configured_model` is empty.
+    pub fn resolve_tier_for(
+        &self,
+        is_frontier: bool,
+        configured_provider: &str,
+        configured_model: &str,
+        preferred_provider: Option<&str>,
+    ) -> Option<(String, String)> {
+        let prov = configured_provider.trim();
+        let model = configured_model.trim();
+        let default_for = |pid: &str| -> Option<String> {
+            if is_frontier {
+                self.frontier_model(pid)
+            } else {
+                self.cheap_model(pid)
+            }
+        };
+
+        if !prov.is_empty() {
+            if !model.is_empty() {
+                if let Ok(pair) = self.validate_selection(prov, Some(model)) {
+                    return Some(pair);
+                }
+            } else if self.is_provider_configured(prov) {
+                if let Some(m) = default_for(prov) {
+                    return Some((prov.to_string(), m));
+                }
+            }
+        }
+
+        if !model.is_empty() {
+            if let Some((pid, m)) = self.split_provider_model(model) {
+                if let Ok(pair) = self.validate_selection(&pid, Some(&m)) {
+                    return Some(pair);
+                }
+            }
+        }
+
+        let chosen_prov = preferred_provider
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && self.is_provider_configured(p))
+            .map(ToString::to_string)
+            .or_else(|| self.auto_select().map(|(p, _)| p))?;
+
+        let chosen_model = if !model.is_empty() {
+            model.to_string()
+        } else {
+            default_for(&chosen_prov)?
+        };
+        Some((chosen_prov, chosen_model))
     }
 
     /// Perform a non-streaming inference call against the selected provider.
@@ -847,12 +1021,11 @@ impl ProviderRegistry {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!(
-                "Provider '{}' returned HTTP {}: {}",
-                provider.id,
+            return Err(anyhow::Error::new(UpstreamHttpError {
+                provider: provider.id.clone(),
                 status,
-                truncate_error(&text)
-            );
+                body: text,
+            }));
         }
 
         let json: Value = serde_json::from_str(&text)
@@ -927,12 +1100,11 @@ impl ProviderRegistry {
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            bail!(
-                "Provider '{}' returned HTTP {}: {}",
-                provider.id,
+            return Err(anyhow::Error::new(UpstreamHttpError {
+                provider: provider.id.clone(),
                 status,
-                truncate_error(&err_body)
-            );
+                body: err_body,
+            }));
         }
 
         let api = provider.api;
@@ -2344,7 +2516,7 @@ mod tests {
             reg_legacy.auto_select(),
             Some((
                 "openrouter".to_string(),
-                "anthropic/claude-3.5-sonnet".to_string()
+                "anthropic/claude-sonnet-4".to_string()
             ))
         );
 
@@ -2798,6 +2970,85 @@ requires_auth = false
                 "anthropic".to_string(),
                 "claude-sonnet-4-20250514".to_string()
             ))
+        );
+    }
+
+    #[test]
+    fn test_distinct_cheap_and_frontier_models_per_provider() {
+        let cfg = MycelConfig::default();
+        let env = map_env(&[
+            ("OPENROUTER_API_KEY", "or-key"),
+            ("GEMINI_API_KEY", "goog-key"),
+            ("VENICE_API_KEY", "venice-key"),
+            ("ANTHROPIC_API_KEY", "anth-key"),
+            ("OPENAI_API_KEY", "oai-key"),
+        ]);
+        let reg = ProviderRegistry::from_config_with_env(&cfg, env);
+
+        let cases = [
+            (
+                "openrouter",
+                "openai/gpt-4o-mini",
+                "anthropic/claude-sonnet-4",
+            ),
+            ("google", "gemini-2.5-flash", "gemini-2.5-pro"),
+            ("venice", "llama-3.3-70b", "claude-opus-4-6"),
+            ("anthropic", "claude-haiku-4-5", "claude-sonnet-4-20250514"),
+            ("openai", "gpt-4o-mini", "gpt-4o"),
+        ];
+
+        for (provider, expected_cheap, expected_frontier) in cases {
+            assert_eq!(
+                reg.cheap_model(provider).as_deref(),
+                Some(expected_cheap),
+                "unexpected cheap model for {provider}"
+            );
+            assert_eq!(
+                reg.frontier_model(provider).as_deref(),
+                Some(expected_frontier),
+                "unexpected frontier model for {provider}"
+            );
+            assert_ne!(
+                expected_cheap, expected_frontier,
+                "cheap and frontier must differ for {provider}"
+            );
+            assert_eq!(
+                reg.resolve_tier_for(false, "", "", Some(provider)),
+                Some((provider.to_string(), expected_cheap.to_string()))
+            );
+            assert_eq!(
+                reg.resolve_tier_for(true, "", "", Some(provider)),
+                Some((provider.to_string(), expected_frontier.to_string()))
+            );
+        }
+
+        // Configured cloud_model overrides frontier on venice while cheap stays llama-3.3-70b
+        let venice_cfg = MycelConfig {
+            cloud_provider: "venice".to_string(),
+            cloud_model: "qwen3-235b".to_string(),
+            ..Default::default()
+        };
+        let reg_venice = ProviderRegistry::from_config_with_env(
+            &venice_cfg,
+            map_env(&[("VENICE_API_KEY", "v"), ("OPENAI_API_KEY", "o")]),
+        );
+        assert_eq!(
+            reg_venice.resolve_tier_for(false, "", "", Some("venice")),
+            Some(("venice".to_string(), "llama-3.3-70b".to_string()))
+        );
+        assert_eq!(
+            reg_venice.resolve_tier_for(true, "", "", Some("venice")),
+            Some(("venice".to_string(), "qwen3-235b".to_string()))
+        );
+
+        // Fallback candidates exclude primary and preserve priority order
+        assert_eq!(
+            reg.fallback_cloud_providers("venice", 2),
+            vec!["anthropic".to_string(), "openai".to_string()]
+        );
+        assert_eq!(
+            reg.fallback_cloud_providers("anthropic", 2),
+            vec!["venice".to_string(), "openai".to_string()]
         );
     }
 }

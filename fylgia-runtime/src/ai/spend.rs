@@ -617,6 +617,19 @@ impl SpendReservation {
         );
         Ok(actual_cost)
     }
+
+    /// Release the reservation without charging any spend (`$0.00` settled).
+    ///
+    /// Used when an upstream request fails with a non-2xx HTTP response
+    /// (`4xx`/`5xx`) or fails before receiving a successful response.
+    pub fn cancel(mut self) {
+        self.reconciled = true;
+        self.tracker.release_reservation(self.id);
+        debug!(
+            "Cancelled cloud spend reservation #{} ({}, worst_case=${:.6}) -> $0.00 settled",
+            self.id, self.model, self.worst_case_usd
+        );
+    }
 }
 
 impl Drop for SpendReservation {
@@ -894,6 +907,16 @@ impl SpendTracker {
             tracker: self.clone(),
             reconciled: false,
         })
+    }
+
+    fn release_reservation(&self, id: u64) {
+        let now = Instant::now();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.in_flight.remove(&id);
+        inner.prune(now);
     }
 
     fn settle_reservation(
