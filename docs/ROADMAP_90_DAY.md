@@ -59,6 +59,15 @@ Fylgia enforces deterministic cost control before any cloud or paid LLM request 
 - **Signed Policy Bundles**: Org-wide floors (approved models, DLP rules, spend ceilings) pushed/pulled via MDM/GitOps/control plane; local users can tighten limits, never loosen org ceilings (`fylgia policy verify`).
 - **Central Upstream Fylgia Gateway**: Per-user sidecars authenticate via OIDC/mTLS to a VPC gateway holding enterprise API keys, aggregating team billing and SIEM/OTel audit trails.
 
+### Phase 6 — Sovereign Same-User Multi-Device Coordination (CRDTs + Optional Nostr)
+*Goal: Coordinate spend, memory, fleet GPU inference, and agent messages across all of a user's personal machines under strict Personal Data Sovereignty — zero mandatory cloud, zero central server, user-owned keys.*
+
+- **6.1 Signed Origin Events, AEAD AAD Binding & Device Revocation (`src/sync/`)**: Populate `SyncEvent.signature` for safe transitive store-and-forward gossip, bind sender metadata in AEAD AAD, and ship `fylgia mesh revoke <id>`, `fylgia export`, and `fylgia nuke`.
+- **6.2 Unified Fleet Spend G-Counter CRDT (`src/ai/spend.rs`)**: Per-device integer micro-USD slots merged via component-wise `max` (idempotent, zero double-counting, immune to `EVENT_LOG_CAP=512`); keep `in_flight` and 5m velocity strictly host-local so offline devices are never falsely locked out.
+- **6.3 Sovereign `MemoryService` CRDT Replication (`src/memory/mod.rs`)**: `SyncPolicy::{ DeviceLocal, Synced }` (default `DeviceLocal`), HLC LWW-Element-Set with tombstone-wins semantics surviving compaction, digest/delta anti-entropy, and defense-in-depth `DlpScanner` on both send and receive.
+- **6.4 Authenticated `InferenceLease` (`PeerLocal`)**: Signed ephemeral heartbeats (30–120s TTL) synthesizing targets strictly from the peer's verified transport IP + port `>= 1024` + `/v1` (eliminating SSRF/spoofing). Keep `WorkspaceLock` strictly host-local.
+- **6.5 Optional Nostr Identity & Relay Fallback (`src/sync/nostr.rs`)**: Standard Nostr root identity (`npub`/device certs) and strictly opt-in (`relays = []` default) encrypted store-and-forward mailbox over user-chosen Nostr relays for off-LAN/off-Tailscale catch-up.
+
 ---
 
 ## Explicit Non-Goals
