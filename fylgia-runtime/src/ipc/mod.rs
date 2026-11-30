@@ -1018,6 +1018,14 @@ async fn process_request_with_ownership(
                 message: e.to_string(),
             },
         },
+        IpcRequest::RevokePeer { device_id } => {
+            match runtime.sync_service.revoke_peer(device_id).await {
+                Ok(report) => IpcResponse::PeerRevoked { report },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         IpcRequest::TriggerSync { peer_id } => match peer_id {
             Some(pid) => match runtime.sync_service.sync_with_peer(pid).await {
                 Ok(n) => IpcResponse::Ok {
@@ -1198,6 +1206,8 @@ pub enum IpcRequest {
     },
     /// Pair a peer using a pairing code or device ID
     PairPeer { code: String },
+    /// Revoke a lost or compromised peer from the mesh
+    RevokePeer { device_id: String },
     /// Trigger an immediate mesh sync with one or all peers
     TriggerSync {
         #[serde(default)]
@@ -1301,6 +1311,10 @@ pub enum IpcResponse {
     PeerAdded {
         peer: crate::sync::PeerInfo,
         synced_events: usize,
+    },
+    /// Peer revoked from the mesh
+    PeerRevoked {
+        report: crate::sync::sovereignty::RevokeReport,
     },
     /// Cloud AI provider catalog and active selection
     Providers {

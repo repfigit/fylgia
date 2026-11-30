@@ -812,6 +812,10 @@ pub struct MeshConfig {
     /// Listen address ("ip:port") for the embedded relay server
     #[serde(default)]
     pub relay_listen_addr: Option<String>,
+
+    /// Strictly opt-in Nostr identity and encrypted relay mailbox config
+    #[serde(default)]
+    pub nostr: crate::sync::nostr::NostrSyncConfig,
 }
 
 impl Default for MeshConfig {
@@ -834,6 +838,7 @@ impl Default for MeshConfig {
             relay_addr: None,
             relay_server_enabled: false,
             relay_listen_addr: None,
+            nostr: crate::sync::nostr::NostrSyncConfig::default(),
         }
     }
 }

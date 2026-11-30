@@ -177,6 +177,43 @@ pub enum Command {
     Service(ServiceArgs),
     /// Inspect and verify signed organization policy bundles
     Policy(PolicyArgs),
+    /// Export local Fylgia config/memory/spend/audit state into an encrypted archive
+    Export(ExportArgs),
+    /// Securely wipe and delete local keys, tokens, memory, spend, and peer state
+    Nuke(NukeArgs),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct ExportArgs {
+    /// Destination path for the encrypted sovereign archive
+    pub output_path: PathBuf,
+
+    /// Environment variable containing the archive encryption passphrase
+    #[arg(long, value_name = "VAR")]
+    pub passphrase_env: Option<String>,
+
+    /// Optional data directory override to export [default: local Fylgia/Mycel data dir]
+    #[arg(long, value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct NukeArgs {
+    /// Required explicit confirmation to wipe and delete local state
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Preview target files and byte counts without modifying or deleting anything
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Optional data directory override
+    #[arg(long, value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Optional config directory override
+    #[arg(long, value_name = "PATH")]
+    pub config_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, PartialEq)]
@@ -406,6 +443,14 @@ pub enum MeshCommand {
         /// Optional peer ID to sync with
         #[arg(long)]
         peer: Option<String>,
+    },
+    /// Revoke a lost or compromised device from trusted_peers.json and record in revoked_peers.json
+    Revoke {
+        /// Base64 device ID to revoke
+        device_id: String,
+        /// Optional path to trusted_peers.json (offline revocation)
+        #[arg(long, value_name = "PATH")]
+        trusted_peers: Option<PathBuf>,
     },
 }
 
@@ -767,6 +812,8 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         Command::McpServer(args) => return cmd_mcp_server(args).await,
         Command::Service(args) => return cmd_service(args),
         Command::Policy(args) => return cmd_policy(args),
+        Command::Export(args) => return cmd_export(args),
+        Command::Nuke(args) => return cmd_nuke(args),
         _ => {}
     }
 
@@ -779,7 +826,9 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         | Command::Memory(_)
         | Command::McpServer(_)
         | Command::Service(_)
-        | Command::Policy(_) => {
+        | Command::Policy(_)
+        | Command::Export(_)
+        | Command::Nuke(_) => {
             unreachable!()
         }
         Command::Status => cmd_status(&socket_path).await,
@@ -846,6 +895,166 @@ fn format_unix_utc(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_else(|| ts.to_string())
+}
+
+fn default_sovereign_data_dir() -> PathBuf {
+    let dev_dir = PathBuf::from("./mycel-data");
+    if dev_dir.exists() {
+        return dev_dir;
+    }
+    if let Some(data_dir) = dirs::data_dir() {
+        let primary = data_dir.join("fylgia");
+        if primary.exists() {
+            return primary;
+        }
+        let legacy = data_dir.join("mycel");
+        if legacy.exists() {
+            return legacy;
+        }
+        return primary;
+    }
+    PathBuf::from("/var/lib/mycel")
+}
+
+fn default_sovereign_config_dir() -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        let primary = home.join(".config/fylgia");
+        if primary.exists() {
+            return primary;
+        }
+        let legacy = home.join(".config/mycel");
+        if legacy.exists() {
+            return legacy;
+        }
+        return primary;
+    }
+    PathBuf::from("/etc/fylgia")
+}
+
+fn resolve_export_passphrase<F, R, W>(
+    passphrase_env: Option<&str>,
+    is_tty: bool,
+    env: &F,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<String>
+where
+    F: Fn(&str) -> Option<String>,
+    R: BufRead,
+    W: Write,
+{
+    if let Some(var_name) = passphrase_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = env(var_name).filter(|v| !v.is_empty()).ok_or_else(|| {
+            anyhow!("Passphrase environment variable '{var_name}' is not set or empty")
+        })?;
+        return Ok(val);
+    }
+
+    if let Some(val) = env("FYLGIA_EXPORT_PASSPHRASE").filter(|v| !v.is_empty()) {
+        return Ok(val);
+    }
+
+    if !is_tty {
+        bail!("Passphrase required: pass --passphrase-env <VAR> or set FYLGIA_EXPORT_PASSPHRASE");
+    }
+
+    let first = prompt_line(reader, writer, "Enter archive passphrase: ")?;
+    if first.is_empty() {
+        bail!("Archive passphrase cannot be empty");
+    }
+    let second = prompt_line(reader, writer, "Confirm archive passphrase: ")?;
+    if first != second {
+        bail!("Archive passphrases do not match");
+    }
+    Ok(first)
+}
+
+fn cmd_export(args: &ExportArgs) -> Result<()> {
+    let data_dir = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(default_sovereign_data_dir);
+    let is_tty = std::io::stdin().is_terminal();
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = std::io::stdout();
+
+    let passphrase = resolve_export_passphrase(
+        args.passphrase_env.as_deref(),
+        is_tty,
+        &|k| std::env::var(k).ok(),
+        &mut reader,
+        &mut stdout,
+    )?;
+
+    let report = crate::sync::sovereignty::export_sovereign_archive(
+        &data_dir,
+        &args.output_path,
+        &passphrase,
+    )?;
+    println!(
+        "Exported sovereign archive: {}",
+        report.output_path.display()
+    );
+    println!("Files exported: {}", report.files_exported);
+    println!("Plaintext bytes: {}", report.total_plaintext_bytes);
+    println!("Archive bytes: {} (0600)", report.archive_bytes);
+    Ok(())
+}
+
+fn execute_nuke(args: &NukeArgs) -> Result<crate::sync::sovereignty::NukeReport> {
+    if !args.confirm && !args.dry_run {
+        bail!("Refusing to nuke local state without --confirm (pass --dry-run to preview)");
+    }
+    let data_dir = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(default_sovereign_data_dir);
+    let config_dir = args
+        .config_dir
+        .clone()
+        .unwrap_or_else(default_sovereign_config_dir);
+    let mut paths = crate::sync::sovereignty::NukePaths::from_dirs(&data_dir, &config_dir);
+    if args.data_dir.is_none() {
+        let mem_store = MemoryService::default_store_path();
+        if Some(&mem_store) != paths.memory_journal.as_ref() {
+            paths.extra_files.push(mem_store);
+        }
+    }
+    crate::sync::sovereignty::nuke_local_state(&paths, args.dry_run)
+}
+
+fn cmd_nuke(args: &NukeArgs) -> Result<()> {
+    let report = execute_nuke(args)?;
+    if report.dry_run {
+        println!(
+            "Dry run — would wipe {} bytes across existing target(s):",
+            report.total_bytes_wiped
+        );
+    } else {
+        println!(
+            "Nuked {} target(s) ({} bytes overwritten and deleted):",
+            report.wiped_count, report.total_bytes_wiped
+        );
+    }
+    for target in &report.targets {
+        if target.existed {
+            let status = if report.dry_run {
+                "would wipe"
+            } else if target.deleted {
+                "wiped & deleted"
+            } else {
+                "untouched"
+            };
+            println!(
+                "  - {} ({} bytes) [{}]",
+                target.path.display(),
+                target.bytes_wiped,
+                status
+            );
+        }
+    }
+    Ok(())
 }
 
 fn execute_policy_verify(
@@ -1457,7 +1666,49 @@ async fn cmd_mesh(socket_path: &str, action: &MeshCommand) -> Result<()> {
             IpcResponse::Error { message } => bail!("{message}"),
             other => bail!("Unexpected response: {other:?}"),
         },
+        MeshCommand::Revoke {
+            device_id,
+            trusted_peers,
+        } => {
+            if let Some(path) = trusted_peers {
+                let report = crate::sync::sovereignty::revoke_peer(path, device_id)?;
+                print_revoke_report(&report);
+                return Ok(());
+            }
+            if Path::new(socket_path).exists() {
+                match send_request(
+                    socket_path,
+                    &IpcRequest::RevokePeer {
+                        device_id: device_id.clone(),
+                    },
+                    None,
+                )
+                .await?
+                {
+                    IpcResponse::PeerRevoked { report } => {
+                        print_revoke_report(&report);
+                        return Ok(());
+                    }
+                    IpcResponse::Error { message } => bail!("{message}"),
+                    other => bail!("Unexpected response: {other:?}"),
+                }
+            }
+            let fallback_path = default_sovereign_data_dir().join("trusted_peers.json");
+            let report = crate::sync::sovereignty::revoke_peer(&fallback_path, device_id)?;
+            print_revoke_report(&report);
+            Ok(())
+        }
     }
+}
+
+fn print_revoke_report(report: &crate::sync::sovereignty::RevokeReport) {
+    println!("Revoked peer: {}", report.device_id);
+    println!(
+        "Removed from trusted_peers.json: {}",
+        report.removed_from_trusted
+    );
+    println!("Already revoked: {}", report.already_revoked);
+    println!("Revoked list: {}", report.revoked_peers_path.display());
 }
 
 async fn cmd_collective(socket_path: &str, action: &CollectiveCommand) -> Result<()> {
@@ -6028,6 +6279,152 @@ mod tests {
         assert!(report3.env_file_written);
         assert_eq!(report3.imported_pi_providers.len(), 7);
         assert!(paths3.env_file_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase6_sovereignty_cli_parsing_and_execution() {
+        // 1. `fylgia mesh revoke <device_id>`
+        let revoke = parse(&["fylgia", "mesh", "revoke", "peer-xyz-123"]);
+        assert_eq!(
+            revoke.command,
+            Some(Command::Mesh {
+                action: MeshCommand::Revoke {
+                    device_id: "peer-xyz-123".to_string(),
+                    trusted_peers: None,
+                }
+            })
+        );
+
+        let revoke_offline = parse(&[
+            "fylgia",
+            "mesh",
+            "revoke",
+            "peer-xyz-123",
+            "--trusted-peers",
+            "/tmp/trusted_peers.json",
+        ]);
+        assert_eq!(
+            revoke_offline.command,
+            Some(Command::Mesh {
+                action: MeshCommand::Revoke {
+                    device_id: "peer-xyz-123".to_string(),
+                    trusted_peers: Some(PathBuf::from("/tmp/trusted_peers.json")),
+                }
+            })
+        );
+
+        // 2. `fylgia export <output_path> [--passphrase-env <VAR>]`
+        let export_default = parse(&["fylgia", "export", "/tmp/sovereign.enc"]);
+        assert_eq!(
+            export_default.command,
+            Some(Command::Export(ExportArgs {
+                output_path: PathBuf::from("/tmp/sovereign.enc"),
+                passphrase_env: None,
+                data_dir: None,
+            }))
+        );
+
+        let export_env = parse(&[
+            "fylgia",
+            "export",
+            "/tmp/sovereign.enc",
+            "--passphrase-env",
+            "MY_BACKUP_PASS",
+        ]);
+        assert_eq!(
+            export_env.command,
+            Some(Command::Export(ExportArgs {
+                output_path: PathBuf::from("/tmp/sovereign.enc"),
+                passphrase_env: Some("MY_BACKUP_PASS".to_string()),
+                data_dir: None,
+            }))
+        );
+
+        // Passphrase resolution rejects missing env var and succeeds when provided
+        let mut empty_in = std::io::Cursor::new(Vec::<u8>::new());
+        let mut sink = Vec::<u8>::new();
+        assert!(resolve_export_passphrase(
+            Some("MISSING_VAR"),
+            false,
+            &|_| None,
+            &mut empty_in,
+            &mut sink
+        )
+        .is_err());
+        let pass = resolve_export_passphrase(
+            Some("MY_BACKUP_PASS"),
+            false,
+            &|k| (k == "MY_BACKUP_PASS").then(|| "hunter2-sovereign".to_string()),
+            &mut empty_in,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(pass, "hunter2-sovereign");
+
+        // 3. `fylgia nuke --confirm [--dry-run]`
+        let nuke_confirm = parse(&["fylgia", "nuke", "--confirm"]);
+        assert_eq!(
+            nuke_confirm.command,
+            Some(Command::Nuke(NukeArgs {
+                confirm: true,
+                dry_run: false,
+                data_dir: None,
+                config_dir: None,
+            }))
+        );
+
+        let nuke_dry = parse(&["fylgia", "nuke", "--confirm", "--dry-run"]);
+        assert_eq!(
+            nuke_dry.command,
+            Some(Command::Nuke(NukeArgs {
+                confirm: true,
+                dry_run: true,
+                data_dir: None,
+                config_dir: None,
+            }))
+        );
+
+        // Executing nuke without --confirm and without --dry-run is refused
+        let dir = std::env::temp_dir().join(format!("fylgia-cli-nuke-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let cfg_dir = dir.join("cfg");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(data_dir.join("device_key"), [0x11; 32]).unwrap();
+        std::fs::write(cfg_dir.join("proxy.token"), "tok").unwrap();
+
+        let unconfirmed = NukeArgs {
+            confirm: false,
+            dry_run: false,
+            data_dir: Some(data_dir.clone()),
+            config_dir: Some(cfg_dir.clone()),
+        };
+        assert!(execute_nuke(&unconfirmed).is_err());
+        assert!(data_dir.join("device_key").exists());
+
+        let dry_run_args = NukeArgs {
+            confirm: true,
+            dry_run: true,
+            data_dir: Some(data_dir.clone()),
+            config_dir: Some(cfg_dir.clone()),
+        };
+        let dry_rep = execute_nuke(&dry_run_args).unwrap();
+        assert!(dry_rep.dry_run);
+        assert!(data_dir.join("device_key").exists());
+
+        let confirmed_args = NukeArgs {
+            confirm: true,
+            dry_run: false,
+            data_dir: Some(data_dir.clone()),
+            config_dir: Some(cfg_dir.clone()),
+        };
+        let real_rep = execute_nuke(&confirmed_args).unwrap();
+        assert!(!real_rep.dry_run);
+        assert_eq!(real_rep.wiped_count, 2);
+        assert!(!data_dir.join("device_key").exists());
+        assert!(!cfg_dir.join("proxy.token").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

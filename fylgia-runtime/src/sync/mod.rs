@@ -20,9 +20,12 @@
 //! - Conversation history is only replicated when `[mesh] sync_ai_context`
 //!   is explicitly enabled.
 
+pub mod inference_lease;
 pub mod log;
 pub mod nat;
+pub mod nostr;
 pub mod relay;
+pub mod sovereignty;
 pub mod wireguard;
 
 use crate::config::{MeshTransportMode, MycelConfig};
@@ -35,9 +38,11 @@ use chacha20poly1305::{
     ChaCha20Poly1305,
 };
 use chrono::{DateTime, Utc};
+use curve25519_dalek::{edwards::EdwardsPoint, montgomery::MontgomeryPoint, scalar::Scalar};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -118,8 +123,9 @@ pub struct SyncEvent {
     pub timestamp: DateTime<Utc>,
     pub clock: VectorClock,
     pub operation: SyncOperation,
-    /// Reserved. Sender authenticity is currently provided by the per-peer
-    /// AEAD (see module docs); this field is not populated or checked.
+    /// XEd25519 origin signature over canonical event bytes, authenticated by
+    /// the originating device's X25519 identity key (`device_id`).
+    #[serde(default)]
     pub signature: Vec<u8>,
 }
 
@@ -359,24 +365,182 @@ fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
     hmac_sha256(&prk, &expand_input)
 }
 
+fn xed25519_derive_keypair(secret: &StaticSecret) -> (Scalar, [u8; 32]) {
+    let mut k = secret.to_bytes();
+    k[0] &= 248;
+    k[31] &= 127;
+    k[31] |= 64;
+    let mut a = Scalar::from_bytes_mod_order(k);
+    let e_bytes = EdwardsPoint::mul_base(&a).compress().to_bytes();
+    if (e_bytes[31] >> 7) == 1 {
+        a = -a;
+    }
+    let pub_ed = EdwardsPoint::mul_base(&a).compress().to_bytes();
+    (a, pub_ed)
+}
+
+/// Sign `message` with an X25519 `StaticSecret` using XEd25519 (RFC 8032-compatible
+/// verification against the Montgomery public key with Edwards sign bit 0).
+pub(crate) fn sign_with_x25519(secret: &StaticSecret, message: &[u8]) -> Vec<u8> {
+    use rand::RngCore;
+    let (a, pub_ed) = xed25519_derive_keypair(secret);
+    let mut z = [0u8; 64];
+    rand::rngs::OsRng.fill_bytes(&mut z);
+
+    let mut prefix = [0xffu8; 32];
+    prefix[0] = 0xfe;
+    let mut h1 = Sha512::new();
+    h1.update(prefix);
+    h1.update(a.to_bytes());
+    h1.update(message);
+    h1.update(z);
+    let r = Scalar::from_bytes_mod_order_wide(&h1.finalize().into());
+    let r_point = EdwardsPoint::mul_base(&r).compress().to_bytes();
+
+    let mut h2 = Sha512::new();
+    h2.update(r_point);
+    h2.update(pub_ed);
+    h2.update(message);
+    let h = Scalar::from_bytes_mod_order_wide(&h2.finalize().into());
+
+    let s = r + h * a;
+    let mut sig = Vec::with_capacity(64);
+    sig.extend_from_slice(&r_point);
+    sig.extend_from_slice(&s.to_bytes());
+    sig
+}
+
+/// Verify an XEd25519 origin signature against an X25519 Montgomery `PublicKey`.
+pub(crate) fn verify_with_x25519(
+    public_key: &PublicKey,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    if signature.len() != 64 {
+        return Err(anyhow!(
+            "Invalid origin signature length: expected 64 bytes, got {}",
+            signature.len()
+        ));
+    }
+    let mont = MontgomeryPoint(*public_key.as_bytes());
+    let ed_point = mont
+        .to_edwards(0)
+        .ok_or_else(|| anyhow!("Invalid Curve25519 device public key"))?;
+    let pub_ed = ed_point.compress().to_bytes();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_ed)
+        .verify(message, signature)
+        .map_err(|_| anyhow!("Invalid origin signature"))
+}
+
+#[derive(Serialize)]
+struct CanonicalSyncEvent<'a> {
+    domain: &'static str,
+    id: &'a str,
+    device_id: &'a str,
+    timestamp_secs: i64,
+    timestamp_nanos: u32,
+    clock: BTreeMap<&'a str, u64>,
+    operation: &'a SyncOperation,
+}
+
+fn canonical_sync_event_bytes(event: &SyncEvent) -> Result<Vec<u8>> {
+    let clock: BTreeMap<&str, u64> = event
+        .clock
+        .map
+        .iter()
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
+    let canonical = CanonicalSyncEvent {
+        domain: "mycel-sync-event-v1",
+        id: &event.id,
+        device_id: &event.device_id,
+        timestamp_secs: event.timestamp.timestamp(),
+        timestamp_nanos: event.timestamp.timestamp_subsec_nanos(),
+        clock,
+        operation: &event.operation,
+    };
+    serde_json::to_vec(&canonical).context("Failed to serialize canonical SyncEvent")
+}
+
+/// Sign `event` with `secret`, populating `event.signature`.
+pub(crate) fn sign_sync_event(secret: &StaticSecret, event: &mut SyncEvent) -> Result<()> {
+    let expected_id = encode_id(PublicKey::from(secret).as_bytes());
+    if event.device_id != expected_id {
+        return Err(anyhow!(
+            "Cannot sign SyncEvent for device '{}' with different secret",
+            event.device_id
+        ));
+    }
+    let msg = canonical_sync_event_bytes(event)?;
+    event.signature = sign_with_x25519(secret, &msg);
+    Ok(())
+}
+
+/// Verify `event.signature` against the origin public key encoded in `event.device_id`.
+pub fn verify_sync_event_signature(event: &SyncEvent) -> Result<()> {
+    if event.signature.is_empty() {
+        return Err(anyhow!(
+            "SyncEvent {} from {} is missing origin signature",
+            event.id,
+            event.device_id
+        ));
+    }
+    let pk = decode_id(&event.device_id).ok_or_else(|| {
+        anyhow!(
+            "Invalid SyncEvent origin device_id '{}' on event {}",
+            event.device_id,
+            event.id
+        )
+    })?;
+    let msg = canonical_sync_event_bytes(event)?;
+    verify_with_x25519(&pk, &msg, &event.signature)
+        .with_context(|| format!("Origin signature check failed for event {}", event.id))
+}
+
+fn mesh_packet_aad(sender_id: &str, receiver_id: &str, nonce: &[u8; 12]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + sender_id.len() + receiver_id.len() + 12);
+    aad.extend_from_slice(b"mycel-meshpacket-v2");
+    aad.extend_from_slice(&(sender_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(sender_id.as_bytes());
+    aad.extend_from_slice(&(receiver_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(receiver_id.as_bytes());
+    aad.extend_from_slice(nonce);
+    aad
+}
+
+fn wire_frame_aad(version: u8, sender_id: &str, receiver_id: &str, nonce: &[u8; 12]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + sender_id.len() + receiver_id.len() + 12);
+    aad.extend_from_slice(b"mycel-wireframe");
+    aad.push(version);
+    aad.extend_from_slice(&(sender_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(sender_id.as_bytes());
+    aad.extend_from_slice(&(receiver_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(receiver_id.as_bytes());
+    aad.extend_from_slice(nonce);
+    aad
+}
+
 fn cipher_for(own: &StaticSecret, peer: &PublicKey) -> ChaCha20Poly1305 {
     let shared = own.diffie_hellman(peer);
     let key = hkdf_sha256_32(&[], shared.as_bytes(), b"mycel-sync-v2-chacha20poly1305");
     ChaCha20Poly1305::new((&key).into())
 }
 
-/// Encrypt an event for one peer.
+/// Encrypt an event for one peer, binding sender/receiver/nonce in AEAD AAD.
 fn seal_event(own: &StaticSecret, peer: &PublicKey, event: &SyncEvent) -> Result<MeshPacket> {
     use rand::RngCore;
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
     let plaintext = serde_json::to_vec(event)?;
+    let sender_id = encode_id(PublicKey::from(own).as_bytes());
+    let receiver_id = encode_id(peer.as_bytes());
+    let aad = mesh_packet_aad(&sender_id, &receiver_id, &nonce);
     let encrypted_data = cipher_for(own, peer)
         .encrypt(
             &nonce.into(),
             Payload {
                 msg: &plaintext,
-                aad: &[],
+                aad: &aad,
             },
         )
         .map_err(|e| anyhow!("Encryption error: {}", e))?;
@@ -396,6 +560,7 @@ struct SyncState {
     peers: HashMap<String, PeerInfo>,
     peer_wg: HashMap<String, PeerWireGuardMeta>,
     trusted_peers: HashSet<String>,
+    revoked_peers: HashSet<String>,
     log: log::SyncLog,
     local_clock: VectorClock,
     active_transport: String,
@@ -445,8 +610,16 @@ struct PairingPayload {
     sync_port: Option<u16>,
 }
 
+const WIRE_FRAME_VERSION: u8 = 2;
+
+fn default_wire_frame_version() -> u8 {
+    WIRE_FRAME_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireFrame {
+    #[serde(default = "default_wire_frame_version")]
+    version: u8,
     sender_id: String,
     nonce: [u8; 12],
     encrypted_payload: Vec<u8>,
@@ -500,16 +673,19 @@ fn seal_sync_message(
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
     let plaintext = serde_json::to_vec(msg)?;
+    let receiver_id = encode_id(peer.as_bytes());
+    let aad = wire_frame_aad(WIRE_FRAME_VERSION, own_id, &receiver_id, &nonce);
     let encrypted_payload = cipher_for(own, peer)
         .encrypt(
             &nonce.into(),
             Payload {
                 msg: &plaintext,
-                aad: &[],
+                aad: &aad,
             },
         )
         .map_err(|e| anyhow!("Sync message encryption error: {}", e))?;
     Ok(WireFrame {
+        version: WIRE_FRAME_VERSION,
         sender_id: own_id.to_string(),
         nonce,
         encrypted_payload,
@@ -726,10 +902,13 @@ impl SyncService {
         }
 
         let persisted_path = context_path.join("trusted_peers.json");
+        let revoked_path = sovereignty::revoked_peers_path_for(&persisted_path);
+        let revoked_peers = sovereignty::load_revoked_peer_ids(&revoked_path)?;
         let persisted = load_persisted_trusted_peers(&persisted_path, &own_id)?;
         for id in persisted.trusted_peers {
             trusted_peers.insert(id);
         }
+        trusted_peers.retain(|id| !revoked_peers.contains(id));
 
         let mut peers: HashMap<String, PeerInfo> = HashMap::new();
         let mut peer_wg: HashMap<String, PeerWireGuardMeta> = HashMap::new();
@@ -833,6 +1012,7 @@ impl SyncService {
             peers,
             peer_wg,
             trusted_peers,
+            revoked_peers,
             log: sync_log,
             local_clock,
             active_transport: initial_transport,
@@ -1057,6 +1237,21 @@ impl SyncService {
         let peer_pk = decode_id(peer_id)
             .ok_or_else(|| anyhow!("Invalid peer ID: expected base64-encoded 32-byte key"))?;
 
+        let trusted_path = self.context_path.join("trusted_peers.json");
+        let disk_revoked = sovereignty::load_revoked_peer_ids(
+            &sovereignty::revoked_peers_path_for(&trusted_path),
+        )?;
+        {
+            let mut state = self.state.write().await;
+            state.revoked_peers.extend(disk_revoked);
+            if state.revoked_peers.contains(peer_id) {
+                return Err(anyhow!(
+                    "Refusing to add revoked peer {}; device is in revoked_peers.json",
+                    peer_id
+                ));
+            }
+        }
+
         let clean_name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let clean_endpoint = endpoint
             .map(|e| e.trim().to_string())
@@ -1212,6 +1407,44 @@ impl SyncService {
             .unwrap_or(peer_info);
 
         Ok((updated_peer, synced_events))
+    }
+
+    /// Revoke a lost or compromised device, persisting the revocation in
+    /// `revoked_peers.json` and removing it from runtime trust & WireGuard state.
+    pub async fn revoke_peer(&self, device_id: &str) -> Result<sovereignty::RevokeReport> {
+        let trusted_path = self.context_path.join("trusted_peers.json");
+        let report = sovereignty::revoke_peer(&trusted_path, device_id)?;
+
+        let (wg_opt, connected_count) = {
+            let mut state = self.state.write().await;
+            state.trusted_peers.remove(&report.device_id);
+            state.peers.remove(&report.device_id);
+            state.peer_wg.remove(&report.device_id);
+            state.revoked_peers.insert(report.device_id.clone());
+            let connected_count = state
+                .peers
+                .values()
+                .filter(|p| matches!(p.status, PeerStatus::Connected))
+                .count();
+            (state.wg.clone(), connected_count)
+        };
+
+        if let Some(wg) = wg_opt {
+            if let Err(e) = wg.remove_peer(&report.device_id).await {
+                warn!(
+                    peer = %report.device_id,
+                    error = %e,
+                    "Failed to remove revoked peer from WireGuard interface"
+                );
+            }
+        }
+
+        let _ = self.event_bus.send(SystemEvent::SyncStateChanged {
+            peers_connected: connected_count,
+            state: "peer_revoked".to_string(),
+        });
+
+        Ok(report)
     }
 
     pub async fn pair_peer(&self, code_or_id: &str) -> Result<(PeerInfo, usize)> {
@@ -1678,16 +1911,24 @@ impl SyncService {
                 frame.sender_id
             ));
         }
+        if frame.version != WIRE_FRAME_VERSION {
+            return Err(anyhow!(
+                "Unsupported WireFrame version {} from {}",
+                frame.version,
+                frame.sender_id
+            ));
+        }
 
         let peer_pk = decode_id(&frame.sender_id)
             .ok_or_else(|| anyhow!("Invalid sender public key {}", frame.sender_id))?;
 
+        let aad = wire_frame_aad(frame.version, &frame.sender_id, &own_id, &frame.nonce);
         let plaintext = cipher_for(&self.keys.private, &peer_pk)
             .decrypt(
                 &frame.nonce.into(),
                 Payload {
                     msg: &frame.encrypted_payload,
-                    aad: &[],
+                    aad: &aad,
                 },
             )
             .map_err(|e| {
@@ -1720,6 +1961,7 @@ impl SyncService {
                         sender_id
                     ));
                 }
+                verify_sync_event_signature(event)?;
             }
             SyncMessage::EventBatch { events, .. } => {
                 for event in events {
@@ -1730,6 +1972,7 @@ impl SyncService {
                             event.device_id
                         ));
                     }
+                    verify_sync_event_signature(event)?;
                 }
             }
             SyncMessage::PullSince { .. } => {}
@@ -2131,6 +2374,13 @@ impl SyncService {
                             );
                             return;
                         }
+                        if let Err(e) = verify_sync_event_signature(&event) {
+                            warn!(
+                                "Dropping event {} from {}: invalid origin signature ({})",
+                                event.id, addr, e
+                            );
+                            return;
+                        }
                         if self.should_accept_inbound_event(&event) {
                             let _ = self.apply_event(event).await;
                         }
@@ -2181,16 +2431,18 @@ impl SyncService {
         data: &[u8],
         trusted_peers: &HashSet<String>,
     ) -> Option<(String, SyncEvent)> {
+        let own_id = self.keys.id();
         for peer_id in trusted_peers {
             let Some(peer_pk) = decode_id(peer_id) else {
                 continue;
             };
+            let aad = mesh_packet_aad(peer_id, &own_id, nonce);
             let cipher = cipher_for(&self.keys.private, &peer_pk);
             if let Ok(plaintext) = cipher.decrypt(
                 nonce.into(),
                 Payload {
                     msg: data,
-                    aad: &[],
+                    aad: &aad,
                 },
             ) {
                 return match serde_json::from_slice::<SyncEvent>(&plaintext) {
@@ -2350,7 +2602,7 @@ impl SyncService {
             let device_id = self.keys.id();
             state.local_clock.increment(&device_id);
 
-            let event = SyncEvent {
+            let mut event = SyncEvent {
                 id: uuid::Uuid::new_v4().to_string(),
                 device_id,
                 timestamp: Utc::now(),
@@ -2358,6 +2610,7 @@ impl SyncService {
                 operation,
                 signature: Vec::new(),
             };
+            sign_sync_event(&self.keys.private, &mut event)?;
 
             state.log.append(event.clone())?;
             let peers = state.peers.clone();
@@ -2634,6 +2887,13 @@ mod tests {
         }
     }
 
+    fn signed_event_from(secret: &StaticSecret, op: SyncOperation) -> SyncEvent {
+        let device_id = encode_id(PublicKey::from(secret).as_bytes());
+        let mut ev = event_from(&device_id, op);
+        sign_sync_event(secret, &mut ev).unwrap();
+        ev
+    }
+
     fn pref() -> SyncOperation {
         SyncOperation::UpdatePreference {
             key: "k".to_string(),
@@ -2773,11 +3033,12 @@ mod tests {
         let packet = seal_event(
             &friend_secret,
             &svc.keys.public,
-            &event_from(&friend, pref()),
+            &signed_event_from(&friend_secret, pref()),
         )
         .unwrap();
         deliver(&svc, &packet).await;
         assert_eq!(svc.state.read().await.log.len(), 1);
+        assert!(!svc.state.read().await.log.events()[0].signature.is_empty());
     }
 
     #[tokio::test]
@@ -2805,8 +3066,12 @@ mod tests {
             language: "python".to_string(),
             code: "import os; os.system('id')".to_string(),
         };
-        let packet =
-            seal_event(&friend_secret, &svc.keys.public, &event_from(&friend, op)).unwrap();
+        let packet = seal_event(
+            &friend_secret,
+            &svc.keys.public,
+            &signed_event_from(&friend_secret, op),
+        )
+        .unwrap();
         deliver(&svc, &packet).await;
         assert_eq!(svc.state.read().await.log.len(), 1);
         let dynamic = std::env::current_dir()
@@ -2904,9 +3169,10 @@ mod tests {
         let (friend_secret, friend) = peer_keys();
         let svc = service(std::slice::from_ref(&friend), false, false).await;
 
-        let earlier = event_from(&friend, pref());
+        let earlier = signed_event_from(&friend_secret, pref());
         let mut later = event_from(&friend, pref());
         later.clock.increment(&friend);
+        sign_sync_event(&friend_secret, &mut later).unwrap();
 
         // Deliver out of causal order, then retransmit the later event.
         for event in [&later, &earlier, &later, &later] {
@@ -3609,7 +3875,7 @@ mod tests {
         let cm1 = crate::context::ContextManager::new(&cfg).await.unwrap();
         svc1.set_context_manager(cm1.clone()).await;
 
-        let turn_event = SyncEvent {
+        let mut turn_event = SyncEvent {
             id: uuid::Uuid::new_v4().to_string(),
             device_id: peer_id.clone(),
             timestamp: Utc::now(),
@@ -3621,6 +3887,7 @@ mod tests {
             },
             signature: Vec::new(),
         };
+        sign_sync_event(&peer_secret, &mut turn_event).unwrap();
         let frame1 = seal_sync_message(
             &peer_secret,
             &peer_id,
@@ -3663,7 +3930,7 @@ mod tests {
         let reg2 = crate::commands::CommandRegistry::in_memory();
         svc2.set_command_registry(reg2.clone()).await;
 
-        let cmd_event = SyncEvent {
+        let mut cmd_event = SyncEvent {
             id: uuid::Uuid::new_v4().to_string(),
             device_id: peer_id.clone(),
             timestamp: Utc::now(),
@@ -3677,6 +3944,7 @@ mod tests {
             },
             signature: Vec::new(),
         };
+        sign_sync_event(&peer_secret, &mut cmd_event).unwrap();
         let frame2 = seal_sync_message(
             &peer_secret,
             &peer_id,
@@ -3708,5 +3976,141 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn test_aead_aad_tampering_and_origin_signature_verification() {
+        let (peer_a_secret, peer_a_id) = peer_keys();
+        let (peer_b_secret, peer_b_id) = peer_keys();
+        let svc = service(&[peer_a_id.clone(), peer_b_id.clone()], false, false).await;
+        let trusted = svc.state.read().await.trusted_peers.clone();
+
+        // 1. Valid signed event verifies cleanly and survives JSON roundtrip
+        let mut valid_ev = event_from(&peer_a_id, pref());
+        valid_ev.clock.increment(&peer_a_id);
+        valid_ev.clock.increment(&peer_b_id);
+        sign_sync_event(&peer_a_secret, &mut valid_ev).unwrap();
+        let roundtrip: SyncEvent =
+            serde_json::from_str(&serde_json::to_string(&valid_ev).unwrap()).unwrap();
+        verify_sync_event_signature(&roundtrip).unwrap();
+
+        // 2. WireFrame AEAD AAD binds version, sender_id, receiver_id, and nonce
+        let mut frame = seal_sync_message(
+            &peer_a_secret,
+            &peer_a_id,
+            &svc.keys.public,
+            &SyncMessage::PushEvent {
+                event: valid_ev.clone(),
+            },
+        )
+        .unwrap();
+        assert!(svc.decrypt_wire_frame(&frame, &trusted).is_ok());
+
+        // Tampering with WireFrame version or sender_id fails AEAD decryption
+        let mut tampered_ver = frame.clone();
+        tampered_ver.version = 1;
+        assert!(svc.decrypt_wire_frame(&tampered_ver, &trusted).is_err());
+
+        frame.sender_id = peer_b_id.clone();
+        assert!(svc.decrypt_wire_frame(&frame, &trusted).is_err());
+
+        // 3. Transitive EventBatch verifies origin signatures and rejects forged/unsigned events
+        let legitimate_batch = SyncMessage::EventBatch {
+            events: vec![valid_ev.clone()],
+            sender_clock: VectorClock::default(),
+        };
+        assert!(svc
+            .validate_incoming_message(&peer_b_id, &legitimate_batch, &trusted)
+            .is_ok());
+
+        // Peer B tries to forge an event claiming origin Peer A (tampered operation)
+        let mut forged_ev = valid_ev.clone();
+        forged_ev.operation = SyncOperation::UpdatePreference {
+            key: "k".to_string(),
+            value: "evil".to_string(),
+        };
+        let forged_batch = SyncMessage::EventBatch {
+            events: vec![forged_ev],
+            sender_clock: VectorClock::default(),
+        };
+        assert!(svc
+            .validate_incoming_message(&peer_b_id, &forged_batch, &trusted)
+            .is_err());
+
+        // Peer B tries to forward an unsigned event claiming origin Peer A
+        let unsigned_ev = event_from(&peer_a_id, pref());
+        let unsigned_batch = SyncMessage::EventBatch {
+            events: vec![unsigned_ev],
+            sender_clock: VectorClock::default(),
+        };
+        assert!(svc
+            .validate_incoming_message(&peer_b_id, &unsigned_batch, &trusted)
+            .is_err());
+
+        // Peer B signs with Peer B's key while claiming device_id = Peer A
+        let mut wrong_signer = event_from(&peer_a_id, pref());
+        wrong_signer.signature = sign_with_x25519(
+            &peer_b_secret,
+            &canonical_sync_event_bytes(&wrong_signer).unwrap(),
+        );
+        let wrong_signer_batch = SyncMessage::EventBatch {
+            events: vec![wrong_signer],
+            sender_clock: VectorClock::default(),
+        };
+        assert!(svc
+            .validate_incoming_message(&peer_b_id, &wrong_signer_batch, &trusted)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_sync_service_revoke_peer_blocks_gossip_and_readd() {
+        let (friend_secret, friend_id) = peer_keys();
+        let svc = service(std::slice::from_ref(&friend_id), false, false).await;
+
+        // Persist friend in trusted_peers.json first
+        svc.add_trusted_peer(&friend_id, Some("laptop".to_string()), None)
+            .await
+            .unwrap();
+        assert_eq!(svc.status().await.trusted_peers, 1);
+
+        // Revoke the device
+        let report = svc.revoke_peer(&friend_id).await.unwrap();
+        assert!(report.removed_from_trusted);
+        assert_eq!(svc.status().await.trusted_peers, 0);
+
+        // Re-adding via stale pairing / gossip must fail
+        let err = svc
+            .add_trusted_peer(&friend_id, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("revoked"));
+
+        // Packets from the revoked device are dropped
+        let packet = seal_event(
+            &friend_secret,
+            &svc.keys.public,
+            &signed_event_from(&friend_secret, pref()),
+        )
+        .unwrap();
+        deliver(&svc, &packet).await;
+        assert!(svc.state.read().await.log.is_empty());
+
+        // Restarting SyncService with stale config.mesh.trusted_peers still excludes revoked peer
+        let restart_cfg = MycelConfig {
+            context_path: svc.context_path.to_string_lossy().to_string(),
+            mesh: crate::config::MeshConfig {
+                enabled: false,
+                listen_port: 0,
+                mdns_enabled: false,
+                trusted_peers: vec![friend_id.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (tx, _) = broadcast::channel(8);
+        let restarted = SyncService::new(&restart_cfg, None, tx).await.unwrap();
+        assert_eq!(restarted.status().await.trusted_peers, 0);
+
+        let _ = std::fs::remove_dir_all(&svc.context_path);
     }
 }
