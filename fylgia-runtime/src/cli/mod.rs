@@ -438,6 +438,10 @@ pub enum Harness {
     Openclaw,
     Cline,
     Goose,
+    Agy,
+    Grok,
+    #[value(name = "cursor-agent")]
+    CursorAgent,
 }
 
 impl Harness {
@@ -451,6 +455,9 @@ impl Harness {
             Harness::Openclaw => "openclaw",
             Harness::Cline => "cline",
             Harness::Goose => "goose",
+            Harness::Agy => "agy",
+            Harness::Grok => "grok",
+            Harness::CursorAgent => "cursor-agent",
         }
     }
 }
@@ -2738,10 +2745,10 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
                  \n\
                  # ~/.hermes/config.yaml:\n\
                  model:\n\
-                 \x20 provider: openai\n\
+                 \x20 provider: custom\n\
                  \x20 base_url: \"{base_url}\"\n\
                  \x20 api_key_env: FYLGIA_PROXY_API_KEY\n\
-                 \x20 name: auto"
+                 \x20 default: auto"
             ),
         ),
         Harness::Pi => (
@@ -2802,6 +2809,40 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
                  OPENAI_API_KEY: \"${{FYLGIA_PROXY_API_KEY}}\"\n\
                  GOOSE_MODEL: auto"
             ),
+        ),
+        Harness::Agy => (
+            "~/.agy/mcp.json (or ~/.config/agy/mcp.json)",
+            "{\n\
+             \x20 \"mcpServers\": {\n\
+             \x20   \"fylgia\": {\n\
+             \x20     \"command\": \"fylgia\",\n\
+             \x20     \"args\": [\"mcp-server\"]\n\
+             \x20   }\n\
+             \x20 }\n\
+             }"
+            .to_string(),
+        ),
+        Harness::Grok => (
+            "~/.grok/config.toml",
+            "[mcp_servers.fylgia]\n\
+             command = \"fylgia\"\n\
+             args = [\"mcp-server\"]"
+                .to_string(),
+        ),
+        Harness::CursorAgent => (
+            "~/.cursor/mcp.json",
+            "{\n\
+             \x20 \"mcpServers\": {\n\
+             \x20   \"fylgia\": {\n\
+             \x20     \"command\": \"fylgia\",\n\
+             \x20     \"args\": [\"mcp-server\"]\n\
+             \x20   }\n\
+             \x20 }\n\
+             }\n\
+             \n\
+             # Then enable the MCP server:\n\
+             cursor-agent mcp enable fylgia"
+                .to_string(),
         ),
     };
 
@@ -3113,10 +3154,10 @@ pub fn render_init_snippet(harness: Harness) -> String {
             "~/.hermes/config.yaml",
             format!(
                 "model:\n\
-                 \x20 provider: openai\n\
+                 \x20 provider: custom\n\
                  \x20 base_url: \"{base_url}\"\n\
                  \x20 api_key_env: FYLGIA_PROXY_API_KEY\n\
-                 \x20 name: auto"
+                 \x20 default: auto"
             ),
         ),
         Harness::Pi => (
@@ -3167,6 +3208,40 @@ pub fn render_init_snippet(harness: Harness) -> String {
                  OPENAI_API_KEY: \"${{FYLGIA_PROXY_API_KEY}}\"\n\
                  GOOSE_MODEL: auto"
             ),
+        ),
+        Harness::Agy => (
+            "~/.agy/mcp.json (or ~/.config/agy/mcp.json)",
+            "{\n\
+             \x20 \"mcpServers\": {\n\
+             \x20   \"fylgia\": {\n\
+             \x20     \"command\": \"fylgia\",\n\
+             \x20     \"args\": [\"mcp-server\"]\n\
+             \x20   }\n\
+             \x20 }\n\
+             }"
+            .to_string(),
+        ),
+        Harness::Grok => (
+            "~/.grok/config.toml",
+            "[mcp_servers.fylgia]\n\
+             command = \"fylgia\"\n\
+             args = [\"mcp-server\"]"
+                .to_string(),
+        ),
+        Harness::CursorAgent => (
+            "~/.cursor/mcp.json",
+            "{\n\
+             \x20 \"mcpServers\": {\n\
+             \x20   \"fylgia\": {\n\
+             \x20     \"command\": \"fylgia\",\n\
+             \x20     \"args\": [\"mcp-server\"]\n\
+             \x20   }\n\
+             \x20 }\n\
+             }\n\
+             \n\
+             # Then enable the MCP server:\n\
+             cursor-agent mcp enable fylgia"
+                .to_string(),
         ),
     };
 
@@ -3932,7 +4007,7 @@ mod tests {
                 Harness::Hermes,
                 "http://127.0.0.1:11435/v1",
                 "~/.hermes/config.yaml",
-                "api_key_env:",
+                "provider: custom",
             ),
             (
                 Harness::Pi,
@@ -3957,6 +4032,24 @@ mod tests {
                 "http://127.0.0.1:11435/v1",
                 "~/.config/goose/config.yaml",
                 "GOOSE_PROVIDER",
+            ),
+            (
+                Harness::Agy,
+                "http://127.0.0.1:11435/v1",
+                "~/.agy/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Grok,
+                "http://127.0.0.1:11435/v1",
+                "~/.grok/config.toml",
+                "[mcp_servers.fylgia]",
+            ),
+            (
+                Harness::CursorAgent,
+                "http://127.0.0.1:11435/v1",
+                "~/.cursor/mcp.json",
+                "cursor-agent mcp enable fylgia",
             ),
         ];
 
@@ -3985,6 +4078,11 @@ mod tests {
                 harness.as_str()
             );
         }
+
+        let hermes = render_init_snippet(Harness::Hermes);
+        assert!(hermes.contains("provider: custom"));
+        assert!(hermes.contains("default: auto"));
+        assert!(hermes.contains("api_key_env: FYLGIA_PROXY_API_KEY"));
 
         let cc = render_init_snippet(Harness::ClaudeCode);
         assert!(cc.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:11435"));

@@ -19,6 +19,16 @@ use uuid::Uuid;
 const VELOCITY_WINDOW: Duration = Duration::from_secs(300);
 const FRONTIER_BASELINE_MODEL: &str = "anthropic/claude-3.5-sonnet";
 
+/// Realistic ceiling on assumed completion tokens for pre-flight proxy pacing/velocity
+/// estimates when a harness omits `max_tokens` or requests a huge ceiling (64k–128k).
+pub const PREFLIGHT_OUTPUT_TOKENS_CEILING: u64 = 8192;
+
+/// Cap requested completion tokens to [`PREFLIGHT_OUTPUT_TOKENS_CEILING`] for pre-flight
+/// worst-case estimates while preserving full post-call actual token accounting.
+pub fn cap_preflight_output_tokens(requested_max_tokens: u64) -> u64 {
+    requested_max_tokens.clamp(1, PREFLIGHT_OUTPUT_TOKENS_CEILING)
+}
+
 /// Routing / spend tier for an inference call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

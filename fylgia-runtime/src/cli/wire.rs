@@ -11,13 +11,16 @@ use serde_json::{json, Map, Value};
 use super::{prompt_yes_no, write_secret_file_0600, Harness};
 
 /// Harnesses automatically surveyed when `--only` is not specified.
-const SURVEY_HARNESSES: [Harness; 6] = [
+const SURVEY_HARNESSES: [Harness; 9] = [
     Harness::Pi,
     Harness::ClaudeCode,
     Harness::Opencode,
     Harness::Codex,
     Harness::Hermes,
     Harness::Goose,
+    Harness::Agy,
+    Harness::Grok,
+    Harness::CursorAgent,
 ];
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -82,51 +85,86 @@ pub struct WireReport {
 
 struct HarnessSpec {
     binary_name: Option<&'static str>,
-    config_dir: Option<PathBuf>,
+    config_dirs: Vec<PathBuf>,
     target_path: PathBuf,
+}
+
+fn is_mcp_only_harness(harness: Harness) -> bool {
+    matches!(harness, Harness::Agy | Harness::Grok | Harness::CursorAgent)
+}
+
+fn agy_mcp_target_path(home_dir: &Path) -> PathBuf {
+    let dot_agy_mcp = home_dir.join(".agy/mcp.json");
+    let cfg_agy_mcp = home_dir.join(".config/agy/mcp.json");
+    if dot_agy_mcp.exists() {
+        dot_agy_mcp
+    } else if cfg_agy_mcp.exists() {
+        cfg_agy_mcp
+    } else if home_dir.join(".agy").is_dir() {
+        dot_agy_mcp
+    } else if home_dir.join(".config/agy").is_dir() {
+        cfg_agy_mcp
+    } else {
+        dot_agy_mcp
+    }
 }
 
 fn harness_spec(harness: Harness, home_dir: &Path) -> HarnessSpec {
     match harness {
         Harness::Pi => HarnessSpec {
             binary_name: Some("pi"),
-            config_dir: Some(home_dir.join(".pi/agent")),
+            config_dirs: vec![home_dir.join(".pi/agent")],
             target_path: home_dir.join(".pi/agent/models.json"),
         },
         Harness::ClaudeCode => HarnessSpec {
             binary_name: Some("claude"),
-            config_dir: Some(home_dir.join(".claude")),
+            config_dirs: vec![home_dir.join(".claude")],
             target_path: home_dir.join(".claude/settings.json"),
         },
         Harness::Opencode => HarnessSpec {
             binary_name: Some("opencode"),
-            config_dir: Some(home_dir.join(".config/opencode")),
+            config_dirs: vec![home_dir.join(".config/opencode")],
             target_path: home_dir.join(".config/opencode/opencode.json"),
         },
         Harness::Codex => HarnessSpec {
             binary_name: Some("codex"),
-            config_dir: Some(home_dir.join(".codex")),
+            config_dirs: vec![home_dir.join(".codex")],
             target_path: home_dir.join(".codex/config.toml"),
         },
         Harness::Hermes => HarnessSpec {
             binary_name: Some("hermes"),
-            config_dir: Some(home_dir.join(".hermes")),
+            config_dirs: vec![home_dir.join(".hermes")],
             target_path: home_dir.join(".hermes/config.yaml"),
         },
         Harness::Goose => HarnessSpec {
             binary_name: Some("goose"),
-            config_dir: Some(home_dir.join(".config/goose")),
+            config_dirs: vec![home_dir.join(".config/goose")],
             target_path: home_dir.join(".config/goose/config.yaml"),
         },
         Harness::Openclaw => HarnessSpec {
             binary_name: Some("openclaw"),
-            config_dir: Some(home_dir.join(".openclaw")),
+            config_dirs: vec![home_dir.join(".openclaw")],
             target_path: home_dir.join(".openclaw/openclaw.json"),
         },
         Harness::Cline => HarnessSpec {
             binary_name: None,
-            config_dir: None,
+            config_dirs: Vec::new(),
             target_path: PathBuf::from("VS Code Cline Provider Settings"),
+        },
+        Harness::Agy => HarnessSpec {
+            binary_name: Some("agy"),
+            config_dirs: vec![home_dir.join(".agy"), home_dir.join(".config/agy")],
+            target_path: agy_mcp_target_path(home_dir),
+        },
+        Harness::Grok => HarnessSpec {
+            binary_name: Some("grok"),
+            config_dirs: vec![home_dir.join(".grok")],
+            target_path: home_dir.join(".grok/config.toml"),
+        },
+        Harness::CursorAgent => HarnessSpec {
+            binary_name: Some("cursor-agent"),
+            config_dirs: vec![home_dir.join(".cursor")],
+            target_path: home_dir.join(".cursor/mcp.json"),
         },
     }
 }
@@ -183,7 +221,7 @@ pub fn detect_installed_harnesses(home_dir: &Path, path_env: Option<&str>) -> Ve
             let binary_found = spec
                 .binary_name
                 .is_some_and(|bin| find_binary_in_path(bin, path_env));
-            let config_dir_exists = spec.config_dir.as_ref().is_some_and(|dir| dir.is_dir());
+            let config_dir_exists = spec.config_dirs.iter().any(|dir| dir.is_dir());
             if binary_found || config_dir_exists {
                 Some(DetectedHarness {
                     harness,
@@ -376,8 +414,121 @@ fn mcp_target_path(harness: Harness, home_dir: &Path) -> Option<PathBuf> {
         Harness::Pi => Some(home_dir.join(".pi/agent/mcp.json")),
         Harness::ClaudeCode => Some(home_dir.join(".claude.json")),
         Harness::Opencode => Some(home_dir.join(".config/opencode/opencode.json")),
+        Harness::Agy => Some(agy_mcp_target_path(home_dir)),
+        Harness::Grok => Some(home_dir.join(".grok/config.toml")),
+        Harness::CursorAgent => Some(home_dir.join(".cursor/mcp.json")),
         _ => None,
     }
+}
+
+fn mcp_fylgia_toml_block() -> &'static str {
+    "[mcp_servers.fylgia]\n\
+     command = \"fylgia\"\n\
+     args = [\"mcp-server\"]\n"
+}
+
+fn plan_mcp_servers_toml(existing: Option<&str>, path: &Path) -> Result<PlannedWrite> {
+    let raw = existing.unwrap_or("");
+    let mut table: toml::Table = if raw.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(raw).with_context(|| format!("invalid TOML in '{}'", path.display()))?
+    };
+
+    let already_wired = table
+        .get("mcp_servers")
+        .and_then(|v| v.as_table())
+        .and_then(|ms| ms.get("fylgia"))
+        .and_then(|v| v.as_table())
+        .is_some_and(|fylgia| {
+            fylgia.get("command").and_then(|v| v.as_str()) == Some("fylgia")
+                && fylgia
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some("mcp-server"))
+        });
+
+    if already_wired {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    let block = mcp_fylgia_toml_block();
+    let lines: Vec<&str> = raw.lines().collect();
+    let header_idx = lines
+        .iter()
+        .position(|line| line.trim() == "[mcp_servers.fylgia]");
+
+    let rendered = if let Some(start) = header_idx {
+        let mut end = lines.len();
+        for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']')
+                || (trimmed.starts_with("[[") && trimmed.ends_with("]]"))
+            {
+                end = idx;
+                break;
+            }
+        }
+        let mut out = String::new();
+        for line in &lines[..start] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(block);
+        if end < lines.len() {
+            out.push('\n');
+            for line in &lines[end..] {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    } else if table
+        .get("mcp_servers")
+        .and_then(|v| v.as_table())
+        .and_then(|ms| ms.get("fylgia"))
+        .is_some()
+    {
+        let ms = table
+            .entry("mcp_servers")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let ms_table = ms.as_table_mut().ok_or_else(|| {
+            anyhow!(
+                "expected 'mcp_servers' in '{}' to be a table",
+                path.display()
+            )
+        })?;
+        let mut fylgia = toml::Table::new();
+        fylgia.insert(
+            "command".to_string(),
+            toml::Value::String("fylgia".to_string()),
+        );
+        fylgia.insert(
+            "args".to_string(),
+            toml::Value::Array(vec![toml::Value::String("mcp-server".to_string())]),
+        );
+        ms_table.insert("fylgia".to_string(), toml::Value::Table(fylgia));
+        toml::to_string_pretty(&table)?
+    } else if raw.trim().is_empty() {
+        block.to_string()
+    } else {
+        let mut out = raw.trim_end().to_string();
+        out.push_str("\n\n");
+        out.push_str(block);
+        out
+    };
+
+    let _: toml::Table = toml::from_str(&rendered).with_context(|| {
+        format!(
+            "internal error: generated invalid TOML for '{}'",
+            path.display()
+        )
+    })?;
+
+    Ok(PlannedWrite::Write {
+        content: rendered,
+        contains_secret: false,
+    })
 }
 
 fn plan_mcp_servers_json(existing: Option<&str>, path: &Path) -> Result<PlannedWrite> {
@@ -621,10 +772,10 @@ fn plan_codex_toml(existing: Option<&str>, path: &Path, port: u16) -> Result<Pla
 fn hermes_yaml_snippet(port: u16) -> String {
     format!(
         "model:\n\
-         \x20 provider: openai\n\
+         \x20 provider: custom\n\
          \x20 base_url: \"http://127.0.0.1:{port}/v1\"\n\
          \x20 api_key_env: FYLGIA_PROXY_API_KEY\n\
-         \x20 name: auto\n"
+         \x20 default: auto\n"
     )
 }
 
@@ -831,6 +982,9 @@ fn plan_harness(
              API Key:      {proxy_token}\n\
              Model ID:     auto"
         ))),
+        Harness::Agy | Harness::Grok | Harness::CursorAgent => {
+            bail!("{} is an MCP-only harness", harness.as_str())
+        }
     }
 }
 
@@ -900,8 +1054,6 @@ where
         bail!("--port must be between 1 and 65535");
     }
 
-    let (proxy_token, _) = resolve_proxy_token_for_wire(home_dir, &env)?;
-
     let targets: Vec<DetectedHarness> = if args.only.is_empty() {
         detect_installed_harnesses(home_dir, path_env)
     } else {
@@ -915,7 +1067,7 @@ where
             let binary_found = spec
                 .binary_name
                 .is_some_and(|bin| find_binary_in_path(bin, path_env));
-            let config_dir_exists = spec.config_dir.as_ref().is_some_and(|dir| dir.is_dir());
+            let config_dir_exists = spec.config_dirs.iter().any(|dir| dir.is_dir());
             selected.push(DetectedHarness {
                 harness: h,
                 binary_found,
@@ -935,6 +1087,12 @@ where
             mcp_entries: Vec::new(),
         });
     }
+
+    let proxy_token = if targets.iter().any(|t| !is_mcp_only_harness(t.harness)) {
+        resolve_proxy_token_for_wire(home_dir, &env)?.0
+    } else {
+        String::new()
+    };
 
     let interactive = is_tty && !args.yes && !args.dry_run;
     if interactive {
@@ -969,6 +1127,52 @@ where
     let mut mcp_entries = Vec::new();
 
     for target in targets {
+        if is_mcp_only_harness(target.harness) {
+            let mcp_path = mcp_target_path(target.harness, home_dir)
+                .unwrap_or_else(|| target.target_path.clone());
+            let mcp_exists = mcp_path.exists();
+            let mcp_existing = if mcp_exists {
+                match std::fs::read_to_string(&mcp_path) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        mcp_entries.push(WireEntry {
+                            harness: target.harness,
+                            target_path: mcp_path,
+                            outcome: WireOutcome::Failed {
+                                error: format!("failed to read file: {e}"),
+                            },
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let planned_res = match target.harness {
+                Harness::Grok => plan_mcp_servers_toml(mcp_existing.as_deref(), &mcp_path),
+                _ => plan_mcp_servers_json(mcp_existing.as_deref(), &mcp_path),
+            };
+            let mcp_outcome = match planned_res {
+                Ok(planned) => apply_planned_write(
+                    &mcp_path,
+                    mcp_existing.as_deref(),
+                    mcp_exists,
+                    planned,
+                    args.dry_run,
+                ),
+                Err(e) => WireOutcome::Failed {
+                    error: e.to_string(),
+                },
+            };
+            mcp_entries.push(WireEntry {
+                harness: target.harness,
+                target_path: mcp_path,
+                outcome: mcp_outcome,
+            });
+            continue;
+        }
+
         let exists = target.target_path.exists();
         let existing_content = if exists && target.harness != Harness::Cline {
             match std::fs::read_to_string(&target.target_path) {
@@ -1081,16 +1285,17 @@ pub fn format_wire_report(report: &WireReport) -> String {
         let _ = writeln!(out, "Aborted. No files were modified.");
         return out;
     }
-    if report.entries.is_empty() {
+    if report.entries.is_empty() && report.mcp_entries.is_empty() {
         let _ = writeln!(
             out,
-            "No supported AI coding harnesses detected (checked pi, claude-code, opencode, codex, hermes, goose)."
+            "No supported AI coding harnesses detected (checked pi, claude-code, opencode, codex, hermes, goose, agy, grok, cursor-agent)."
         );
         return out;
     }
 
     let mut snippets = Vec::new();
     let mut needs_env_note = Vec::new();
+    let mut needs_cursor_enable_note = false;
 
     for entry in &report.entries {
         let name = entry.harness.as_str();
@@ -1144,6 +1349,9 @@ pub fn format_wire_report(report: &WireReport) -> String {
         match &entry.outcome {
             WireOutcome::Created => {
                 let _ = writeln!(out, "[mcp] {name} -> {target}");
+                if entry.harness == Harness::CursorAgent {
+                    needs_cursor_enable_note = true;
+                }
             }
             WireOutcome::Updated { backup_path } => {
                 let _ = writeln!(
@@ -1151,6 +1359,9 @@ pub fn format_wire_report(report: &WireReport) -> String {
                     "[mcp] {name} -> {target} (backup: {})",
                     backup_path.display()
                 );
+                if entry.harness == Harness::CursorAgent {
+                    needs_cursor_enable_note = true;
+                }
             }
             WireOutcome::AlreadyWired => {
                 let _ = writeln!(out, "[mcp-ok] {name} -> {target} (already wired)");
@@ -1177,6 +1388,13 @@ pub fn format_wire_report(report: &WireReport) -> String {
             out,
             "\nNote: {} read FYLGIA_PROXY_API_KEY from your environment (set in ~/.config/fylgia/env or export FYLGIA_PROXY_API_KEY).",
             needs_env_note.join("/")
+        );
+    }
+
+    if needs_cursor_enable_note {
+        let _ = writeln!(
+            out,
+            "\nNote: run `cursor-agent mcp enable fylgia` to enable the Fylgia MCP server in cursor-agent."
         );
     }
 
@@ -1798,7 +2016,9 @@ mod tests {
 
         let summary = format_wire_report(&report);
         assert!(summary.contains("[manual] hermes ->"));
+        assert!(summary.contains("provider: custom"));
         assert!(summary.contains("api_key_env: FYLGIA_PROXY_API_KEY"));
+        assert!(summary.contains("default: auto"));
         assert!(summary.contains("[wired] goose ->"));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1985,6 +2205,169 @@ mod tests {
         assert!(summary.contains("[mcp] pi ->"));
         assert!(summary.contains("[mcp] claude-code ->"));
         assert!(summary.contains("[mcp] opencode ->"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_mcp_only_harnesses_agy_grok_and_cursor_agent() {
+        let root = make_temp_dir("mcp-only");
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // 1. Detection via ~/.config/agy, grok binary on PATH, and ~/.cursor dir
+        std::fs::create_dir_all(home.join(".config/agy")).unwrap();
+        create_mock_bin(&bin_dir, "grok");
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+
+        let detected = detect_installed_harnesses(&home, Some(&bin_dir.to_string_lossy()));
+        let ids: Vec<Harness> = detected.iter().map(|d| d.harness).collect();
+        assert_eq!(ids, vec![Harness::Agy, Harness::Grok, Harness::CursorAgent]);
+        assert_eq!(detected[0].target_path, home.join(".config/agy/mcp.json"));
+        assert_eq!(detected[1].target_path, home.join(".grok/config.toml"));
+        assert_eq!(detected[2].target_path, home.join(".cursor/mcp.json"));
+
+        // Seed existing configs for all three to test non-destructive merging + .fylgia.bak
+        let agy_mcp_path = home.join(".config/agy/mcp.json");
+        let agy_orig = r#"{
+  "mcpServers": {
+    "existing": { "command": "npx", "args": ["foo"] }
+  }
+}
+"#;
+        std::fs::write(&agy_mcp_path, agy_orig).unwrap();
+
+        let grok_cfg_path = home.join(".grok/config.toml");
+        std::fs::create_dir_all(grok_cfg_path.parent().unwrap()).unwrap();
+        let grok_orig = "model = \"grok-4\"\n\n[mcp_servers.docs]\ncommand = \"docs-mcp\"\n";
+        std::fs::write(&grok_cfg_path, grok_orig).unwrap();
+
+        let cursor_mcp_path = home.join(".cursor/mcp.json");
+        let cursor_orig = r#"{
+  "mcpServers": {
+    "linear": { "command": "linear-mcp", "args": [] }
+  }
+}
+"#;
+        std::fs::write(&cursor_mcp_path, cursor_orig).unwrap();
+
+        // MCP-only wiring must succeed even without a proxy token present
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out1 = Vec::new();
+        let report = execute_wire_with(
+            &args,
+            &home,
+            Some(&bin_dir.to_string_lossy()),
+            false,
+            |_| None,
+            &mut in1,
+            &mut out1,
+        )
+        .unwrap();
+
+        assert!(report.entries.is_empty());
+        assert_eq!(report.mcp_entries.len(), 3);
+        assert!(report
+            .mcp_entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::Updated { .. })));
+
+        // Verify agy merge + backup
+        let agy_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&agy_mcp_path).unwrap()).unwrap();
+        assert_eq!(agy_json["mcpServers"]["existing"]["command"], "npx");
+        assert_eq!(agy_json["mcpServers"]["fylgia"]["command"], "fylgia");
+        assert_eq!(
+            agy_json["mcpServers"]["fylgia"]["args"],
+            json!(["mcp-server"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&agy_mcp_path)).unwrap(),
+            agy_orig
+        );
+
+        // Verify grok TOML merge + backup
+        let grok_toml_raw = std::fs::read_to_string(&grok_cfg_path).unwrap();
+        let grok_table: toml::Table = toml::from_str(&grok_toml_raw).unwrap();
+        assert_eq!(grok_table["model"].as_str(), Some("grok-4"));
+        assert_eq!(
+            grok_table["mcp_servers"]["docs"]["command"].as_str(),
+            Some("docs-mcp")
+        );
+        assert_eq!(
+            grok_table["mcp_servers"]["fylgia"]["command"].as_str(),
+            Some("fylgia")
+        );
+        assert_eq!(
+            grok_table["mcp_servers"]["fylgia"]["args"]
+                .as_array()
+                .unwrap(),
+            &vec![toml::Value::String("mcp-server".to_string())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&grok_cfg_path)).unwrap(),
+            grok_orig
+        );
+
+        // Verify cursor-agent merge + backup + note
+        let cursor_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cursor_mcp_path).unwrap()).unwrap();
+        assert_eq!(cursor_json["mcpServers"]["linear"]["command"], "linear-mcp");
+        assert_eq!(cursor_json["mcpServers"]["fylgia"]["command"], "fylgia");
+        assert_eq!(
+            cursor_json["mcpServers"]["fylgia"]["args"],
+            json!(["mcp-server"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&cursor_mcp_path)).unwrap(),
+            cursor_orig
+        );
+
+        let summary = format_wire_report(&report);
+        assert!(summary.contains("[mcp] agy ->"));
+        assert!(summary.contains("[mcp] grok ->"));
+        assert!(summary.contains("[mcp] cursor-agent ->"));
+        assert!(summary.contains("cursor-agent mcp enable fylgia"));
+
+        // Re-run is idempotent
+        let mut in2 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out2 = Vec::new();
+        let second = execute_wire_with(
+            &args,
+            &home,
+            Some(&bin_dir.to_string_lossy()),
+            false,
+            |_| None,
+            &mut in2,
+            &mut out2,
+        )
+        .unwrap();
+        assert!(second.entries.is_empty());
+        assert!(second
+            .mcp_entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::AlreadyWired)));
+
+        // Also verify `~/.agy` takes precedence when present and `agy` binary detection works standalone
+        let home2 = root.join("home2");
+        std::fs::create_dir_all(home2.join(".agy")).unwrap();
+        create_mock_bin(&bin_dir, "agy");
+        create_mock_bin(&bin_dir, "cursor-agent");
+        let detected2 = detect_installed_harnesses(&home2, Some(&bin_dir.to_string_lossy()));
+        assert_eq!(detected2[0].harness, Harness::Agy);
+        assert!(detected2[0].binary_found);
+        assert!(detected2[0].config_dir_exists);
+        assert_eq!(detected2[0].target_path, home2.join(".agy/mcp.json"));
+        assert_eq!(detected2[1].harness, Harness::Grok);
+        assert_eq!(detected2[2].harness, Harness::CursorAgent);
 
         let _ = std::fs::remove_dir_all(&root);
     }

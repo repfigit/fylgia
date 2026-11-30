@@ -345,7 +345,7 @@ static BEARER_RE: Lazy<Regex> = Lazy::new(|| {
 
 static ENV_ASSIGN_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?im)(?:^|[\s;'"`{,])(?:export\s+)?[A-Za-z0-9_]*(?:API_KEY|APIKEY|SECRET_KEY|SECRET|PASSWORD|PASSWD|TOKEN|AUTH_TOKEN|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY)\s*[:=]\s*(?:"([^"\r\n]{16,})"|'([^'\r\n]{16,})'|([^\s"'#;,\r\n`}]{16,}))"#,
+        r#"(?im)(?:^|[\s;'"`{,])(?:export\s+)?([A-Za-z0-9_]*(?:API_KEY|APIKEY|SECRET_KEY|SECRET|PASSWORD|PASSWD|TOKEN|AUTH_TOKEN|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|SIGNING_KEY))\s*[:=]\s*(?:"([^"\r\n]{16,})"|'([^'\r\n]{16,})'|([^\s"'#;,\r\n`}]{16,}))"#,
     )
     .expect("valid env assignment regex")
 });
@@ -622,10 +622,12 @@ impl DlpScanner {
 
         // 5. High-entropy .env-style secret assignments (len >= 16 and high entropy)
         for caps in ENV_ASSIGN_RE.captures_iter(text) {
-            let val_match = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3));
+            let key_name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val_match = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4));
             if let Some(m) = val_match {
                 let val = m.as_str();
                 if val.len() >= 16
+                    && !key_name.eq_ignore_ascii_case(val)
                     && !is_placeholder_or_code_expr(val)
                     && !looks_like_prose_sentence(val)
                     && shannon_entropy(val) >= self.config.min_entropy
@@ -691,8 +693,46 @@ fn looks_like_openai_key(s: &str) -> bool {
     !rest.contains('-') && shannon_entropy(rest) >= 3.4
 }
 
+fn is_all_caps_env_var_ref(val: &str) -> bool {
+    if !val.contains('_')
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    if !val.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    const ENV_SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_APIKEY",
+        "_SECRET_KEY",
+        "_ACCESS_KEY",
+        "_PRIVATE_KEY",
+        "_SIGNING_KEY",
+        "_CLIENT_SECRET",
+        "_AUTH_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_TOKEN",
+        "_KEY",
+        "_ENV",
+        "_VAR",
+        "_ID",
+        "_URL",
+        "_URI",
+        "_PATH",
+    ];
+    ENV_SUFFIXES.iter().any(|suffix| val.ends_with(suffix))
+}
+
 fn is_placeholder_or_code_expr(val: &str) -> bool {
     if val.starts_with(PLACEHOLDER_PREFIX) {
+        return true;
+    }
+    if val.starts_with('/') || val.starts_with('~') {
         return true;
     }
     if val.contains('(')
@@ -710,6 +750,18 @@ fn is_placeholder_or_code_expr(val: &str) -> bool {
         return true;
     }
     let lower = val.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    if is_all_caps_env_var_ref(val) {
+        return true;
+    }
+    if val
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
+    {
+        return true;
+    }
     const PLACEHOLDER_HINTS: &[&str] = &[
         "your_",
         "your-",
@@ -923,5 +975,50 @@ mod tests {
             reply["choices"][0]["message"]["content"],
             "Rotated AKIAIOSFODNN7EXAMPLE."
         );
+    }
+
+    #[test]
+    fn test_env_secret_no_false_positives_on_paths_urls_env_refs_or_lowercase_words() {
+        let scanner = DlpScanner::default();
+
+        let benign_system_prompt_snippets = [
+            "TOKEN=/var/run/secrets/kubernetes.io/serviceaccount/token",
+            "PRIVATE_KEY=~/.ssh/id_ed25519_key",
+            "AUTH_TOKEN=\"/Users/dev/.config/fylgia/proxy.token\"",
+            "API_KEY=ANTHROPIC_API_KEY",
+            "FOO_API_KEY=FOO_API_KEY",
+            "ACCESS_TOKEN=OAUTH2_ACCESS_TOKEN",
+            "CLIENT_SECRET=GITHUB_OAUTH_CLIENT_SECRET",
+            "TOKEN=https://console.anthropic.com/settings/keys",
+            "API_KEY=\"http://127.0.0.1:11435/v1/chat/completions\"",
+            "SECRET=my-secret-token-name",
+            "AUTH_TOKEN=fylgia_local_proxy_token_name",
+        ];
+
+        for sample in benign_system_prompt_snippets {
+            let res = scanner.scan_str(sample);
+            assert!(
+                res.hits.is_empty(),
+                "unexpected DLP false positive on `{sample}`: {:?}",
+                res.hits
+            );
+        }
+
+        // Real high-entropy .env secrets must still be detected
+        let real_secrets = [
+            "MY_SERVICE_API_KEY=9f8e7d6c5b4a3210fedcba9876543210",
+            "APP_SECRET=\"K9#mP2!xQ8vL4nR7wT5\"",
+            "SERVICE_TOKEN=Q8vL4nR7wT5yZ1cB6mN3hJ9kP2x",
+        ];
+        for secret in real_secrets {
+            let res = scanner.scan_str(secret);
+            assert_eq!(
+                res.hits.len(),
+                1,
+                "expected 1 EnvSecret hit for `{secret}`, got {:?}",
+                res.hits
+            );
+            assert_eq!(res.hits[0].kind, SecretKind::EnvSecret);
+        }
     }
 }

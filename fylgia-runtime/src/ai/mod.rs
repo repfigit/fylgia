@@ -2058,10 +2058,19 @@ Reply (1-2 sentences max):"#,
                     && self.provider_registry.is_provider_configured("anthropic")
                 {
                     Some(("anthropic".to_string(), spec.to_string()))
-                } else if let Some(ref ap) = active_prov {
-                    self.provider_registry
-                        .validate_selection(ap, Some(spec))
-                        .ok()
+                } else if !is_claude_model
+                    || (active_prov.as_deref() == Some("anthropic")
+                        && live_override.is_none()
+                        && self.config.cloud_model.trim().is_empty()
+                        && self.config.router.frontier_model.trim().is_empty())
+                {
+                    if let Some(ref ap) = active_prov {
+                        self.provider_registry
+                            .validate_selection(ap, Some(spec))
+                            .ok()
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -2140,7 +2149,7 @@ Reply (1-2 sentences max):"#,
             }
         }
 
-        let max_comp = req.max_tokens.max(1) as u64;
+        let max_comp = spend::cap_preflight_output_tokens(req.max_tokens.max(1) as u64);
         let mut last_failure: Option<ProxyExecutionOutcome> = None;
 
         for (idx, (cand_provider, cand_model)) in candidates.iter().enumerate() {
@@ -6127,5 +6136,209 @@ mod tests {
         or_handle.abort();
         venice_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_claude_code_large_max_tokens_routed_no_runaway_paused_and_preserves_accounting() {
+        let (venice_url, venice_reqs, venice_handle) = spawn_recording_mock_server(|req| {
+            let v: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+            let model = v["model"].as_str().unwrap_or("");
+            let body = serde_json::json!({
+                "id": "ven-cc-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("ok:{model}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 120, "completion_tokens": 25 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let dir =
+            std::env::temp_dir().join(format!("fylgia-cc-preflight-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            cloud_provider: "venice".to_string(),
+            cloud_model: "llama-3.3-70b".to_string(),
+            ..MycelConfig::default()
+        };
+        // Default velocity/single-call thresholds that previously tripped on phantom $9.82 estimate
+        cfg.router.soft_target_daily_usd = 5.0;
+        cfg.router.single_call_confirm_usd = 0.75;
+        cfg.router.runaway_velocity_usd_5m = 2.50;
+        cfg.providers.insert(
+            "venice".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("{venice_url}/v1")),
+                api_key: Some("ven-key".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = AiRouter::cloud_only_with_env(&cfg, |_| None).await.unwrap();
+
+        // 1. Claude Code sends `claude-opus-5-5` with `max_tokens: 128000` on `/v1/messages`,
+        // routed through Venice `llama-3.3-70b`. Must resolve to `llama-3.3-70b` and succeed (not 402 runaway_paused).
+        let outcome = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "claude-code".to_string(),
+                protocol: crate::proxy::ProxyProtocol::AnthropicMessages,
+                requested_model: "claude-opus-5-5".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 128000,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                routing_query: "hi".to_string(),
+                estimated_prompt_tokens: 5,
+                max_tokens: 128000,
+                ..Default::default()
+            })
+            .await;
+
+        match outcome {
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                meta,
+                status_code,
+                body,
+                ..
+            } => {
+                assert_eq!(status_code, 200);
+                assert_eq!(meta.tier, "frontier");
+                assert_eq!(meta.model, "llama-3.3-70b");
+                assert!(String::from_utf8_lossy(&body).contains("ok:llama-3.3-70b"));
+            }
+            crate::proxy::ProxyExecutionOutcome::PaymentRequired {
+                error_type,
+                message,
+                ..
+            } => panic!("unexpected 402 {error_type}: {message}"),
+            crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code,
+                message,
+            } => panic!("unexpected {status_code}: {message}"),
+            crate::proxy::ProxyExecutionOutcome::Stream { .. } => {
+                panic!("unexpected Stream outcome for non-streaming request")
+            }
+        }
+
+        let reqs = venice_reqs.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let sent: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(sent["model"], "llama-3.3-70b");
+        drop(reqs);
+
+        // Actual token accounting uses `llama-3.3-70b` pricing for 120 in + 25 out.
+        let expected_cost = spend::pricing_for("llama-3.3-70b").cost_usd_usage(spend::TokenUsage {
+            input_tokens: 120,
+            output_tokens: 25,
+            ..Default::default()
+        });
+        assert!((router.cloud_spend_today().await - expected_cost).abs() < 1e-9);
+
+        // 2. Even on an expensive Opus model (`claude-opus-4-6`), capped pre-flight output tokens (8192)
+        // keep a short prompt with `max_tokens: 128000` under $0.75 / $2.50, while hard-ceiling still blocks when tight.
+        let (anth_url, anth_reqs, anth_handle) = spawn_recording_mock_server(|_req| {
+            let body = serde_json::json!({
+                "id": "msg_opus_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [{ "type": "text", "text": "hi back" }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 10, "output_tokens": 10000 }
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+
+        let dir_anth =
+            std::env::temp_dir().join(format!("fylgia-anth-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_anth).unwrap();
+        let mut cfg_anth = MycelConfig {
+            context_path: dir_anth.to_string_lossy().to_string(),
+            ..MycelConfig::default()
+        };
+        cfg_anth.router.soft_target_daily_usd = 5.0;
+        cfg_anth.router.single_call_confirm_usd = 0.75;
+        cfg_anth.router.runaway_velocity_usd_5m = 2.50;
+        cfg_anth.router.cloud_budget_daily_usd = 1.00;
+        cfg_anth.providers.insert(
+            "anthropic".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(anth_url),
+                api_key: Some("anth-key".to_string()),
+                ..Default::default()
+            },
+        );
+        let router_anth = AiRouter::cloud_only_with_env(&cfg_anth, |_| None)
+            .await
+            .unwrap();
+
+        // First call: pre-flight ~$0.6144 <= $0.75 / $1.00 / $2.50 -> allowed, then reconciles full 10k actual output ($0.75015).
+        let ok_anth = router_anth
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "claude-code".to_string(),
+                protocol: crate::proxy::ProxyProtocol::AnthropicMessages,
+                requested_model: "claude-opus-4-6".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "claude-opus-4-6",
+                    "max_tokens": 128000,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                routing_query: "hi".to_string(),
+                estimated_prompt_tokens: 10,
+                max_tokens: 128000,
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(
+            ok_anth,
+            crate::proxy::ProxyExecutionOutcome::Complete {
+                status_code: 200,
+                ..
+            }
+        ));
+        let expected_opus =
+            spend::pricing_for("claude-opus-4-6").cost_usd_usage(spend::TokenUsage {
+                input_tokens: 10,
+                output_tokens: 10_000,
+                ..Default::default()
+            });
+        assert!((router_anth.cloud_spend_today().await - expected_opus).abs() < 1e-6);
+
+        // Second call: spent ($0.75) + worst_case ($0.6144) > $1.00 hard ceiling -> blocked by budget_exceeded without hitting upstream!
+        let blocked_anth = router_anth
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "claude-code".to_string(),
+                protocol: crate::proxy::ProxyProtocol::AnthropicMessages,
+                requested_model: "claude-opus-4-6".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "claude-opus-4-6",
+                    "max_tokens": 128000,
+                    "messages": [{"role": "user", "content": "hi again"}]
+                }),
+                routing_query: "hi again".to_string(),
+                estimated_prompt_tokens: 10,
+                max_tokens: 128000,
+                ..Default::default()
+            })
+            .await;
+        match blocked_anth {
+            crate::proxy::ProxyExecutionOutcome::PaymentRequired { error_type, .. } => {
+                assert_eq!(error_type, "budget_exceeded");
+            }
+            _ => panic!("expected hard ceiling PaymentRequired on second call"),
+        }
+        assert_eq!(anth_reqs.lock().await.len(), 1);
+
+        venice_handle.abort();
+        anth_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_anth);
     }
 }
