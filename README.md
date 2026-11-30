@@ -43,7 +43,7 @@ Fylgia (`fylgia`, also built with backwards-compatible `mycel` / `mycel-runtime`
 #### One-Line Install (Linux & macOS)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/repfigit/fylgia/main/install.sh | sh
+curl -fsSL https://fylgia.dev/install.sh | sh
 ```
 
 - Verifies the release tarball SHA-256 checksum before installing to `~/.local/bin/fylgia` (override with `FYLGIA_INSTALL_DIR` or `FYLGIA_VERSION`; preview with `--dry-run`).

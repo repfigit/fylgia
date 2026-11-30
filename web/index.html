@@ -475,13 +475,13 @@
       <div class="install-card">
         <div class="install-top">
           <div class="source-toggle" role="group" aria-label="Install script source">
-            <button type="button" class="source-btn" id="src-gh" aria-pressed="true">GitHub Raw</button>
-            <button type="button" class="source-btn" id="src-site" aria-pressed="false">/install.sh mirror</button>
+            <button type="button" class="source-btn" id="src-site" aria-pressed="true">fylgia.dev</button>
+            <button type="button" class="source-btn" id="src-gh" aria-pressed="false">GitHub Raw</button>
           </div>
           <span class="install-meta">SHA-256 verified &middot; supports <code>--dry-run</code></span>
         </div>
         <div class="install-row">
-          <div class="install-cmd" id="install-cmd-text"><span class="prompt">$</span><span id="install-url-cmd">curl -fsSL https://raw.githubusercontent.com/repfigit/fylgia/main/install.sh | sh</span></div>
+          <div class="install-cmd" id="install-cmd-text"><span class="prompt">$</span><span id="install-url-cmd">curl -fsSL https://fylgia.dev/install.sh | sh</span></div>
           <button type="button" class="copy-btn" id="copy-btn">Copy</button>
         </div>
       </div>
@@ -663,7 +663,7 @@
   <script>
     (function () {
       var ghCmd = "curl -fsSL https://raw.githubusercontent.com/repfigit/fylgia/main/install.sh | sh";
-      var siteCmd = "curl -fsSL " + window.location.origin + "/install.sh | sh";
+      var siteCmd = "curl -fsSL https://fylgia.dev/install.sh | sh";
       var cmdEl = document.getElementById("install-url-cmd");
       var srcGh = document.getElementById("src-gh");
       var srcSite = document.getElementById("src-site");
