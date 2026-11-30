@@ -39,8 +39,19 @@ Fylgia (`fylgia`, also built with backwards-compatible `mycel` / `mycel-runtime`
 ## 60-Second Quick Start
 
 ### 1. Install or Build
-- **Prebuilt binaries:** Download the `fylgia` tarball for Linux (`x86_64` / `aarch64` static `musl`) or macOS (`aarch64` / `x86_64`) from GitHub Releases (or [fylgia.dev](https://fylgia.dev)).
-- **Or build from source:** Requires the Rust toolchain (and `bubblewrap` on Linux for sandboxed execution: `sudo apt install bubblewrap` or `sudo xbps-install bubblewrap`). Optional local inference: **Ollama** (`ollama pull qwen3:8b`) or **`llama-server`** on `127.0.0.1:8080`.
+
+#### One-Line Install (Linux & macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/repfigit/fylgia/main/install.sh | sh
+```
+
+- Verifies the release tarball SHA-256 checksum before installing to `~/.local/bin/fylgia` (override with `FYLGIA_INSTALL_DIR` or `FYLGIA_VERSION`; preview with `--dry-run`).
+- Prebuilt tarballs are also on [GitHub Releases](https://github.com/repfigit/fylgia/releases) (`x86_64`/`aarch64` static `musl` for Linux, `aarch64`/`x86_64` for macOS) and [fylgia.dev](https://fylgia.dev).
+
+#### Build from Source
+
+Requires the Rust toolchain (and `bubblewrap` on Linux for sandboxed execution: `sudo apt install bubblewrap` or `sudo xbps-install bubblewrap`). Optional local inference: **Ollama** (`ollama pull qwen3:8b`) or **`llama-server`** on `127.0.0.1:8080`.
 
 ```bash
 git clone https://github.com/repfigit/fylgia.git

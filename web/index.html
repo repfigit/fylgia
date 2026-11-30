@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fylgia — Sovereign Loopback Companion for AI Coding Agents</title>
+  <meta name="description" content="Your AI agent's sovereign companion — one Rust binary between every coding agent and your machine. Stops runaway spend loops and .env leaks in 60 seconds." />
+  <meta name="theme-color" content="#0b0e14" />
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --bg-elev: #111621;
+      --bg-term: #0d111a;
+      --border: #202838;
+      --border-hi: #2f3b52;
+      --text: #e6edf6;
+      --muted: #93a1b5;
+      --dim: #627086;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.12);
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #a78bfa;
+      --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      --radius: 10px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(900px 420px at 50% -120px, rgba(56, 189, 248, 0.11), transparent 70%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    code, pre, .mono { font-family: var(--mono); }
+
+    .wrap {
+      max-width: 1020px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    /* Top Nav */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(10px);
+      background: rgba(11, 14, 20, 0.85);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 56px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.02em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #38bdf8, #34d399);
+      display: grid;
+      place-items: center;
+      color: #081018;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .pill {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hi);
+      color: var(--muted);
+      background: var(--bg-elev);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      font-size: 14px;
+    }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+
+    /* Hero */
+    .hero {
+      padding: 58px 0 42px;
+      border-bottom: 1px solid var(--border);
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--green);
+      background: rgba(52, 211, 153, 0.1);
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(2.1rem, 4.8vw, 3.35rem);
+      line-height: 1.1;
+      letter-spacing: -0.035em;
+      font-weight: 800;
+    }
+    .subtitle {
+      font-size: clamp(1.05rem, 2.2vw, 1.3rem);
+      color: var(--text);
+      max-width: 760px;
+      margin: 0 0 12px;
+      font-weight: 500;
+    }
+    .wedge {
+      color: var(--muted);
+      max-width: 720px;
+      margin: 0 0 28px;
+      font-size: 15.5px;
+    }
+    .wedge strong { color: var(--text); }
+
+    /* Install box */
+    .install-card {
+      background: var(--bg-term);
+      border: 1px solid var(--border-hi);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      max-width: 780px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    .install-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .source-toggle {
+      display: inline-flex;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .source-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .source-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .install-meta {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--dim);
+    }
+    .install-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: #080b11;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .install-cmd {
+      font-family: var(--mono);
+      font-size: 13.5px;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: thin;
+    }
+    .install-cmd .prompt { color: var(--green); user-select: none; margin-right: 6px; }
+    .copy-btn {
+      flex-shrink: 0;
+      border: 1px solid var(--border-hi);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    .copy-btn.copied {
+      border-color: var(--green);
+      color: var(--green);
+    }
+    .hero-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-top: 20px;
+      font-size: 14px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-hi);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-weight: 500;
+    }
+    .btn:hover { border-color: var(--accent); text-decoration: none; }
+    .btn-primary {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: var(--accent);
+    }
+
+    /* Sections */
+    section {
+      padding: 44px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 22px;
+      flex-wrap: wrap;
+    }
+    h2 {
+      margin: 0;
+      font-size: 1.45rem;
+      letter-spacing: -0.02em;
+    }
+    .sec-sub {
+      color: var(--muted);
+      font-size: 14px;
+      margin: 0;
+    }
+
+    /* 3-Step Quickstart */
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+    .step-num {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+    .step-cmd {
+      display: block;
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      margin-bottom: 8px;
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    /* Interactive Terminal Demos */
+    .tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .tab-btn {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .tab-btn:hover { color: var(--text); border-color: var(--border-hi); }
+    .tab-btn[aria-selected="true"] {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: var(--accent);
+    }
+    .terminal {
+      background: var(--bg-term);
+      border: 1px solid var(--border-hi);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .term-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 14px;
+      background: #101521;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--dim);
+    }
+    .dots { display: inline-flex; gap: 6px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #263042; }
+    .term-body {
+      margin: 0;
+      padding: 18px;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.6;
+      overflow-x: auto;
+      color: var(--text);
+    }
+    .t-panel[hidden] { display: none; }
+    .c-dim { color: var(--dim); }
+    .c-muted { color: var(--muted); }
+    .c-cyan { color: var(--accent); }
+    .c-green { color: var(--green); }
+    .c-amber { color: var(--amber); }
+    .c-red { color: var(--red); }
+    .c-purple { color: var(--purple); }
+
+    /* Harnesses */
+    .harness-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .h-chip {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      padding: 6px 11px;
+      border-radius: 7px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .h-chip small {
+      color: var(--dim);
+      margin-left: 4px;
+    }
+
+    /* Sovereignty */
+    .sov-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .sov-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 10px;
+    }
+    .sov-list li {
+      font-size: 14px;
+      color: var(--muted);
+      padding-left: 16px;
+      position: relative;
+    }
+    .sov-list li::before {
+      content: "›";
+      position: absolute;
+      left: 0;
+      color: var(--green);
+      font-family: var(--mono);
+      font-weight: 700;
+    }
+    .sov-list code {
+      color: var(--text);
+      background: #080b11;
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 12.5px;
+    }
+
+    footer {
+      padding: 28px 0 40px;
+      color: var(--dim);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    footer a { color: var(--muted); }
+
+    @media (max-width: 780px) {
+      .steps, .sov-grid { grid-template-columns: 1fr; }
+      .hero { padding: 40px 0 32px; }
+      .nav-links .hide-sm { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#top">
+        <span class="brand-mark">F</span>
+        <span>Fylgia</span>
+        <span class="pill">v0.1.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a class="hide-sm" href="#quickstart">Quickstart</a>
+        <a class="hide-sm" href="#demos">Demos</a>
+        <a class="hide-sm" href="#sovereignty">Sovereignty</a>
+        <a href="https://github.com/repfigit/fylgia/releases/tag/v0.1.0">Releases</a>
+        <a href="https://github.com/repfigit/fylgia">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="wrap">
+    <section class="hero">
+      <div class="eyebrow">127.0.0.1:11435 &middot; Single Rust binary &middot; Linux &amp; macOS</div>
+      <h1>Fylgia</h1>
+      <p class="subtitle">
+        Your AI agent's sovereign companion — one Rust binary between every coding agent and your machine.
+      </p>
+      <p class="wedge">
+        <strong>Stops coding agents from burning $100 in a runaway loop or leaking <code>.env</code> secrets</strong> — 60-second setup, zero infra. Drop-in loopback proxy for Anthropic <code>/v1/messages</code>, OpenAI <code>/v1/chat/completions</code>, and <code>/v1/responses</code>.
+      </p>
+
+      <div class="install-card">
+        <div class="install-top">
+          <div class="source-toggle" role="group" aria-label="Install script source">
+            <button type="button" class="source-btn" id="src-gh" aria-pressed="true">GitHub Raw</button>
+            <button type="button" class="source-btn" id="src-site" aria-pressed="false">/install.sh mirror</button>
+          </div>
+          <span class="install-meta">SHA-256 verified &middot; supports <code>--dry-run</code></span>
+        </div>
+        <div class="install-row">
+          <div class="install-cmd" id="install-cmd-text"><span class="prompt">$</span><span id="install-url-cmd">curl -fsSL https://raw.githubusercontent.com/repfigit/fylgia/main/install.sh | sh</span></div>
+          <button type="button" class="copy-btn" id="copy-btn">Copy</button>
+        </div>
+      </div>
+
+      <div class="hero-links">
+        <a class="btn btn-primary" href="https://github.com/repfigit/fylgia">View on GitHub</a>
+        <a class="btn" href="https://github.com/repfigit/fylgia/releases/tag/v0.1.0">Release v0.1.0</a>
+        <a class="btn" href="/install.sh">Inspect install.sh</a>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="sec-head">
+        <h2>60-Second Quickstart</h2>
+        <p class="sec-sub">No Docker, no Node, no Python daemon required.</p>
+      </div>
+      <div class="steps">
+        <article class="card">
+          <div class="step-num">01 / BOOTSTRAP</div>
+          <code class="step-cmd">fylgia up</code>
+          <p>Hardware-aware local LLM detection (Ollama, LM Studio, <code>llama-server</code>) + cloud provider env scan, generating <code>0600</code> config &amp; proxy token.</p>
+        </article>
+        <article class="card">
+          <div class="step-num">02 / AUTO-WIRE</div>
+          <code class="step-cmd">fylgia wire</code>
+          <p>Surveys installed coding agents and auto-wires up to 26 harnesses + local <code>fylgia mcp-server</code> with automatic <code>.fylgia.bak</code> backups.</p>
+        </article>
+        <article class="card">
+          <div class="step-num">03 / OBSERVE</div>
+          <code class="step-cmd">fylgia report</code>
+          <p>Live spend ledger, tier downshifts, DLP redaction hits, and token savings across local, peer-local, cheap, and frontier models.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="demos">
+      <div class="sec-head">
+        <h2>Interactive Terminal Demos</h2>
+        <p class="sec-sub">Real proxy headers, fail-closed <code>402</code> breakers, and local DLP/BM25 memory.</p>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="Fylgia terminal demos">
+        <button type="button" class="tab-btn" role="tab" id="tab-saar" aria-selected="true" aria-controls="panel-saar">1. SAAR Auto-Routing</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-spend" aria-selected="false" aria-controls="panel-spend">2. 3-Layer Spend Governance</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-dlp" aria-selected="false" aria-controls="panel-dlp">3. Outbound DLP &amp; Local Memory</button>
+      </div>
+
+      <div class="terminal">
+        <div class="term-bar">
+          <span class="dots" aria-hidden="true"><span class="dot"></span><span class="dot"></span><span class="dot"></span></span>
+          <span id="term-title">fylgia proxy &middot; SAAR 5-layer router</span>
+        </div>
+
+        <pre class="term-body t-panel" id="panel-saar" role="tabpanel" aria-labelledby="tab-saar"><span class="c-dim"># 1. Coding agent sends `fylgia/auto` to loopback proxy (127.0.0.1:11435)</span>
+<span class="c-green">$</span> curl -i http://127.0.0.1:11435/v1/chat/completions \
+  -H "Authorization: Bearer $FYLGIA_PROXY_API_KEY" \
+  -H "X-Fylgia-Session-Id: sess-edit-42" \
+  -d '{"model":"fylgia/auto","messages":[{"role":"user","content":"rename foo to bar in src/lib.rs"}]}'
+
+<span class="c-cyan">HTTP/1.1 200 OK</span>
+<span class="c-purple">X-Mycel-Tier:</span> local
+<span class="c-purple">X-Mycel-Model:</span> qwen3:8b
+<span class="c-purple">X-Mycel-Budget-State:</span> healthy
+<span class="c-purple">X-Fylgia-Phase:</span> small_edit
+<span class="c-purple">X-Fylgia-Continuity-Lock:</span> none
+<span class="c-purple">X-Fylgia-Escalated:</span> false
+
+<span class="c-dim"># 2. Verification-driven escalation on failed tool output (exit code != 0 / panic / test failure)</span>
+<span class="c-dim">#    Tier ladder: Local -&gt; PeerLocal -&gt; Cheap -&gt; Frontier (respecting warm-cache hysteresis)</span>
+<span class="c-cyan">HTTP/1.1 200 OK</span>
+<span class="c-purple">X-Mycel-Tier:</span> cheap
+<span class="c-purple">X-Fylgia-Phase:</span> debug
+<span class="c-purple">X-Fylgia-Continuity-Lock:</span> active_tool_loop
+<span class="c-purple">X-Fylgia-Escalated:</span> true</pre>
+
+        <pre class="term-body t-panel" id="panel-spend" role="tabpanel" aria-labelledby="tab-spend" hidden><span class="c-dim"># Agent enters an identical-failure retry storm or hits 5-minute burn velocity limit.</span>
+<span class="c-dim"># Fylgia fails fast with HTTP 402 (never 429, so agents don't exponentially retry):</span>
+<span class="c-amber">HTTP/1.1 402 Payment Required</span>
+{
+  "error": <span class="c-red">"runaway_paused"</span>,
+  "approval_id": <span class="c-cyan">"apr_01j9f8k2"</span>,
+  "client": "claude-code",
+  "reason": "runaway_velocity_usd_5m exceeded ($2.50)",
+  "choices": ["approve_bump", "deny"]
+}
+
+<span class="c-dim"># Resolve from any terminal (pending approvals reserve $0):</span>
+<span class="c-green">$</span> fylgia approve-spend apr_01j9f8k2 bump --usd 5.0
+<span class="c-green">$</span> fylgia approve-spend apr_01j9f8k2 cheap
+<span class="c-green">$</span> fylgia approve-spend apr_01j9f8k2 local
+<span class="c-green">$</span> fylgia approve-spend apr_01j9f8k2 deny</pre>
+
+        <pre class="term-body t-panel" id="panel-dlp" role="tabpanel" aria-labelledby="tab-dlp" hidden><span class="c-dim"># Regex + Shannon entropy DLP scans outbound prompts before any upstream provider sees them:</span>
+<span class="c-green">$</span> curl -i http://127.0.0.1:11435/v1/messages \
+  -d '{"model":"fylgia/frontier","messages":[{"role":"user","content":"STRIPE_SECRET_KEY=sk_live_51N..."}]}'
+
+<span class="c-cyan">HTTP/1.1 200 OK</span>
+<span class="c-purple">X-Mycel-Dlp-Hits:</span> <span class="c-amber">1</span>
+<span class="c-dim"># Upstream received reversible placeholder; raw secret never left loopback.</span>
+
+<span class="c-dim"># Local-first MCP memory (0600 JSONL + Okapi BM25, auto-redacted on write):</span>
+<span class="c-green">$</span> fylgia memory search "bwrap sandbox"
+[global] Use bwrap on Linux (--unshare-net by default)  <span class="c-muted">score=4.82</span>
+
+<span class="c-green">$</span> fylgia mcp-server   <span class="c-dim"># local stdio MCP gateway (`fylgia-mcp`) wired by `fylgia wire`</span></pre>
+      </div>
+    </section>
+
+    <section id="harnesses">
+      <div class="sec-head">
+        <h2>26-Harness Auto-Wiring</h2>
+        <p class="sec-sub">Detected and configured by <code>fylgia wire</code> (proxy + MCP).</p>
+      </div>
+      <div class="harness-grid">
+        <span class="h-chip">Pi <small>proxy+mcp</small></span>
+        <span class="h-chip">Claude Code <small>proxy+mcp</small></span>
+        <span class="h-chip">OpenCode <small>proxy+mcp</small></span>
+        <span class="h-chip">Codex <small>proxy+mcp</small></span>
+        <span class="h-chip">Hermes <small>proxy</small></span>
+        <span class="h-chip">Agy <small>mcp</small></span>
+        <span class="h-chip">Grok <small>mcp</small></span>
+        <span class="h-chip">Cursor Agent <small>mcp</small></span>
+        <span class="h-chip">OMP <small>proxy+mcp</small></span>
+        <span class="h-chip">Kilo <small>proxy+mcp</small></span>
+        <span class="h-chip">Gemini CLI <small>mcp</small></span>
+        <span class="h-chip">Copilot <small>mcp</small></span>
+        <span class="h-chip">Devin <small>mcp</small></span>
+        <span class="h-chip">Droid <small>mcp</small></span>
+        <span class="h-chip">Kimi <small>mcp</small></span>
+        <span class="h-chip">Qwen <small>mcp</small></span>
+        <span class="h-chip">Kiro <small>mcp</small></span>
+        <span class="h-chip">Amp <small>mcp</small></span>
+        <span class="h-chip">Goose <small>proxy</small></span>
+        <span class="h-chip">Cline <small>proxy+mcp</small></span>
+        <span class="h-chip">OpenClaw <small>proxy</small></span>
+        <span class="h-chip">QoderCLI <small>mcp</small></span>
+        <span class="h-chip">MastraCode <small>mcp</small></span>
+        <span class="h-chip">Letta <small>mcp</small></span>
+        <span class="h-chip">Maki <small>mcp</small></span>
+        <span class="h-chip">Muse <small>mcp</small></span>
+      </div>
+    </section>
+
+    <section id="sovereignty">
+      <div class="sec-head">
+        <h2>Personal Data Sovereignty</h2>
+        <p class="sec-sub">Your prompts, keys, and memory belong to your machines.</p>
+      </div>
+      <div class="sov-grid">
+        <div class="card">
+          <ul class="sov-list">
+            <li><strong>Zero mandatory cloud:</strong> runs 100% locally on loopback; telemetry &amp; OTLP are disabled by default.</li>
+            <li><strong><code>0600</code> local files:</strong> config, <code>proxy.token</code>, redacted JSONL audit ledger, and BM25 memory stay owner-only.</li>
+            <li><strong>E2E-encrypted CRDT fleet sync:</strong> device-to-device state sync encrypted with <code>x25519</code> + <code>ChaCha20-Poly1305</code>.</li>
+            <li><strong>Opt-in Nostr mailbox:</strong> <code>enabled = false</code> and <code>relays = []</code> by default — zero network calls or metadata leaks unless configured.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <ul class="sov-list">
+            <li><strong>Revoke any peer:</strong> <code>fylgia mesh revoke &lt;device_id&gt;</code> removes a compromised device from trusted peers.</li>
+            <li><strong>Encrypted sovereign backup:</strong> <code>fylgia export backup.enc</code> packages memory, config, and keys under <code>ChaCha20-Poly1305</code>.</li>
+            <li><strong>Clean cryptographic wipe:</strong> <code>fylgia nuke --confirm</code> (with <code>--dry-run</code> preview) wipes local state cleanly.</li>
+            <li><strong>Cross-OS isolation:</strong> Linux <code>bwrap</code> (fail-closed default), macOS Seatbelt, or opt-in rootless Podman/Docker.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Fylgia &middot; MIT License &middot; Pure Rust</span>
+      <span>
+        <a href="https://github.com/repfigit/fylgia">GitHub</a> &middot;
+        <a href="https://github.com/repfigit/fylgia/releases/tag/v0.1.0">v0.1.0 Release</a> &middot;
+        <a href="/install.sh">install.sh</a>
+      </span>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var ghCmd = "curl -fsSL https://raw.githubusercontent.com/repfigit/fylgia/main/install.sh | sh";
+      var siteCmd = "curl -fsSL " + window.location.origin + "/install.sh | sh";
+      var cmdEl = document.getElementById("install-url-cmd");
+      var srcGh = document.getElementById("src-gh");
+      var srcSite = document.getElementById("src-site");
+      var copyBtn = document.getElementById("copy-btn");
+
+      function setSource(useSite) {
+        srcGh.setAttribute("aria-pressed", useSite ? "false" : "true");
+        srcSite.setAttribute("aria-pressed", useSite ? "true" : "false");
+        cmdEl.textContent = useSite ? siteCmd : ghCmd;
+      }
+
+      srcGh.addEventListener("click", function () { setSource(false); });
+      srcSite.addEventListener("click", function () { setSource(true); });
+
+      copyBtn.addEventListener("click", function () {
+        var text = cmdEl.textContent;
+        function markCopied() {
+          copyBtn.textContent = "Copied!";
+          copyBtn.classList.add("copied");
+          setTimeout(function () {
+            copyBtn.textContent = "Copy";
+            copyBtn.classList.remove("copied");
+          }, 1600);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(markCopied).catch(function () {});
+        } else {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); markCopied(); } catch (e) {}
+          document.body.removeChild(ta);
+        }
+      });
+
+      var tabTitles = {
+        "tab-saar": "fylgia proxy \u00b7 SAAR 5-layer router",
+        "tab-spend": "fylgia proxy \u00b7 3-layer spend governance",
+        "tab-dlp": "fylgia proxy \u00b7 outbound DLP & local BM25 memory"
+      };
+      var tabs = document.querySelectorAll('[role="tab"]');
+      var panels = document.querySelectorAll('[role="tabpanel"]');
+      var termTitle = document.getElementById("term-title");
+
+      tabs.forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          tabs.forEach(function (t) { t.setAttribute("aria-selected", "false"); });
+          panels.forEach(function (p) { p.hidden = true; });
+          tab.setAttribute("aria-selected", "true");
+          var target = document.getElementById(tab.getAttribute("aria-controls"));
+          if (target) target.hidden = false;
+          if (termTitle && tabTitles[tab.id]) termTitle.textContent = tabTitles[tab.id];
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
