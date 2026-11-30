@@ -1375,11 +1375,77 @@ fn extract_usage_for_protocol(protocol: ProxyProtocol, body: &[u8]) -> TokenUsag
     .unwrap_or_default()
 }
 
+#[derive(Debug, Default)]
+struct OpenAiSseFinishTracker {
+    saw_finish_reason: bool,
+    saw_tool_calls: bool,
+    model: String,
+}
+
+impl OpenAiSseFinishTracker {
+    fn observe_data(&mut self, data: &str) {
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+            if self.model.is_empty() {
+                if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
+                    self.model = m.to_string();
+                }
+            }
+            if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
+                for choice in choices {
+                    if choice
+                        .get("finish_reason")
+                        .and_then(|f| f.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        self.saw_finish_reason = true;
+                    }
+                    if choice
+                        .pointer("/delta/tool_calls")
+                        .and_then(|t| t.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        self.saw_tool_calls = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn synthesize_finish_chunk(&self) -> String {
+        let reason = if self.saw_tool_calls {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let model = if self.model.is_empty() {
+            "auto"
+        } else {
+            self.model.as_str()
+        };
+        let chunk = serde_json::json!({
+            "id": "chatcmpl-fylgia-finish",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": reason
+            }]
+        });
+        format!("data: {chunk}\n\n")
+    }
+}
+
 fn tap_sse_chunk_usage(
     protocol: ProxyProtocol,
     chunk: &[u8],
     line_buf: &mut String,
     acc: &mut TokenUsage,
+    finish_tracker: &mut OpenAiSseFinishTracker,
 ) {
     let api = protocol_to_provider_api(protocol);
     line_buf.push_str(&String::from_utf8_lossy(chunk));
@@ -1387,7 +1453,11 @@ fn tap_sse_chunk_usage(
         let line = line_buf[..pos].trim_end_matches('\r').to_string();
         line_buf.drain(..=pos);
         if let Some(data) = line.strip_prefix("data:") {
-            protocol::tap_sse_usage(api, data.trim(), acc);
+            let trimmed = data.trim();
+            protocol::tap_sse_usage(api, trimmed, acc);
+            if protocol == ProxyProtocol::OpenAiChat {
+                finish_tracker.observe_data(trimmed);
+            }
         }
     }
 }
@@ -1779,18 +1849,44 @@ async fn handle_proxy_endpoint(
 
             let mut usage_acc = TokenUsage::default();
             let mut sse_line_buf = String::new();
+            let mut finish_tracker = OpenAiSseFinishTracker::default();
             let mut stream_upstream_err = false;
             let mut stream_write_err: Option<anyhow::Error> = None;
 
             while let Some(item) = byte_stream.next().await {
                 match item {
                     Ok(bytes) if !bytes.is_empty() => {
-                        tap_sse_chunk_usage(protocol, &bytes, &mut sse_line_buf, &mut usage_acc);
-                        let out = if should_rehydrate {
+                        tap_sse_chunk_usage(
+                            protocol,
+                            &bytes,
+                            &mut sse_line_buf,
+                            &mut usage_acc,
+                            &mut finish_tracker,
+                        );
+                        let mut out = if should_rehydrate {
                             rehydrate_sse_chunk(&bytes, &redaction_map)
                         } else {
                             bytes
                         };
+                        // If an OpenAI-compatible upstream (e.g., Venice llama-3.3-70b)
+                        // sends `data: [DONE]` without ever emitting a `finish_reason`,
+                        // synthesize one right before `[DONE]` so strict clients (Pi,
+                        // OpenAI SDKs) don't abort with "Stream ended without finish_reason".
+                        if protocol == ProxyProtocol::OpenAiChat
+                            && !finish_tracker.saw_finish_reason
+                        {
+                            if let Ok(s) = std::str::from_utf8(&out) {
+                                if let Some(done_idx) = s.find("data: [DONE]") {
+                                    let synth = finish_tracker.synthesize_finish_chunk();
+                                    let mut patched = String::with_capacity(s.len() + synth.len());
+                                    patched.push_str(&s[..done_idx]);
+                                    patched.push_str(&synth);
+                                    patched.push_str(&s[done_idx..]);
+                                    finish_tracker.saw_finish_reason = true;
+                                    out = patched.into_bytes();
+                                }
+                            }
+                        }
                         if let Err(err) = stream.write_all(&out).await {
                             stream_write_err = Some(err.into());
                             break;
