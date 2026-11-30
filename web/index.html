@@ -425,6 +425,62 @@
       font-size: 12.5px;
     }
 
+    /* Lore / Etymology */
+    .lore-card {
+      position: relative;
+      overflow: hidden;
+      background:
+        radial-gradient(480px 220px at 92% 10%, rgba(167, 139, 250, 0.10), transparent 65%),
+        radial-gradient(420px 240px at 8% 100%, rgba(248, 113, 113, 0.08), transparent 70%),
+        #090c12;
+      border: 1px solid #262235;
+      border-radius: 12px;
+      padding: 26px 28px;
+      box-shadow: inset 0 1px 0 rgba(167, 139, 250, 0.12);
+    }
+    .lore-head {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      margin-bottom: 14px;
+    }
+    .lore-rune {
+      font-family: var(--mono);
+      font-size: 20px;
+      color: var(--purple);
+      text-shadow: 0 0 14px rgba(167, 139, 250, 0.45);
+    }
+    .lore-word {
+      font-family: var(--mono);
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: 0.02em;
+    }
+    .lore-ipa {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .lore-body {
+      margin: 0 0 14px;
+      font-size: 14.5px;
+      line-height: 1.7;
+      color: var(--muted);
+      max-width: 72ch;
+    }
+    .lore-body strong { color: var(--text); font-weight: 600; }
+    .lore-whisper {
+      margin: 16px 0 0;
+      padding-top: 14px;
+      border-top: 1px dashed #242938;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .lore-whisper span { color: var(--red); }
+
     footer {
       padding: 28px 0 40px;
       color: var(--dim);
@@ -455,6 +511,7 @@
         <a class="hide-sm" href="#quickstart">Quickstart</a>
         <a class="hide-sm" href="#demos">Demos</a>
         <a class="hide-sm" href="#sovereignty">Sovereignty</a>
+        <a class="hide-sm" href="#lore">The Name</a>
         <a href="https://github.com/repfigit/fylgia/releases/tag/v0.1.0">Releases</a>
         <a href="https://github.com/repfigit/fylgia">GitHub</a>
       </nav>
@@ -647,6 +704,32 @@
             <li><strong>Cross-OS isolation:</strong> Linux <code>bwrap</code> (fail-closed default), macOS Seatbelt, or opt-in rootless Podman/Docker.</li>
           </ul>
         </div>
+      </div>
+    </section>
+
+    <section id="lore">
+      <div class="sec-head">
+        <h2>Why &ldquo;Fylgia&rdquo;?</h2>
+        <p class="sec-sub">Something is already walking beside your agents in the dark.</p>
+      </div>
+      <div class="lore-card">
+        <div class="lore-head">
+          <span class="lore-rune" aria-hidden="true">&#5792;</span>
+          <span class="lore-word">fylgja</span>
+          <span class="lore-ipa">/&#712;f&#618;l.&#609;j&#593;/ &middot; Old Norse: &ldquo;the follower,&rdquo; &ldquo;the fetch&rdquo;</span>
+        </div>
+        <p class="lore-body">
+          In Old Norse folklore, every person walks with an unseen double &mdash; a <strong>fylgja</strong>. It slips into rooms moments before you arrive, stands watch at the threshold while you sleep, and carries the memory of where you have been. You almost never see it in daylight.
+        </p>
+        <p class="lore-body">
+          The sagas say a fylgja only reveals itself at the exact moment something is about to go terribly wrong &mdash; a warning in a dream, a shadow blocking the doorway, a cold hand pulling you back from the dark. Once bound to its host, it cannot be bought, rented, or turned against you.
+        </p>
+        <p class="lore-body">
+          That is what sits on <code>127.0.0.1:11435</code> at 3:00&nbsp;a.m. Silent on every healthy turn. Watching every outbound payload before it crosses the wire. Stepping into the doorway with an <code>HTTP 402</code> the instant an unattended loop starts bleeding your wallet, or swallowing a leaked <code>.env</code> secret before it ever leaves your machine.
+        </p>
+        <p class="lore-whisper">
+          <span>&#9670;</span> If you see your fylgia, it means something on the wire was about to cost you.
+        </p>
       </div>
     </section>
 
