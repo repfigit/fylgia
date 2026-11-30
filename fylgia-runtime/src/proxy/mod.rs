@@ -193,9 +193,10 @@ pub struct ProxyRequest {
     pub max_tokens: u32,
     pub stream: bool,
     pub has_tools: bool,
+    pub session_id: Option<String>,
 }
 
-/// Metadata attached to successful proxy responses and `X-Mycel-*` headers.
+/// Metadata attached to successful proxy responses and `X-Mycel-*` / `X-Fylgia-*` headers.
 #[derive(Debug, Clone)]
 pub struct ProxyMetadata {
     pub tier: String,
@@ -204,6 +205,9 @@ pub struct ProxyMetadata {
     pub spend_today_usd: f64,
     pub downshifted: bool,
     pub dlp_hits: usize,
+    pub phase: String,
+    pub continuity_lock: String,
+    pub escalated: bool,
 }
 
 /// Outcome returned by [`crate::ai::AiRouter::execute_proxy_request`].
@@ -1711,6 +1715,14 @@ async fn handle_proxy_endpoint(
         }
     }
 
+    let session_id = req_headers
+        .get("x-fylgia-session-id")
+        .or_else(|| req_headers.get("x-mycel-session-id"))
+        .or_else(|| req_headers.get("x-session-id"))
+        .or_else(|| req_headers.get("session-id"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let proxy_req = ProxyRequest {
         client_name: client.client_id.clone(),
         client_mode: client.mode,
@@ -1727,6 +1739,7 @@ async fn handle_proxy_endpoint(
         max_tokens,
         stream: stream_flag,
         has_tools,
+        session_id,
     };
 
     match ai_router.execute_proxy_request(proxy_req).await {
@@ -1789,6 +1802,7 @@ async fn handle_proxy_endpoint(
             let dlp_hits_header = total_dlp_hits.to_string();
             let spend_header = format!("{:.6}", meta.spend_today_usd);
             let downshifted_header = if meta.downshifted { "true" } else { "false" };
+            let escalated_header = if meta.escalated { "true" } else { "false" };
             let mut headers = vec![
                 ("Content-Type", content_type.as_str()),
                 ("X-Mycel-Tier", meta.tier.as_str()),
@@ -1796,6 +1810,9 @@ async fn handle_proxy_endpoint(
                 ("X-Mycel-Budget-State", meta.budget_state.as_str()),
                 ("X-Mycel-Spend-Today-Usd", spend_header.as_str()),
                 ("X-Mycel-Downshifted", downshifted_header),
+                ("X-Fylgia-Phase", meta.phase.as_str()),
+                ("X-Fylgia-Continuity-Lock", meta.continuity_lock.as_str()),
+                ("X-Fylgia-Escalated", escalated_header),
             ];
             if total_dlp_hits > 0 {
                 headers.push(("X-Mycel-Dlp-Hits", dlp_hits_header.as_str()));
@@ -1818,6 +1835,7 @@ async fn handle_proxy_endpoint(
             let dlp_hits_header = total_dlp_hits.to_string();
             let spend_header = format!("{:.6}", meta.spend_today_usd);
             let downshifted_header = if meta.downshifted { "true" } else { "false" };
+            let escalated_header = if meta.escalated { "true" } else { "false" };
             let mut headers = vec![
                 ("Content-Type", content_type.as_str()),
                 ("Cache-Control", "no-cache"),
@@ -1826,6 +1844,9 @@ async fn handle_proxy_endpoint(
                 ("X-Mycel-Budget-State", meta.budget_state.as_str()),
                 ("X-Mycel-Spend-Today-Usd", spend_header.as_str()),
                 ("X-Mycel-Downshifted", downshifted_header),
+                ("X-Fylgia-Phase", meta.phase.as_str()),
+                ("X-Fylgia-Continuity-Lock", meta.continuity_lock.as_str()),
+                ("X-Fylgia-Escalated", escalated_header),
             ];
             if total_dlp_hits > 0 {
                 headers.push(("X-Mycel-Dlp-Hits", dlp_hits_header.as_str()));
@@ -3183,6 +3204,240 @@ hard_ceiling_daily_usd = 1.5
 
         server.shutdown();
         let _ = server_join.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_saar_proxy_headers_tool_lock_and_escalation_e2e() {
+        async fn spawn_mock_openai_backend(
+            label: &'static str,
+        ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let mut expected_total: Option<usize> = None;
+                        loop {
+                            let Ok(n) = sock.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            if expected_total.is_none() {
+                                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                                    let content_len = hdr_str
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    expected_total = Some(hdr_end + 4 + content_len);
+                                }
+                            }
+                            if let Some(total) = expected_total {
+                                if raw.len() >= total {
+                                    break;
+                                }
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&raw);
+                        let (head, body) = req_str.split_once("\r\n\r\n").unwrap_or(("", ""));
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        if path == "/v1/models" {
+                            let b = r#"{"object":"list","data":[{"id":"local-qwen"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                b.len(),
+                                b
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                        let model = v["model"].as_str().unwrap_or("");
+                        let resp_body = serde_json::json!({
+                            "id": format!("cmpl-{label}"),
+                            "object": "chat.completion",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": format!("{label}:{model}") },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 5 }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, handle)
+        }
+
+        let (local_addr, local_handle) = spawn_mock_openai_backend("local").await;
+        let (peer_addr, peer_handle) = spawn_mock_openai_backend("peer").await;
+        let (cloud_addr, cloud_handle) = spawn_mock_openai_backend("cloud").await;
+
+        let dir = std::env::temp_dir().join(format!("fylgia-saar-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            local_backend: crate::config::LocalBackend::LlamaCpp,
+            llama_cpp_url: format!("http://{local_addr}/v1"),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+            local_model: "local-qwen".to_string(),
+            cloud_provider: "openai".to_string(),
+            cloud_model: "gpt-4o".to_string(),
+            ..MycelConfig::default()
+        };
+        cfg.router.peer_local_url = Some(format!("http://{peer_addr}/v1"));
+        cfg.router.peer_local_model = Some("mesh-32b".to_string());
+        cfg.router.cheap_provider = "openai".to_string();
+        cfg.router.cheap_model = "gpt-4o-mini".to_string();
+        cfg.router.frontier_provider = "openai".to_string();
+        cfg.router.frontier_model = "gpt-4o".to_string();
+        cfg.providers.insert(
+            "openai".to_string(),
+            crate::config::CustomProviderConfig {
+                base_url: Some(format!("http://{cloud_addr}/v1")),
+                api_key: Some("test-openai-key".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let router = crate::ai::AiRouter::new(&cfg).await.unwrap();
+        let proxy_cfg = ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            token: "saar-tok".to_string(),
+            ..ProxyConfig::default()
+        };
+        let server = Arc::new(ProxyServer::bind(proxy_cfg, router.clone()).await.unwrap());
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let server_join = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        // 1. Plan-mode request routes to Frontier and emits X-Fylgia-* headers
+        let plan_body = serde_json::json!({
+            "model": "fylgia/auto",
+            "messages": [
+                {"role": "system", "content": "<plan_mode>Plan carefully</plan_mode>"},
+                {"role": "user", "content": "Propose a plan for splitting proxy.rs"}
+            ]
+        })
+        .to_string();
+        let (s1, h1, b1) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer saar-tok\r\nX-Fylgia-Session-Id: sess-plan-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                plan_body.len(),
+                plan_body
+            ),
+        )
+        .await;
+        assert_eq!(s1, 200, "plan failed: {b1}");
+        let h1_low = h1.to_ascii_lowercase();
+        assert!(h1_low.contains("x-mycel-tier: frontier"), "{h1}");
+        assert!(h1_low.contains("x-fylgia-phase: plan"), "{h1}");
+        assert!(h1_low.contains("x-fylgia-continuity-lock: none"), "{h1}");
+        assert!(h1_low.contains("x-fylgia-escalated: false"), "{h1}");
+
+        // 2. Follow-up tool_result on same session -> ActiveToolLoop hard lock
+        let tool_ok_body = serde_json::json!({
+            "model": "fylgia/auto",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "exit code: 0"}
+            ]
+        })
+        .to_string();
+        let (s2, h2, b2) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer saar-tok\r\nX-Fylgia-Session-Id: sess-plan-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                tool_ok_body.len(),
+                tool_ok_body
+            ),
+        )
+        .await;
+        assert_eq!(s2, 200, "tool loop failed: {b2}");
+        let h2_low = h2.to_ascii_lowercase();
+        assert!(h2_low.contains("x-mycel-tier: frontier"), "{h2}");
+        assert!(
+            h2_low.contains("x-fylgia-continuity-lock: active_tool_loop"),
+            "{h2}"
+        );
+        assert!(h2_low.contains("x-fylgia-escalated: false"), "{h2}");
+
+        // 3. New session starting on Local with failing tool output -> escalates Local -> PeerLocal
+        let tool_fail_body = serde_json::json!({
+            "model": "fylgia/auto",
+            "messages": [
+                {"role": "user", "content": "check build"},
+                {"role": "assistant", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test\"}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": "error[E0308]: mismatched types\nexit code: 1"}
+            ]
+        })
+        .to_string();
+        let (s3, h3, b3) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer saar-tok\r\nX-Fylgia-Session-Id: sess-esc-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                tool_fail_body.len(),
+                tool_fail_body
+            ),
+        )
+        .await;
+        assert_eq!(s3, 200, "escalation failed: {b3}");
+        let h3_low = h3.to_ascii_lowercase();
+        assert!(h3_low.contains("x-mycel-tier: peer_local"), "{h3}");
+        assert!(h3_low.contains("x-fylgia-phase: debug"), "{h3}");
+        assert!(h3_low.contains("x-fylgia-escalated: true"), "{h3}");
+        assert!(b3.contains("peer:mesh-32b"), "{b3}");
+
+        // 4. Local sovereign bandit recorded observations for both Plan/gpt-4o and Debug/mesh-32b
+        assert!(router
+            .saar_router()
+            .bandit_score(crate::ai::saar::CodingPhase::Plan, "gpt-4o")
+            .is_some());
+        assert!(router
+            .saar_router()
+            .bandit_score(crate::ai::saar::CodingPhase::Debug, "mesh-32b")
+            .is_some());
+
+        server.shutdown();
+        let _ = server_join.await;
+        local_handle.abort();
+        peer_handle.abort();
+        cloud_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

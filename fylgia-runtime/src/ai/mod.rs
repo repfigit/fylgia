@@ -20,6 +20,7 @@ use crate::context::Context;
 pub mod providers;
 pub mod queue;
 pub mod router;
+pub mod saar;
 pub mod spend;
 use crate::intent::{ActionType, Intent};
 use crate::mcp::{self, McpManager};
@@ -174,6 +175,7 @@ pub struct AiRouter {
     provider_registry: Arc<providers::ProviderRegistry>,
     active_cloud: Arc<RwLock<Option<(String, String)>>>,
     live_cloud_override: Arc<RwLock<LiveCloudOverride>>,
+    saar_router: saar::SaarRouter,
 }
 
 use std::pin::Pin;
@@ -314,6 +316,7 @@ impl AiRouter {
             provider_registry,
             active_cloud,
             live_cloud_override,
+            saar_router: saar::SaarRouter::default(),
         };
 
         // Preload the model in the background so the first user request
@@ -392,6 +395,7 @@ impl AiRouter {
             provider_registry,
             active_cloud,
             live_cloud_override,
+            saar_router: saar::SaarRouter::default(),
         })
     }
 
@@ -399,6 +403,12 @@ impl AiRouter {
     #[allow(dead_code)]
     pub fn local_gpu_queue(&self) -> &LocalGpuQueue {
         &self.local_gpu_queue
+    }
+
+    /// Access the Session-Aware Adaptive Auto-Router (`SaarRouter`).
+    #[allow(dead_code)]
+    pub fn saar_router(&self) -> &saar::SaarRouter {
+        &self.saar_router
     }
 
     /// Snapshot current local GPU queue stats.
@@ -1826,6 +1836,7 @@ Reply (1-2 sentences max):"#,
         );
         *self.active_cloud.write().await = Some(selection.clone());
         *self.live_cloud_override.write().await = Some((selection.0.clone(), pinned_model));
+        self.saar_router.reset_sessions();
         Ok(selection)
     }
 
@@ -1880,13 +1891,192 @@ Reply (1-2 sentences max):"#,
         result
     }
 
+    fn resolve_cloud_provider_model(
+        &self,
+        protocol: crate::proxy::ProxyProtocol,
+        tier: spend::ModelTier,
+        downshifted: bool,
+        explicit_spec: Option<&str>,
+        active_prov: Option<&str>,
+        live_override: Option<&(String, Option<String>)>,
+    ) -> Option<(String, String)> {
+        use crate::proxy::protocol::ProxyProtocol;
+        use spend::ModelTier;
+
+        let is_claude_model =
+            explicit_spec.is_some_and(|s| s.to_ascii_lowercase().starts_with("claude-"));
+        let explicit_cloud_provider = !self.config.cloud_provider.trim().is_empty()
+            || !self.config.router.frontier_provider.trim().is_empty();
+
+        if !downshifted {
+            if let Some(spec) = explicit_spec {
+                if let Ok(pair) = self.provider_registry.validate_selection(spec, None) {
+                    return Some(pair);
+                } else if protocol == ProxyProtocol::AnthropicMessages
+                    && is_claude_model
+                    && !explicit_cloud_provider
+                    && live_override.is_none()
+                    && self.provider_registry.is_provider_configured("anthropic")
+                {
+                    return Some(("anthropic".to_string(), spec.to_string()));
+                } else if !is_claude_model
+                    || (active_prov == Some("anthropic")
+                        && live_override.is_none()
+                        && self.config.cloud_model.trim().is_empty()
+                        && self.config.router.frontier_model.trim().is_empty())
+                {
+                    if let Some(ap) = active_prov {
+                        if let Ok(pair) = self.provider_registry.validate_selection(ap, Some(spec))
+                        {
+                            return Some(pair);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((live_prov, live_pinned_model)) = live_override {
+            if self.provider_registry.is_provider_configured(live_prov) {
+                if let Some(pinned) = live_pinned_model {
+                    return Some((live_prov.clone(), pinned.clone()));
+                }
+                let is_frontier = tier == ModelTier::Frontier;
+                return self
+                    .provider_registry
+                    .resolve_tier_for(is_frontier, live_prov, "", None);
+            }
+        }
+
+        match tier {
+            ModelTier::Cheap => self.provider_registry.resolve_tier_for(
+                false,
+                &self.config.router.cheap_provider,
+                &self.config.router.cheap_model,
+                active_prov,
+            ),
+            ModelTier::Frontier => {
+                if protocol == ProxyProtocol::AnthropicMessages
+                    && !explicit_cloud_provider
+                    && self.provider_registry.is_provider_configured("anthropic")
+                    && self.config.router.frontier_model.trim().is_empty()
+                {
+                    self.provider_registry
+                        .resolve_tier_for(true, "anthropic", "", None)
+                } else {
+                    self.provider_registry.resolve_tier_for(
+                        true,
+                        &self.config.router.frontier_provider,
+                        &self.config.router.frontier_model,
+                        active_prov,
+                    )
+                }
+            }
+            ModelTier::Local | ModelTier::PeerLocal => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_saar_proxy_outcome(
+        &self,
+        client_name: &str,
+        protocol: crate::proxy::ProxyProtocol,
+        decision: &saar::SaarDecision,
+        tier: spend::ModelTier,
+        provider: &str,
+        model: &str,
+        est_input_tokens: usize,
+        outcome: &crate::proxy::ProxyExecutionOutcome,
+    ) {
+        use crate::proxy::protocol::{
+            extract_anthropic_usage, extract_openai_chat_usage, extract_openai_responses_usage,
+            ProxyProtocol,
+        };
+        use crate::proxy::ProxyExecutionOutcome;
+
+        match outcome {
+            ProxyExecutionOutcome::Complete {
+                status_code, body, ..
+            } => {
+                let errored = *status_code >= 400;
+                let (response_id, cost_usd) = if !errored {
+                    let json = serde_json::from_slice::<serde_json::Value>(body).ok();
+                    let rid = if protocol == ProxyProtocol::OpenAiResponses {
+                        json.as_ref()
+                            .and_then(|v| v.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let cost =
+                        if matches!(tier, spend::ModelTier::Local | spend::ModelTier::PeerLocal) {
+                            0.0
+                        } else {
+                            let usage = json
+                                .as_ref()
+                                .and_then(|v| match protocol {
+                                    ProxyProtocol::OpenAiChat => extract_openai_chat_usage(v),
+                                    ProxyProtocol::OpenAiResponses => {
+                                        extract_openai_responses_usage(v)
+                                    }
+                                    ProxyProtocol::AnthropicMessages => extract_anthropic_usage(v),
+                                })
+                                .unwrap_or_default();
+                            spend::pricing_for(model).cost_usd_usage(usage)
+                        };
+                    (rid, cost)
+                } else {
+                    (None, 0.0)
+                };
+                self.saar_router.record_outcome(
+                    client_name,
+                    decision,
+                    tier,
+                    provider,
+                    model,
+                    est_input_tokens,
+                    response_id.as_deref(),
+                    errored,
+                    cost_usd,
+                );
+            }
+            ProxyExecutionOutcome::Stream { .. } => {
+                self.saar_router.record_outcome(
+                    client_name,
+                    decision,
+                    tier,
+                    provider,
+                    model,
+                    est_input_tokens,
+                    None,
+                    false,
+                    0.0,
+                );
+            }
+            ProxyExecutionOutcome::ServiceError { .. } => {
+                self.saar_router.record_outcome(
+                    client_name,
+                    decision,
+                    tier,
+                    provider,
+                    model,
+                    est_input_tokens,
+                    None,
+                    true,
+                    0.0,
+                );
+            }
+            ProxyExecutionOutcome::PaymentRequired { .. } => {}
+        }
+    }
+
     /// Execute a request arriving via the authenticated loopback multi-protocol proxy.
     pub async fn execute_proxy_request(
         &self,
         mut req: crate::proxy::ProxyRequest,
     ) -> crate::proxy::ProxyExecutionOutcome {
         use crate::policy::dlp::{DlpAction, DlpScanner};
-        use crate::proxy::protocol::{extract_routing_text, ProxyProtocol};
+        use crate::proxy::protocol::extract_routing_text;
         use crate::proxy::{ClientMode, ProxyExecutionOutcome};
         use spend::ModelTier;
 
@@ -1946,24 +2136,67 @@ Reply (1-2 sentences max):"#,
                 }
             }
         };
+        let has_explicit_pin = requested_tier.is_some() || explicit_spec.is_some();
 
         let has_cloud = self.has_cloud_api().await;
-        let mut selection = AutoRouter::with_dlp(
+        let active_prov = self.active_cloud_selection().await.map(|(p, _)| p);
+        let live_override = self.live_cloud_override.read().await.clone();
+
+        let auto_router = AutoRouter::with_dlp(
             self.config.router.clone(),
-            dlp_cfg,
+            dlp_cfg.clone(),
             self.is_local_available(),
             has_cloud,
-        )
-        .select_tier(
+        );
+        let est_prompt = (req.estimated_prompt_tokens.max(1)) as u64;
+        let max_comp = spend::cap_preflight_output_tokens(req.max_tokens.max(1) as u64);
+
+        let saar_decision = self.saar_router.decide(
+            &auto_router,
+            &req.client_name,
+            req.protocol,
+            &req.raw_payload,
+            req.session_id.as_deref(),
             &req.routing_query,
             &req.routing_context,
             requested_tier,
+            has_explicit_pin,
             pacing,
             req.has_tools,
+            est_prompt as usize,
+            max_comp as usize,
+            self.has_peer_local(),
+            has_cloud,
+            dlp_cfg.action,
+            |cand_tier| match cand_tier {
+                ModelTier::Local => Some(self.config.local_model.clone()),
+                ModelTier::PeerLocal => {
+                    Some(self.config.router.effective_peer_local_model().to_string())
+                }
+                ModelTier::Cheap | ModelTier::Frontier => self
+                    .resolve_cloud_provider_model(
+                        req.protocol,
+                        cand_tier,
+                        false,
+                        explicit_spec,
+                        active_prov.as_deref(),
+                        live_override.as_ref(),
+                    )
+                    .map(|(_, m)| m),
+            },
         );
 
+        let mut selected_tier = saar_decision.tier;
+        let mut downshifted = saar_decision.downshifted;
+        let mut locked_provider_model = saar_decision.pinned_provider_model.clone();
+        let saar_tags = SaarOutcomeTags {
+            phase: saar_decision.phase.as_str(),
+            continuity_lock: saar_decision.lock_reason.as_str(),
+            escalated: saar_decision.escalated,
+        };
+
         // 1. Privacy FIRST: refuse if sensitive and local is unavailable (or Block) — ZERO outbound HTTP!
-        if selection.sensitive_blocked {
+        if saar_decision.sensitive_blocked {
             return ProxyExecutionOutcome::ServiceError {
                 status_code: 403,
                 message: "Privacy policy refused: sensitive prompt cannot be sent to cloud and local LLM is unavailable".to_string(),
@@ -1979,26 +2212,29 @@ Reply (1-2 sentences max):"#,
                         || (tier == ModelTier::PeerLocal && t.eq_ignore_ascii_case("peer-local"))
                 })
             };
-            if !tier_allowed(selection.tier) {
+            if !tier_allowed(selected_tier) {
                 if requested_tier.is_some() || direct_dlp_hits > 0 {
                     return ProxyExecutionOutcome::ServiceError {
                         status_code: 403,
                         message: format!(
                             "Client '{}' is not permitted to use tier '{}'",
                             req.client_name,
-                            selection.tier.as_str()
+                            selected_tier.as_str()
                         ),
                     };
                 }
                 if self.has_peer_local() && tier_allowed(ModelTier::PeerLocal) {
-                    selection.tier = ModelTier::PeerLocal;
-                    selection.downshifted = true;
+                    selected_tier = ModelTier::PeerLocal;
+                    downshifted = true;
+                    locked_provider_model = None;
                 } else if has_cloud && tier_allowed(ModelTier::Cheap) {
-                    selection.tier = ModelTier::Cheap;
-                    selection.downshifted = true;
+                    selected_tier = ModelTier::Cheap;
+                    downshifted = true;
+                    locked_provider_model = None;
                 } else if self.is_local_available() && tier_allowed(ModelTier::Local) {
-                    selection.tier = ModelTier::Local;
-                    selection.downshifted = true;
+                    selected_tier = ModelTier::Local;
+                    downshifted = true;
+                    locked_provider_model = None;
                 } else {
                     return ProxyExecutionOutcome::ServiceError {
                         status_code: 403,
@@ -2011,118 +2247,83 @@ Reply (1-2 sentences max):"#,
             }
         }
 
-        let est_prompt = (req.estimated_prompt_tokens.max(1)) as u64;
-
         // 2. Local tier
-        if selection.tier == ModelTier::Local {
-            return self
+        if selected_tier == ModelTier::Local {
+            let client_name = req.client_name.clone();
+            let protocol = req.protocol;
+            let local_model = self.config.local_model.clone();
+            let outcome = self
                 .execute_local_proxy_request(
                     req,
-                    selection.downshifted,
+                    downshifted,
                     direct_dlp_hits,
                     est_prompt,
                     &limits,
+                    saar_tags,
                 )
                 .await;
+            self.record_saar_proxy_outcome(
+                &client_name,
+                protocol,
+                &saar_decision,
+                ModelTier::Local,
+                "local",
+                &local_model,
+                est_prompt as usize,
+                &outcome,
+            );
+            return outcome;
         }
 
         // 2b. PeerLocal tier (mesh-llm / trusted Tailscale/WG GPU host)
-        if selection.tier == ModelTier::PeerLocal {
-            return self
+        if selected_tier == ModelTier::PeerLocal {
+            let client_name = req.client_name.clone();
+            let protocol = req.protocol;
+            let peer_model = self.config.router.effective_peer_local_model().to_string();
+            let outcome = self
                 .execute_peer_local_proxy_request(
                     req,
-                    selection.downshifted,
+                    downshifted,
                     direct_dlp_hits,
                     est_prompt,
                     &limits,
+                    saar_tags,
                 )
                 .await;
+            self.record_saar_proxy_outcome(
+                &client_name,
+                protocol,
+                &saar_decision,
+                ModelTier::PeerLocal,
+                "peer_local",
+                &peer_model,
+                est_prompt as usize,
+                &outcome,
+            );
+            return outcome;
         }
 
-        // 3. Paid tiers (Cheap / Frontier): resolve provider + model
-        let is_claude_model =
-            explicit_spec.is_some_and(|s| s.to_ascii_lowercase().starts_with("claude-"));
-        let explicit_cloud_provider = !self.config.cloud_provider.trim().is_empty()
-            || !self.config.router.frontier_provider.trim().is_empty();
-        let active_prov = self.active_cloud_selection().await.map(|(p, _)| p);
-        let live_override = self.live_cloud_override.read().await.clone();
-
-        let resolved = if !selection.downshifted {
-            if let Some(spec) = explicit_spec {
-                if let Ok(pair) = self.provider_registry.validate_selection(spec, None) {
-                    Some(pair)
-                } else if req.protocol == ProxyProtocol::AnthropicMessages
-                    && is_claude_model
-                    && !explicit_cloud_provider
-                    && live_override.is_none()
-                    && self.provider_registry.is_provider_configured("anthropic")
-                {
-                    Some(("anthropic".to_string(), spec.to_string()))
-                } else if !is_claude_model
-                    || (active_prov.as_deref() == Some("anthropic")
-                        && live_override.is_none()
-                        && self.config.cloud_model.trim().is_empty()
-                        && self.config.router.frontier_model.trim().is_empty())
-                {
-                    if let Some(ref ap) = active_prov {
-                        self.provider_registry
-                            .validate_selection(ap, Some(spec))
-                            .ok()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-        .or_else(|| {
-            if let Some((ref live_prov, ref live_pinned_model)) = live_override {
-                if self.provider_registry.is_provider_configured(live_prov) {
-                    if let Some(pinned) = live_pinned_model {
-                        return Some((live_prov.clone(), pinned.clone()));
-                    }
-                    let is_frontier = selection.tier == ModelTier::Frontier;
-                    return self.provider_registry.resolve_tier_for(
-                        is_frontier,
-                        live_prov,
-                        "",
-                        None,
-                    );
-                }
-            }
-
-            match selection.tier {
-                ModelTier::Cheap => self.provider_registry.resolve_tier_for(
-                    false,
-                    &self.config.router.cheap_provider,
-                    &self.config.router.cheap_model,
+        // 3. Paid tiers (Cheap / Frontier): honor locked session provider/model when valid,
+        //    otherwise resolve configured provider + model.
+        let resolved = locked_provider_model
+            .filter(|(lp, lm)| {
+                !lp.is_empty()
+                    && !lm.is_empty()
+                    && self.provider_registry.is_provider_configured(lp)
+                    && live_override
+                        .as_ref()
+                        .is_none_or(|(over_p, _)| over_p == lp)
+            })
+            .or_else(|| {
+                self.resolve_cloud_provider_model(
+                    req.protocol,
+                    selected_tier,
+                    downshifted,
+                    explicit_spec,
                     active_prov.as_deref(),
-                ),
-                ModelTier::Frontier => {
-                    if req.protocol == ProxyProtocol::AnthropicMessages
-                        && !explicit_cloud_provider
-                        && self.provider_registry.is_provider_configured("anthropic")
-                        && self.config.router.frontier_model.trim().is_empty()
-                    {
-                        self.provider_registry
-                            .resolve_tier_for(true, "anthropic", "", None)
-                    } else {
-                        self.provider_registry.resolve_tier_for(
-                            true,
-                            &self.config.router.frontier_provider,
-                            &self.config.router.frontier_model,
-                            active_prov.as_deref(),
-                        )
-                    }
-                }
-                ModelTier::Local | ModelTier::PeerLocal => None,
-            }
-        });
+                    live_override.as_ref(),
+                )
+            });
 
         let Some((provider_id, model)) = resolved else {
             return ProxyExecutionOutcome::ServiceError {
@@ -2138,7 +2339,7 @@ Reply (1-2 sentences max):"#,
                 .provider_registry
                 .fallback_cloud_providers(&candidates[0].0, 2)
             {
-                let fb_model = match selection.tier {
+                let fb_model = match selected_tier {
                     ModelTier::Cheap => self.provider_registry.cheap_model(&fb_prov),
                     ModelTier::Frontier => self.provider_registry.default_frontier_model(&fb_prov),
                     ModelTier::Local | ModelTier::PeerLocal => None,
@@ -2149,14 +2350,13 @@ Reply (1-2 sentences max):"#,
             }
         }
 
-        let max_comp = spend::cap_preflight_output_tokens(req.max_tokens.max(1) as u64);
         let mut last_failure: Option<ProxyExecutionOutcome> = None;
 
         for (idx, (cand_provider, cand_model)) in candidates.iter().enumerate() {
             // 4. Atomic pre-flight spend reservation BEFORE any upstream connect
             let reservation = match self.spend_tracker.reserve_spend(
                 cand_model,
-                selection.tier,
+                selected_tier,
                 est_prompt,
                 max_comp,
                 &limits,
@@ -2169,7 +2369,7 @@ Reply (1-2 sentences max):"#,
                         }
                     }
                     return self
-                        .handle_spend_block(&req.client_name, selection.tier, block)
+                        .handle_spend_block(&req.client_name, selected_tier, block)
                         .await;
                 }
             };
@@ -2179,16 +2379,39 @@ Reply (1-2 sentences max):"#,
                     &req,
                     cand_provider,
                     cand_model,
-                    selection.tier,
-                    selection.downshifted,
+                    selected_tier,
+                    downshifted,
                     direct_dlp_hits,
                     reservation,
                     limits.clone(),
+                    saar_tags,
                 )
                 .await
             {
-                Ok(outcome) => return outcome,
+                Ok(outcome) => {
+                    self.record_saar_proxy_outcome(
+                        &req.client_name,
+                        req.protocol,
+                        &saar_decision,
+                        selected_tier,
+                        cand_provider,
+                        cand_model,
+                        est_prompt as usize,
+                        &outcome,
+                    );
+                    return outcome;
+                }
                 Err(failure) => {
+                    self.record_saar_proxy_outcome(
+                        &req.client_name,
+                        req.protocol,
+                        &saar_decision,
+                        selected_tier,
+                        cand_provider,
+                        cand_model,
+                        est_prompt as usize,
+                        &failure.outcome,
+                    );
                     let can_retry =
                         failure.failover_eligible && allow_failover && idx + 1 < candidates.len();
                     if can_retry {
@@ -2299,7 +2522,9 @@ Reply (1-2 sentences max):"#,
         direct_dlp_hits: usize,
         reservation: spend::SpendReservation,
         limits: spend::SpendLimits,
-    ) -> std::result::Result<crate::proxy::ProxyExecutionOutcome, CloudProxyAttemptFailure> {
+        saar_tags: SaarOutcomeTags,
+    ) -> std::result::Result<crate::proxy::ProxyExecutionOutcome, Box<CloudProxyAttemptFailure>>
+    {
         use crate::proxy::protocol::{
             anthropic_to_openai_chat_request, anthropic_to_openai_chat_response,
             extract_anthropic_usage, extract_openai_chat_usage, extract_openai_responses_usage,
@@ -2346,6 +2571,7 @@ Reply (1-2 sentences max):"#,
                     &prompt,
                     reservation,
                     limits,
+                    saar_tags,
                 )
                 .await;
         }
@@ -2365,13 +2591,13 @@ Reply (1-2 sentences max):"#,
                 Ok(b) => b,
                 Err(e) => {
                     reservation.cancel();
-                    return Err(CloudProxyAttemptFailure {
+                    return Err(Box::new(CloudProxyAttemptFailure {
                         failover_eligible: false,
                         outcome: ProxyExecutionOutcome::ServiceError {
                             status_code: 400,
                             message: e.to_string(),
                         },
-                    });
+                    }));
                 }
             }
         } else {
@@ -2409,6 +2635,7 @@ Reply (1-2 sentences max):"#,
                             &prompt,
                             reservation,
                             limits,
+                            saar_tags,
                         )
                         .await;
                 }
@@ -2418,13 +2645,13 @@ Reply (1-2 sentences max):"#,
                 Ok(b) => b,
                 Err(e) => {
                     reservation.cancel();
-                    return Err(CloudProxyAttemptFailure {
+                    return Err(Box::new(CloudProxyAttemptFailure {
                         failover_eligible: false,
                         outcome: ProxyExecutionOutcome::ServiceError {
                             status_code: 500,
                             message: e.to_string(),
                         },
-                    });
+                    }));
                 }
             }
         };
@@ -2445,13 +2672,13 @@ Reply (1-2 sentences max):"#,
             Err(e) => {
                 self.spend_tracker.record_upstream_failure();
                 reservation.cancel();
-                return Err(CloudProxyAttemptFailure {
+                return Err(Box::new(CloudProxyAttemptFailure {
                     failover_eligible: false,
                     outcome: ProxyExecutionOutcome::ServiceError {
                         status_code: 502,
                         message: e.to_string(),
                     },
-                });
+                }));
             }
         };
 
@@ -2479,6 +2706,9 @@ Reply (1-2 sentences max):"#,
                 spend_today_usd: report.spent_today_usd,
                 downshifted,
                 dlp_hits: direct_dlp_hits,
+                phase: saar_tags.phase.to_string(),
+                continuity_lock: saar_tags.continuity_lock.to_string(),
+                escalated: saar_tags.escalated,
             };
             let outcome = if err_bytes.is_empty() {
                 ProxyExecutionOutcome::ServiceError {
@@ -2500,10 +2730,10 @@ Reply (1-2 sentences max):"#,
                     body: err_bytes,
                 }
             };
-            return Err(CloudProxyAttemptFailure {
+            return Err(Box::new(CloudProxyAttemptFailure {
                 failover_eligible,
                 outcome,
-            });
+            }));
         }
 
         if req.stream {
@@ -2516,6 +2746,9 @@ Reply (1-2 sentences max):"#,
                 spend_today_usd: report.spent_today_usd,
                 downshifted,
                 dlp_hits: direct_dlp_hits,
+                phase: saar_tags.phase.to_string(),
+                continuity_lock: saar_tags.continuity_lock.to_string(),
+                escalated: saar_tags.escalated,
             };
             let mode = if is_passthrough {
                 ProxySseMode::Passthrough(upstream_api)
@@ -2566,13 +2799,13 @@ Reply (1-2 sentences max):"#,
             Err(e) => {
                 self.spend_tracker.record_upstream_failure();
                 reservation.cancel();
-                return Err(CloudProxyAttemptFailure {
+                return Err(Box::new(CloudProxyAttemptFailure {
                     failover_eligible: false,
                     outcome: ProxyExecutionOutcome::ServiceError {
                         status_code: 502,
                         message: format!("Failed reading upstream response: {e}"),
                     },
-                });
+                }));
             }
         };
 
@@ -2596,6 +2829,9 @@ Reply (1-2 sentences max):"#,
             spend_today_usd: report.spent_today_usd,
             downshifted,
             dlp_hits: direct_dlp_hits,
+            phase: saar_tags.phase.to_string(),
+            continuity_lock: saar_tags.continuity_lock.to_string(),
+            escalated: saar_tags.escalated,
         };
 
         let out_bytes = if is_passthrough {
@@ -2635,6 +2871,7 @@ Reply (1-2 sentences max):"#,
         dlp_hits: usize,
         est_prompt: u64,
         limits: &spend::SpendLimits,
+        saar_tags: SaarOutcomeTags,
     ) -> crate::proxy::ProxyExecutionOutcome {
         use crate::proxy::ClientMode;
 
@@ -2674,6 +2911,7 @@ Reply (1-2 sentences max):"#,
             est_prompt,
             limits,
             Some(permit),
+            saar_tags,
         )
         .await
     }
@@ -2685,6 +2923,7 @@ Reply (1-2 sentences max):"#,
         dlp_hits: usize,
         est_prompt: u64,
         limits: &spend::SpendLimits,
+        saar_tags: SaarOutcomeTags,
     ) -> crate::proxy::ProxyExecutionOutcome {
         let Some(base_url) = self.config.router.effective_peer_local_url() else {
             return crate::proxy::ProxyExecutionOutcome::ServiceError {
@@ -2707,6 +2946,7 @@ Reply (1-2 sentences max):"#,
             est_prompt,
             limits,
             None,
+            saar_tags,
         )
         .await
     }
@@ -2724,6 +2964,7 @@ Reply (1-2 sentences max):"#,
         est_prompt: u64,
         limits: &spend::SpendLimits,
         permit: Option<LocalGpuPermit>,
+        saar_tags: SaarOutcomeTags,
     ) -> crate::proxy::ProxyExecutionOutcome {
         use crate::proxy::protocol::{
             anthropic_to_openai_chat_request, extract_openai_chat_usage,
@@ -2742,6 +2983,9 @@ Reply (1-2 sentences max):"#,
             spend_today_usd: report.spent_today_usd,
             downshifted,
             dlp_hits,
+            phase: saar_tags.phase.to_string(),
+            continuity_lock: saar_tags.continuity_lock.to_string(),
+            escalated: saar_tags.escalated,
         };
 
         let body_bytes = match req.protocol {
@@ -2882,7 +3126,9 @@ Reply (1-2 sentences max):"#,
         prompt: &str,
         reservation: spend::SpendReservation,
         limits: spend::SpendLimits,
-    ) -> std::result::Result<crate::proxy::ProxyExecutionOutcome, CloudProxyAttemptFailure> {
+        saar_tags: SaarOutcomeTags,
+    ) -> std::result::Result<crate::proxy::ProxyExecutionOutcome, Box<CloudProxyAttemptFailure>>
+    {
         use crate::proxy::protocol::text_to_protocol_response;
         use crate::proxy::{ProxyExecutionOutcome, ProxyMetadata};
 
@@ -2902,6 +3148,9 @@ Reply (1-2 sentences max):"#,
                         spend_today_usd: report.spent_today_usd,
                         downshifted,
                         dlp_hits,
+                        phase: saar_tags.phase.to_string(),
+                        continuity_lock: saar_tags.continuity_lock.to_string(),
+                        escalated: saar_tags.escalated,
                     };
                     Ok(ProxyExecutionOutcome::Stream {
                         meta,
@@ -2938,6 +3187,9 @@ Reply (1-2 sentences max):"#,
                         spend_today_usd: report.spent_today_usd,
                         downshifted,
                         dlp_hits,
+                        phase: saar_tags.phase.to_string(),
+                        continuity_lock: saar_tags.continuity_lock.to_string(),
+                        escalated: saar_tags.escalated,
                     };
                     let body = serde_json::to_vec(&text_to_protocol_response(
                         protocol,
@@ -2967,7 +3219,7 @@ Reply (1-2 sentences max):"#,
         &self,
         err: anyhow::Error,
         reservation: spend::SpendReservation,
-    ) -> CloudProxyAttemptFailure {
+    ) -> Box<CloudProxyAttemptFailure> {
         use crate::proxy::ProxyExecutionOutcome;
 
         reservation.cancel();
@@ -2976,7 +3228,7 @@ Reply (1-2 sentences max):"#,
             if http_err.status.is_server_error() || code == 429 {
                 self.spend_tracker.record_upstream_failure();
             }
-            return CloudProxyAttemptFailure {
+            return Box::new(CloudProxyAttemptFailure {
                 failover_eligible: is_failover_status(code),
                 outcome: ProxyExecutionOutcome::ServiceError {
                     status_code: if http_err.status.is_server_error() {
@@ -2986,16 +3238,16 @@ Reply (1-2 sentences max):"#,
                     },
                     message: http_err.to_string(),
                 },
-            };
+            });
         }
         self.spend_tracker.record_upstream_failure();
-        CloudProxyAttemptFailure {
+        Box::new(CloudProxyAttemptFailure {
             failover_eligible: false,
             outcome: ProxyExecutionOutcome::ServiceError {
                 status_code: 502,
                 message: err.to_string(),
             },
-        }
+        })
     }
 
     /// Process with tools using a specific provider
@@ -3105,6 +3357,13 @@ Provide a concise final response based on these tool results."#,
     async fn has_cloud_api(&self) -> bool {
         self.active_cloud.read().await.is_some()
     }
+}
+
+#[derive(Clone, Copy)]
+struct SaarOutcomeTags {
+    phase: &'static str,
+    continuity_lock: &'static str,
+    escalated: bool,
 }
 
 struct CloudProxyAttemptFailure {

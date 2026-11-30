@@ -168,12 +168,16 @@ impl AutoRouter {
         Self::new(config, local_available, cloud_available)
     }
 
-    fn has_dlp_hits(&self, query: &str, context: &str) -> bool {
+    pub fn has_dlp_hits(&self, query: &str, context: &str) -> bool {
         if !self.config.dlp.enabled {
             return false;
         }
         let scanner = DlpScanner::new(self.config.dlp.clone());
         !scanner.scan_str(query).hits.is_empty() || !scanner.scan_str(context).hits.is_empty()
+    }
+
+    pub fn prefer_fast(&self) -> bool {
+        self.config.prefer_fast
     }
 
     fn has_peer_local(&self) -> bool {
