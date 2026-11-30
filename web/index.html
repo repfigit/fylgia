@@ -481,6 +481,73 @@
     }
     .lore-whisper span { color: var(--red); }
 
+    .pricing-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .price-card {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .price-card.featured {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(125, 211, 252, 0.25);
+    }
+    .price-tier {
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .price-amount {
+      font-family: var(--mono);
+      font-size: 28px;
+      font-weight: 700;
+      color: var(--fg);
+      line-height: 1.15;
+    }
+    .price-amount small {
+      font-size: 13px;
+      font-weight: 400;
+      color: var(--muted);
+    }
+    .price-desc {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+    .price-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 13.5px;
+      color: var(--muted);
+      flex: 1;
+    }
+    .price-list li::before {
+      content: "✓ ";
+      color: var(--green);
+      font-family: var(--mono);
+    }
+    .price-cta {
+      margin-top: 8px;
+      text-align: center;
+      width: 100%;
+    }
+
     footer {
       padding: 28px 0 40px;
       color: var(--dim);
@@ -493,7 +560,7 @@
     footer a { color: var(--muted); }
 
     @media (max-width: 780px) {
-      .steps, .sov-grid { grid-template-columns: 1fr; }
+      .steps, .sov-grid, .pricing-grid { grid-template-columns: 1fr; }
       .hero { padding: 40px 0 32px; }
       .nav-links .hide-sm { display: none; }
     }
@@ -511,6 +578,7 @@
         <a class="hide-sm" href="#quickstart">Quickstart</a>
         <a class="hide-sm" href="#demos">Demos</a>
         <a class="hide-sm" href="#sovereignty">Sovereignty</a>
+        <a class="hide-sm" href="#pricing">Enterprise</a>
         <a class="hide-sm" href="#lore">The Name</a>
         <a href="https://github.com/repfigit/fylgia/releases/tag/v0.1.0">Releases</a>
         <a href="https://github.com/repfigit/fylgia">GitHub</a>
@@ -545,6 +613,7 @@
 
       <div class="hero-links">
         <a class="btn btn-primary" href="https://github.com/repfigit/fylgia">View on GitHub</a>
+        <a class="btn" href="#pricing">Teams &amp; Enterprise</a>
         <a class="btn" href="https://github.com/repfigit/fylgia/releases/tag/v0.1.0">Release v0.1.0</a>
         <a class="btn" href="/install.sh">Inspect install.sh</a>
       </div>
@@ -704,6 +773,56 @@
             <li><strong>Cross-OS isolation:</strong> Linux <code>bwrap</code> (fail-closed default), macOS Seatbelt, or opt-in rootless Podman/Docker.</li>
           </ul>
         </div>
+      </div>
+    </section>
+
+    <section id="pricing">
+      <div class="sec-head">
+        <h2>Open Source for Developers. Governed for Teams.</h2>
+        <p class="sec-sub">Run the solo sidecar free forever under MIT. Upgrade when security and FinOps need central control.</p>
+      </div>
+      <div class="pricing-grid">
+        <article class="price-card">
+          <div class="price-tier"><span>Open Source</span><span>MIT</span></div>
+          <div class="price-amount">$0 <small>forever</small></div>
+          <p class="price-desc">Everything an individual developer needs on Linux and macOS.</p>
+          <ul class="price-list">
+            <li>Single-binary Rust loopback proxy (Anthropic + OpenAI)</li>
+            <li>5-layer SAAR auto-router &amp; automatic failover</li>
+            <li>3-layer spend ceilings &amp; HTTP 402 runaway breakers</li>
+            <li>Outbound regex + Shannon entropy DLP redaction</li>
+            <li>26-harness auto-wiring, local BM25 MCP memory &amp; CRDT sync</li>
+          </ul>
+          <a class="btn price-cta" href="#quickstart">Install free</a>
+        </article>
+
+        <article class="price-card featured">
+          <div class="price-tier"><span>Team</span><span>DESIGN PARTNER</span></div>
+          <div class="price-amount">$39 <small>/ dev / mo</small></div>
+          <p class="price-desc">Stop secret leaks and runaway AI spend across your entire engineering org.</p>
+          <ul class="price-list">
+            <li>Everything in Open Source</li>
+            <li>Signed MDM / GitOps policy bundles (enforce non-bypassable floors)</li>
+            <li>Org-wide daily &amp; monthly spend rollups per team &amp; repo</li>
+            <li>Shared DLP detector packs &amp; approved model allowlists</li>
+            <li>Direct founder onboarding &amp; priority support</li>
+          </ul>
+          <a class="btn btn-primary price-cta" href="mailto:enterprise@fylgia.dev?subject=Fylgia%20Team%20Pilot">Start a 30-day Team pilot</a>
+        </article>
+
+        <article class="price-card">
+          <div class="price-tier"><span>Enterprise</span><span>ANNUAL</span></div>
+          <div class="price-amount">Custom <small>from $30k/yr</small></div>
+          <p class="price-desc">Zero raw provider keys on developer laptops. Built for CISOs and regulated teams.</p>
+          <ul class="price-list">
+            <li>Everything in Team</li>
+            <li>Central VPC Fylgia Gateway with enterprise API key brokering</li>
+            <li>OIDC / SSO / mTLS developer authentication</li>
+            <li>Non-blocking redacted SIEM &amp; OpenTelemetry audit shipping</li>
+            <li>Custom DLP policies, procurement security review &amp; SLA</li>
+          </ul>
+          <a class="btn price-cta" href="mailto:enterprise@fylgia.dev?subject=Fylgia%20Enterprise%20Security%20Pilot">Book a security pilot</a>
+        </article>
       </div>
     </section>
 
