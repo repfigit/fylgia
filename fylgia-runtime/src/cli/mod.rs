@@ -429,7 +429,7 @@ pub enum CollectiveCommand {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Harness {
-    #[value(name = "claude-code")]
+    #[value(name = "claude-code", alias = "claude")]
     ClaudeCode,
     Codex,
     Opencode,
@@ -438,10 +438,29 @@ pub enum Harness {
     Openclaw,
     Cline,
     Goose,
+    #[value(name = "agy", alias = "antigravity-cli")]
     Agy,
     Grok,
-    #[value(name = "cursor-agent")]
+    #[value(name = "cursor-agent", alias = "cursor")]
     CursorAgent,
+    Omp,
+    Gemini,
+    Copilot,
+    Devin,
+    Droid,
+    Kimi,
+    Kilo,
+    #[value(name = "qodercli")]
+    Qodercli,
+    Qwen,
+    #[value(name = "mastracode")]
+    Mastracode,
+    Letta,
+    #[value(name = "kiro", alias = "kiro-cli")]
+    Kiro,
+    Amp,
+    Maki,
+    Muse,
 }
 
 impl Harness {
@@ -458,6 +477,21 @@ impl Harness {
             Harness::Agy => "agy",
             Harness::Grok => "grok",
             Harness::CursorAgent => "cursor-agent",
+            Harness::Omp => "omp",
+            Harness::Gemini => "gemini",
+            Harness::Copilot => "copilot",
+            Harness::Devin => "devin",
+            Harness::Droid => "droid",
+            Harness::Kimi => "kimi",
+            Harness::Kilo => "kilo",
+            Harness::Qodercli => "qodercli",
+            Harness::Qwen => "qwen",
+            Harness::Mastracode => "mastracode",
+            Harness::Letta => "letta",
+            Harness::Kiro => "kiro",
+            Harness::Amp => "amp",
+            Harness::Maki => "maki",
+            Harness::Muse => "muse",
         }
     }
 }
@@ -2693,6 +2727,18 @@ where
     }
 }
 
+fn standard_mcp_json_snippet() -> String {
+    "{\n\
+     \x20 \"mcpServers\": {\n\
+     \x20   \"fylgia\": {\n\
+     \x20     \"command\": \"fylgia\",\n\
+     \x20     \"args\": [\"mcp-server\"]\n\
+     \x20   }\n\
+     \x20 }\n\
+     }"
+    .to_string()
+}
+
 pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str) -> String {
     let base_url = match harness {
         Harness::ClaudeCode => format!("http://127.0.0.1:{port}"),
@@ -2738,6 +2784,32 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
                  }}"
             ),
         ),
+        Harness::Kilo => (
+            "~/.config/kilo/kilo.json",
+            format!(
+                "export FYLGIA_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 # ~/.config/kilo/kilo.json:\n\
+                 {{\n\
+                 \x20 \"provider\": {{\n\
+                 \x20   \"fylgia\": {{\n\
+                 \x20     \"npm\": \"@ai-sdk/openai-compatible\",\n\
+                 \x20     \"options\": {{\n\
+                 \x20       \"baseURL\": \"{base_url}\",\n\
+                 \x20       \"apiKey\": \"{{env:FYLGIA_PROXY_API_KEY}}\"\n\
+                 \x20     }},\n\
+                 \x20     \"models\": {{ \"auto\": {{ \"name\": \"Fylgia Auto\" }} }}\n\
+                 \x20   }}\n\
+                 \x20 }},\n\
+                 \x20 \"mcp\": {{\n\
+                 \x20   \"fylgia\": {{\n\
+                 \x20     \"type\": \"local\",\n\
+                 \x20     \"command\": [\"fylgia\", \"mcp-server\"]\n\
+                 \x20   }}\n\
+                 \x20 }}\n\
+                 }}"
+            ),
+        ),
         Harness::Hermes => (
             "~/.hermes/config.yaml",
             format!(
@@ -2757,6 +2829,24 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
                 "export FYLGIA_PROXY_API_KEY={token_quoted}\n\
                  \n\
                  # ~/.pi/agent/models.json:\n\
+                 {{\n\
+                 \x20 \"providers\": {{\n\
+                 \x20   \"fylgia\": {{\n\
+                 \x20     \"baseUrl\": \"{base_url}\",\n\
+                 \x20     \"api\": \"openai-completions\",\n\
+                 \x20     \"apiKey\": \"env:FYLGIA_PROXY_API_KEY\",\n\
+                 \x20     \"models\": [{{ \"id\": \"auto\" }}]\n\
+                 \x20   }}\n\
+                 \x20 }}\n\
+                 }}"
+            ),
+        ),
+        Harness::Omp => (
+            "~/.omp/agent/models.json",
+            format!(
+                "export FYLGIA_PROXY_API_KEY={token_quoted}\n\
+                 \n\
+                 # ~/.omp/agent/models.json:\n\
                  {{\n\
                  \x20 \"providers\": {{\n\
                  \x20   \"fylgia\": {{\n\
@@ -2812,15 +2902,7 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
         ),
         Harness::Agy => (
             "~/.agy/mcp.json (or ~/.config/agy/mcp.json)",
-            "{\n\
-             \x20 \"mcpServers\": {\n\
-             \x20   \"fylgia\": {\n\
-             \x20     \"command\": \"fylgia\",\n\
-             \x20     \"args\": [\"mcp-server\"]\n\
-             \x20   }\n\
-             \x20 }\n\
-             }"
-            .to_string(),
+            standard_mcp_json_snippet(),
         ),
         Harness::Grok => (
             "~/.grok/config.toml",
@@ -2831,19 +2913,52 @@ pub fn render_up_harness_snippet(harness: Harness, port: u16, proxy_token: &str)
         ),
         Harness::CursorAgent => (
             "~/.cursor/mcp.json",
+            format!(
+                "{}\n\
+                 \n\
+                 # Then enable the MCP server:\n\
+                 cursor-agent mcp enable fylgia",
+                standard_mcp_json_snippet()
+            ),
+        ),
+        Harness::Gemini => ("~/.gemini/settings.json", standard_mcp_json_snippet()),
+        Harness::Copilot => ("~/.copilot/mcp-config.json", standard_mcp_json_snippet()),
+        Harness::Devin => ("~/.config/devin/mcp.json", standard_mcp_json_snippet()),
+        Harness::Droid => ("~/.factory/mcp.json", standard_mcp_json_snippet()),
+        Harness::Kimi => (
+            "~/.kimi-code/mcp.json (or ~/.kimi/mcp.json)",
+            standard_mcp_json_snippet(),
+        ),
+        Harness::Qodercli => ("~/.qoder/mcp.json", standard_mcp_json_snippet()),
+        Harness::Qwen => (
+            "~/.qwen/settings.json",
+            format!(
+                "{}\n\
+                 \n\
+                 # Or use OpenAI-compatible env:\n\
+                 export FYLGIA_PROXY_API_KEY={token_quoted}\n\
+                 export OPENAI_BASE_URL={base_url}\n\
+                 export OPENAI_API_KEY=\"$FYLGIA_PROXY_API_KEY\"",
+                standard_mcp_json_snippet()
+            ),
+        ),
+        Harness::Mastracode => ("~/.mastracode/mcp.json", standard_mcp_json_snippet()),
+        Harness::Letta => ("~/.letta/settings.json", standard_mcp_json_snippet()),
+        Harness::Kiro => ("~/.kiro/settings/mcp.json", standard_mcp_json_snippet()),
+        Harness::Amp => (
+            "~/.config/amp/settings.json",
             "{\n\
-             \x20 \"mcpServers\": {\n\
+             \x20 \"amp.mcpServers\": {\n\
              \x20   \"fylgia\": {\n\
              \x20     \"command\": \"fylgia\",\n\
              \x20     \"args\": [\"mcp-server\"]\n\
              \x20   }\n\
              \x20 }\n\
-             }\n\
-             \n\
-             # Then enable the MCP server:\n\
-             cursor-agent mcp enable fylgia"
-                .to_string(),
+             }"
+            .to_string(),
         ),
+        Harness::Maki => ("~/.config/maki/mcp.json", standard_mcp_json_snippet()),
+        Harness::Muse => ("~/.config/muse/mcp.json", standard_mcp_json_snippet()),
     };
 
     format!(
@@ -3150,6 +3265,29 @@ pub fn render_init_snippet(harness: Harness) -> String {
                  }}"
             ),
         ),
+        Harness::Kilo => (
+            "~/.config/kilo/kilo.json",
+            format!(
+                "{{\n\
+                 \x20 \"provider\": {{\n\
+                 \x20   \"fylgia\": {{\n\
+                 \x20     \"npm\": \"@ai-sdk/openai-compatible\",\n\
+                 \x20     \"options\": {{\n\
+                 \x20       \"baseURL\": \"{base_url}\",\n\
+                 \x20       \"apiKey\": \"{{env:FYLGIA_PROXY_API_KEY}}\"\n\
+                 \x20     }},\n\
+                 \x20     \"models\": {{ \"auto\": {{ \"name\": \"Fylgia Auto\" }} }}\n\
+                 \x20   }}\n\
+                 \x20 }},\n\
+                 \x20 \"mcp\": {{\n\
+                 \x20   \"fylgia\": {{\n\
+                 \x20     \"type\": \"local\",\n\
+                 \x20     \"command\": [\"fylgia\", \"mcp-server\"]\n\
+                 \x20   }}\n\
+                 \x20 }}\n\
+                 }}"
+            ),
+        ),
         Harness::Hermes => (
             "~/.hermes/config.yaml",
             format!(
@@ -3162,6 +3300,21 @@ pub fn render_init_snippet(harness: Harness) -> String {
         ),
         Harness::Pi => (
             "~/.pi/agent/models.json",
+            format!(
+                "{{\n\
+                 \x20 \"providers\": {{\n\
+                 \x20   \"fylgia\": {{\n\
+                 \x20     \"baseUrl\": \"{base_url}\",\n\
+                 \x20     \"api\": \"openai-completions\",\n\
+                 \x20     \"apiKey\": \"env:FYLGIA_PROXY_API_KEY\",\n\
+                 \x20     \"models\": [{{ \"id\": \"auto\" }}]\n\
+                 \x20   }}\n\
+                 \x20 }}\n\
+                 }}"
+            ),
+        ),
+        Harness::Omp => (
+            "~/.omp/agent/models.json",
             format!(
                 "{{\n\
                  \x20 \"providers\": {{\n\
@@ -3211,15 +3364,7 @@ pub fn render_init_snippet(harness: Harness) -> String {
         ),
         Harness::Agy => (
             "~/.agy/mcp.json (or ~/.config/agy/mcp.json)",
-            "{\n\
-             \x20 \"mcpServers\": {\n\
-             \x20   \"fylgia\": {\n\
-             \x20     \"command\": \"fylgia\",\n\
-             \x20     \"args\": [\"mcp-server\"]\n\
-             \x20   }\n\
-             \x20 }\n\
-             }"
-            .to_string(),
+            standard_mcp_json_snippet(),
         ),
         Harness::Grok => (
             "~/.grok/config.toml",
@@ -3230,19 +3375,51 @@ pub fn render_init_snippet(harness: Harness) -> String {
         ),
         Harness::CursorAgent => (
             "~/.cursor/mcp.json",
+            format!(
+                "{}\n\
+                 \n\
+                 # Then enable the MCP server:\n\
+                 cursor-agent mcp enable fylgia",
+                standard_mcp_json_snippet()
+            ),
+        ),
+        Harness::Gemini => ("~/.gemini/settings.json", standard_mcp_json_snippet()),
+        Harness::Copilot => ("~/.copilot/mcp-config.json", standard_mcp_json_snippet()),
+        Harness::Devin => ("~/.config/devin/mcp.json", standard_mcp_json_snippet()),
+        Harness::Droid => ("~/.factory/mcp.json", standard_mcp_json_snippet()),
+        Harness::Kimi => (
+            "~/.kimi-code/mcp.json (or ~/.kimi/mcp.json)",
+            standard_mcp_json_snippet(),
+        ),
+        Harness::Qodercli => ("~/.qoder/mcp.json", standard_mcp_json_snippet()),
+        Harness::Qwen => (
+            "~/.qwen/settings.json",
+            format!(
+                "{}\n\
+                 \n\
+                 # Or use OpenAI-compatible env:\n\
+                 export OPENAI_BASE_URL={base_url}\n\
+                 export OPENAI_API_KEY=$FYLGIA_PROXY_API_KEY",
+                standard_mcp_json_snippet()
+            ),
+        ),
+        Harness::Mastracode => ("~/.mastracode/mcp.json", standard_mcp_json_snippet()),
+        Harness::Letta => ("~/.letta/settings.json", standard_mcp_json_snippet()),
+        Harness::Kiro => ("~/.kiro/settings/mcp.json", standard_mcp_json_snippet()),
+        Harness::Amp => (
+            "~/.config/amp/settings.json",
             "{\n\
-             \x20 \"mcpServers\": {\n\
+             \x20 \"amp.mcpServers\": {\n\
              \x20   \"fylgia\": {\n\
              \x20     \"command\": \"fylgia\",\n\
              \x20     \"args\": [\"mcp-server\"]\n\
              \x20   }\n\
              \x20 }\n\
-             }\n\
-             \n\
-             # Then enable the MCP server:\n\
-             cursor-agent mcp enable fylgia"
-                .to_string(),
+             }"
+            .to_string(),
         ),
+        Harness::Maki => ("~/.config/maki/mcp.json", standard_mcp_json_snippet()),
+        Harness::Muse => ("~/.config/muse/mcp.json", standard_mcp_json_snippet()),
     };
 
     format!(
@@ -4051,9 +4228,104 @@ mod tests {
                 "~/.cursor/mcp.json",
                 "cursor-agent mcp enable fylgia",
             ),
+            (
+                Harness::Omp,
+                "http://127.0.0.1:11435/v1",
+                "~/.omp/agent/models.json",
+                "openai-completions",
+            ),
+            (
+                Harness::Gemini,
+                "http://127.0.0.1:11435/v1",
+                "~/.gemini/settings.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Copilot,
+                "http://127.0.0.1:11435/v1",
+                "~/.copilot/mcp-config.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Devin,
+                "http://127.0.0.1:11435/v1",
+                "~/.config/devin/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Droid,
+                "http://127.0.0.1:11435/v1",
+                "~/.factory/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Kimi,
+                "http://127.0.0.1:11435/v1",
+                "~/.kimi-code/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Kilo,
+                "http://127.0.0.1:11435/v1",
+                "~/.config/kilo/kilo.json",
+                "@ai-sdk/openai-compatible",
+            ),
+            (
+                Harness::Qodercli,
+                "http://127.0.0.1:11435/v1",
+                "~/.qoder/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Qwen,
+                "http://127.0.0.1:11435/v1",
+                "~/.qwen/settings.json",
+                "OPENAI_BASE_URL=http://127.0.0.1:11435/v1",
+            ),
+            (
+                Harness::Mastracode,
+                "http://127.0.0.1:11435/v1",
+                "~/.mastracode/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Letta,
+                "http://127.0.0.1:11435/v1",
+                "~/.letta/settings.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Kiro,
+                "http://127.0.0.1:11435/v1",
+                "~/.kiro/settings/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Amp,
+                "http://127.0.0.1:11435/v1",
+                "~/.config/amp/settings.json",
+                "amp.mcpServers",
+            ),
+            (
+                Harness::Maki,
+                "http://127.0.0.1:11435/v1",
+                "~/.config/maki/mcp.json",
+                "mcpServers",
+            ),
+            (
+                Harness::Muse,
+                "http://127.0.0.1:11435/v1",
+                "~/.config/muse/mcp.json",
+                "mcpServers",
+            ),
         ];
 
+        assert_eq!(cases.len(), 26);
+
         for (harness, expected_base_url, expected_path, expected_marker) in cases {
+            let parsed = parse(&["fylgia", "init", "--harness", harness.as_str()]);
+            assert_eq!(parsed.command, Some(Command::Init { harness }));
+
             let out = render_init_snippet(harness);
             assert!(
                 out.contains(&format!("Fylgia Proxy Setup for {}", harness.as_str())),
@@ -4077,7 +4349,36 @@ mod tests {
                 "missing marker for {}: {out}",
                 harness.as_str()
             );
+
+            let up_out = render_up_harness_snippet(harness, 12435, "fylgia_local_test");
+            assert!(up_out.contains(&format!("Harness snippet ({} ->", harness.as_str())));
         }
+
+        // Clap value aliases
+        assert_eq!(
+            parse(&["fylgia", "init", "--harness", "claude"]).command,
+            Some(Command::Init {
+                harness: Harness::ClaudeCode
+            })
+        );
+        assert_eq!(
+            parse(&["fylgia", "init", "--harness", "cursor"]).command,
+            Some(Command::Init {
+                harness: Harness::CursorAgent
+            })
+        );
+        assert_eq!(
+            parse(&["fylgia", "init", "--harness", "antigravity-cli"]).command,
+            Some(Command::Init {
+                harness: Harness::Agy
+            })
+        );
+        assert_eq!(
+            parse(&["fylgia", "init", "--harness", "kiro-cli"]).command,
+            Some(Command::Init {
+                harness: Harness::Kiro
+            })
+        );
 
         let hermes = render_init_snippet(Harness::Hermes);
         assert!(hermes.contains("provider: custom"));

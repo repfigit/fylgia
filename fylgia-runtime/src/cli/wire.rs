@@ -11,16 +11,33 @@ use serde_json::{json, Map, Value};
 use super::{prompt_yes_no, write_secret_file_0600, Harness};
 
 /// Harnesses automatically surveyed when `--only` is not specified.
-const SURVEY_HARNESSES: [Harness; 9] = [
+const SURVEY_HARNESSES: [Harness; 26] = [
     Harness::Pi,
+    Harness::Omp,
     Harness::ClaudeCode,
     Harness::Opencode,
+    Harness::Kilo,
     Harness::Codex,
     Harness::Hermes,
     Harness::Goose,
+    Harness::Openclaw,
+    Harness::Cline,
     Harness::Agy,
     Harness::Grok,
     Harness::CursorAgent,
+    Harness::Gemini,
+    Harness::Copilot,
+    Harness::Devin,
+    Harness::Droid,
+    Harness::Kimi,
+    Harness::Qodercli,
+    Harness::Qwen,
+    Harness::Mastracode,
+    Harness::Letta,
+    Harness::Kiro,
+    Harness::Amp,
+    Harness::Maki,
+    Harness::Muse,
 ];
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -84,13 +101,31 @@ pub struct WireReport {
 }
 
 struct HarnessSpec {
-    binary_name: Option<&'static str>,
+    binary_names: &'static [&'static str],
     config_dirs: Vec<PathBuf>,
     target_path: PathBuf,
 }
 
 fn is_mcp_only_harness(harness: Harness) -> bool {
-    matches!(harness, Harness::Agy | Harness::Grok | Harness::CursorAgent)
+    matches!(
+        harness,
+        Harness::Agy
+            | Harness::Grok
+            | Harness::CursorAgent
+            | Harness::Gemini
+            | Harness::Copilot
+            | Harness::Devin
+            | Harness::Droid
+            | Harness::Kimi
+            | Harness::Qodercli
+            | Harness::Qwen
+            | Harness::Mastracode
+            | Harness::Letta
+            | Harness::Kiro
+            | Harness::Amp
+            | Harness::Maki
+            | Harness::Muse
+    )
 }
 
 fn agy_mcp_target_path(home_dir: &Path) -> PathBuf {
@@ -109,62 +144,159 @@ fn agy_mcp_target_path(home_dir: &Path) -> PathBuf {
     }
 }
 
+fn kimi_mcp_target_path(home_dir: &Path) -> PathBuf {
+    if !home_dir.join(".kimi-code").exists() && home_dir.join(".kimi").exists() {
+        home_dir.join(".kimi/mcp.json")
+    } else {
+        home_dir.join(".kimi-code/mcp.json")
+    }
+}
+
+fn kilo_target_path(home_dir: &Path) -> PathBuf {
+    let kilo_json = home_dir.join(".config/kilo/kilo.json");
+    let opencode_json = home_dir.join(".config/kilo/opencode.json");
+    if !kilo_json.exists() && opencode_json.exists() {
+        opencode_json
+    } else {
+        kilo_json
+    }
+}
+
 fn harness_spec(harness: Harness, home_dir: &Path) -> HarnessSpec {
     match harness {
         Harness::Pi => HarnessSpec {
-            binary_name: Some("pi"),
+            binary_names: &["pi"],
             config_dirs: vec![home_dir.join(".pi/agent")],
             target_path: home_dir.join(".pi/agent/models.json"),
         },
+        Harness::Omp => HarnessSpec {
+            binary_names: &["omp"],
+            config_dirs: vec![home_dir.join(".omp/agent")],
+            target_path: home_dir.join(".omp/agent/models.json"),
+        },
         Harness::ClaudeCode => HarnessSpec {
-            binary_name: Some("claude"),
+            binary_names: &["claude"],
             config_dirs: vec![home_dir.join(".claude")],
             target_path: home_dir.join(".claude/settings.json"),
         },
         Harness::Opencode => HarnessSpec {
-            binary_name: Some("opencode"),
+            binary_names: &["opencode"],
             config_dirs: vec![home_dir.join(".config/opencode")],
             target_path: home_dir.join(".config/opencode/opencode.json"),
         },
+        Harness::Kilo => HarnessSpec {
+            binary_names: &["kilo"],
+            config_dirs: vec![home_dir.join(".config/kilo")],
+            target_path: kilo_target_path(home_dir),
+        },
         Harness::Codex => HarnessSpec {
-            binary_name: Some("codex"),
+            binary_names: &["codex"],
             config_dirs: vec![home_dir.join(".codex")],
             target_path: home_dir.join(".codex/config.toml"),
         },
         Harness::Hermes => HarnessSpec {
-            binary_name: Some("hermes"),
+            binary_names: &["hermes"],
             config_dirs: vec![home_dir.join(".hermes")],
             target_path: home_dir.join(".hermes/config.yaml"),
         },
         Harness::Goose => HarnessSpec {
-            binary_name: Some("goose"),
+            binary_names: &["goose"],
             config_dirs: vec![home_dir.join(".config/goose")],
             target_path: home_dir.join(".config/goose/config.yaml"),
         },
         Harness::Openclaw => HarnessSpec {
-            binary_name: Some("openclaw"),
+            binary_names: &["openclaw"],
             config_dirs: vec![home_dir.join(".openclaw")],
             target_path: home_dir.join(".openclaw/openclaw.json"),
         },
         Harness::Cline => HarnessSpec {
-            binary_name: None,
-            config_dirs: Vec::new(),
+            binary_names: &[],
+            config_dirs: vec![home_dir.join(".cline")],
             target_path: PathBuf::from("VS Code Cline Provider Settings"),
         },
         Harness::Agy => HarnessSpec {
-            binary_name: Some("agy"),
-            config_dirs: vec![home_dir.join(".agy"), home_dir.join(".config/agy")],
+            binary_names: &["agy", "antigravity-cli"],
+            config_dirs: vec![
+                home_dir.join(".agy"),
+                home_dir.join(".config/agy"),
+                home_dir.join(".gemini/config"),
+            ],
             target_path: agy_mcp_target_path(home_dir),
         },
         Harness::Grok => HarnessSpec {
-            binary_name: Some("grok"),
+            binary_names: &["grok"],
             config_dirs: vec![home_dir.join(".grok")],
             target_path: home_dir.join(".grok/config.toml"),
         },
         Harness::CursorAgent => HarnessSpec {
-            binary_name: Some("cursor-agent"),
+            binary_names: &["cursor-agent"],
             config_dirs: vec![home_dir.join(".cursor")],
             target_path: home_dir.join(".cursor/mcp.json"),
+        },
+        Harness::Gemini => HarnessSpec {
+            binary_names: &["gemini"],
+            config_dirs: vec![home_dir.join(".gemini")],
+            target_path: home_dir.join(".gemini/settings.json"),
+        },
+        Harness::Copilot => HarnessSpec {
+            binary_names: &["copilot"],
+            config_dirs: vec![home_dir.join(".copilot")],
+            target_path: home_dir.join(".copilot/mcp-config.json"),
+        },
+        Harness::Devin => HarnessSpec {
+            binary_names: &["devin"],
+            config_dirs: vec![home_dir.join(".config/devin")],
+            target_path: home_dir.join(".config/devin/mcp.json"),
+        },
+        Harness::Droid => HarnessSpec {
+            binary_names: &["droid"],
+            config_dirs: vec![home_dir.join(".factory")],
+            target_path: home_dir.join(".factory/mcp.json"),
+        },
+        Harness::Kimi => HarnessSpec {
+            binary_names: &["kimi"],
+            config_dirs: vec![home_dir.join(".kimi-code"), home_dir.join(".kimi")],
+            target_path: kimi_mcp_target_path(home_dir),
+        },
+        Harness::Qodercli => HarnessSpec {
+            binary_names: &["qodercli"],
+            config_dirs: vec![home_dir.join(".qoder")],
+            target_path: home_dir.join(".qoder/mcp.json"),
+        },
+        Harness::Qwen => HarnessSpec {
+            binary_names: &["qwen"],
+            config_dirs: vec![home_dir.join(".qwen")],
+            target_path: home_dir.join(".qwen/settings.json"),
+        },
+        Harness::Mastracode => HarnessSpec {
+            binary_names: &["mastracode"],
+            config_dirs: vec![home_dir.join(".mastracode")],
+            target_path: home_dir.join(".mastracode/mcp.json"),
+        },
+        Harness::Letta => HarnessSpec {
+            binary_names: &["letta"],
+            config_dirs: vec![home_dir.join(".letta")],
+            target_path: home_dir.join(".letta/settings.json"),
+        },
+        Harness::Kiro => HarnessSpec {
+            binary_names: &["kiro", "kiro-cli"],
+            config_dirs: vec![home_dir.join(".kiro")],
+            target_path: home_dir.join(".kiro/settings/mcp.json"),
+        },
+        Harness::Amp => HarnessSpec {
+            binary_names: &["amp"],
+            config_dirs: vec![home_dir.join(".config/amp")],
+            target_path: home_dir.join(".config/amp/settings.json"),
+        },
+        Harness::Maki => HarnessSpec {
+            binary_names: &["maki"],
+            config_dirs: vec![home_dir.join(".config/maki")],
+            target_path: home_dir.join(".config/maki/mcp.json"),
+        },
+        Harness::Muse => HarnessSpec {
+            binary_names: &["muse"],
+            config_dirs: vec![home_dir.join(".config/muse")],
+            target_path: home_dir.join(".config/muse/mcp.json"),
         },
     }
 }
@@ -219,8 +351,9 @@ pub fn detect_installed_harnesses(home_dir: &Path, path_env: Option<&str>) -> Ve
         .filter_map(|&harness| {
             let spec = harness_spec(harness, home_dir);
             let binary_found = spec
-                .binary_name
-                .is_some_and(|bin| find_binary_in_path(bin, path_env));
+                .binary_names
+                .iter()
+                .any(|bin| find_binary_in_path(bin, path_env));
             let config_dir_exists = spec.config_dirs.iter().any(|dir| dir.is_dir());
             if binary_found || config_dir_exists {
                 Some(DetectedHarness {
@@ -412,12 +545,29 @@ fn plan_claude_code_json(
 fn mcp_target_path(harness: Harness, home_dir: &Path) -> Option<PathBuf> {
     match harness {
         Harness::Pi => Some(home_dir.join(".pi/agent/mcp.json")),
+        Harness::Omp => Some(home_dir.join(".omp/agent/mcp.json")),
         Harness::ClaudeCode => Some(home_dir.join(".claude.json")),
         Harness::Opencode => Some(home_dir.join(".config/opencode/opencode.json")),
+        Harness::Kilo => Some(kilo_target_path(home_dir)),
+        Harness::Codex => Some(home_dir.join(".codex/config.toml")),
+        Harness::Cline => Some(home_dir.join(".cline/data/settings/cline_mcp_settings.json")),
         Harness::Agy => Some(agy_mcp_target_path(home_dir)),
         Harness::Grok => Some(home_dir.join(".grok/config.toml")),
         Harness::CursorAgent => Some(home_dir.join(".cursor/mcp.json")),
-        _ => None,
+        Harness::Gemini => Some(home_dir.join(".gemini/settings.json")),
+        Harness::Copilot => Some(home_dir.join(".copilot/mcp-config.json")),
+        Harness::Devin => Some(home_dir.join(".config/devin/mcp.json")),
+        Harness::Droid => Some(home_dir.join(".factory/mcp.json")),
+        Harness::Kimi => Some(kimi_mcp_target_path(home_dir)),
+        Harness::Qodercli => Some(home_dir.join(".qoder/mcp.json")),
+        Harness::Qwen => Some(home_dir.join(".qwen/settings.json")),
+        Harness::Mastracode => Some(home_dir.join(".mastracode/mcp.json")),
+        Harness::Letta => Some(home_dir.join(".letta/settings.json")),
+        Harness::Kiro => Some(home_dir.join(".kiro/settings/mcp.json")),
+        Harness::Amp => Some(home_dir.join(".config/amp/settings.json")),
+        Harness::Maki => Some(home_dir.join(".config/maki/mcp.json")),
+        Harness::Muse => Some(home_dir.join(".config/muse/mcp.json")),
+        Harness::Hermes | Harness::Goose | Harness::Openclaw => None,
     }
 }
 
@@ -427,36 +577,22 @@ fn mcp_fylgia_toml_block() -> &'static str {
      args = [\"mcp-server\"]\n"
 }
 
-fn plan_mcp_servers_toml(existing: Option<&str>, path: &Path) -> Result<PlannedWrite> {
-    let raw = existing.unwrap_or("");
+fn upsert_toml_section(
+    raw: &str,
+    path: &Path,
+    header: &str,
+    block: &str,
+    has_inline_section: impl FnOnce(&toml::Table) -> bool,
+    mutate_table: impl FnOnce(&mut toml::Table) -> Result<()>,
+) -> Result<String> {
     let mut table: toml::Table = if raw.trim().is_empty() {
         toml::Table::new()
     } else {
         toml::from_str(raw).with_context(|| format!("invalid TOML in '{}'", path.display()))?
     };
 
-    let already_wired = table
-        .get("mcp_servers")
-        .and_then(|v| v.as_table())
-        .and_then(|ms| ms.get("fylgia"))
-        .and_then(|v| v.as_table())
-        .is_some_and(|fylgia| {
-            fylgia.get("command").and_then(|v| v.as_str()) == Some("fylgia")
-                && fylgia
-                    .get("args")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some("mcp-server"))
-        });
-
-    if already_wired {
-        return Ok(PlannedWrite::Unchanged);
-    }
-
-    let block = mcp_fylgia_toml_block();
     let lines: Vec<&str> = raw.lines().collect();
-    let header_idx = lines
-        .iter()
-        .position(|line| line.trim() == "[mcp_servers.fylgia]");
+    let header_idx = lines.iter().position(|line| line.trim() == header);
 
     let rendered = if let Some(start) = header_idx {
         let mut end = lines.len();
@@ -483,31 +619,8 @@ fn plan_mcp_servers_toml(existing: Option<&str>, path: &Path) -> Result<PlannedW
             }
         }
         out
-    } else if table
-        .get("mcp_servers")
-        .and_then(|v| v.as_table())
-        .and_then(|ms| ms.get("fylgia"))
-        .is_some()
-    {
-        let ms = table
-            .entry("mcp_servers")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let ms_table = ms.as_table_mut().ok_or_else(|| {
-            anyhow!(
-                "expected 'mcp_servers' in '{}' to be a table",
-                path.display()
-            )
-        })?;
-        let mut fylgia = toml::Table::new();
-        fylgia.insert(
-            "command".to_string(),
-            toml::Value::String("fylgia".to_string()),
-        );
-        fylgia.insert(
-            "args".to_string(),
-            toml::Value::Array(vec![toml::Value::String("mcp-server".to_string())]),
-        );
-        ms_table.insert("fylgia".to_string(), toml::Value::Table(fylgia));
+    } else if has_inline_section(&table) {
+        mutate_table(&mut table)?;
         toml::to_string_pretty(&table)?
     } else if raw.trim().is_empty() {
         block.to_string()
@@ -525,15 +638,89 @@ fn plan_mcp_servers_toml(existing: Option<&str>, path: &Path) -> Result<PlannedW
         )
     })?;
 
+    Ok(rendered)
+}
+
+fn toml_has_mcp_servers_fylgia(table: &toml::Table) -> bool {
+    table
+        .get("mcp_servers")
+        .and_then(|v| v.as_table())
+        .and_then(|ms| ms.get("fylgia"))
+        .and_then(|v| v.as_table())
+        .is_some_and(|fylgia| {
+            fylgia.get("command").and_then(|v| v.as_str()) == Some("fylgia")
+                && fylgia
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some("mcp-server"))
+        })
+}
+
+fn upsert_mcp_servers_toml_section(raw: &str, path: &Path) -> Result<String> {
+    upsert_toml_section(
+        raw,
+        path,
+        "[mcp_servers.fylgia]",
+        mcp_fylgia_toml_block(),
+        |table| {
+            table
+                .get("mcp_servers")
+                .and_then(|v| v.as_table())
+                .and_then(|ms| ms.get("fylgia"))
+                .is_some()
+        },
+        |table| {
+            let ms = table
+                .entry("mcp_servers")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let ms_table = ms.as_table_mut().ok_or_else(|| {
+                anyhow!(
+                    "expected 'mcp_servers' in '{}' to be a table",
+                    path.display()
+                )
+            })?;
+            let mut fylgia = toml::Table::new();
+            fylgia.insert(
+                "command".to_string(),
+                toml::Value::String("fylgia".to_string()),
+            );
+            fylgia.insert(
+                "args".to_string(),
+                toml::Value::Array(vec![toml::Value::String("mcp-server".to_string())]),
+            );
+            ms_table.insert("fylgia".to_string(), toml::Value::Table(fylgia));
+            Ok(())
+        },
+    )
+}
+
+fn plan_mcp_servers_toml(existing: Option<&str>, path: &Path) -> Result<PlannedWrite> {
+    let raw = existing.unwrap_or("");
+    let table: toml::Table = if raw.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(raw).with_context(|| format!("invalid TOML in '{}'", path.display()))?
+    };
+
+    if toml_has_mcp_servers_fylgia(&table) {
+        return Ok(PlannedWrite::Unchanged);
+    }
+
+    let rendered = upsert_mcp_servers_toml_section(raw, path)?;
+
     Ok(PlannedWrite::Write {
         content: rendered,
         contains_secret: false,
     })
 }
 
-fn plan_mcp_servers_json(existing: Option<&str>, path: &Path) -> Result<PlannedWrite> {
+fn plan_mcp_servers_json_with_key(
+    existing: Option<&str>,
+    path: &Path,
+    servers_key: &str,
+) -> Result<PlannedWrite> {
     let mut root = parse_existing_json_object(existing, path)?;
-    let mcp_servers = ensure_nested_object(&mut root, "mcpServers", path)?;
+    let mcp_servers = ensure_nested_object(&mut root, servers_key, path)?;
 
     let desired_fylgia = json!({
         "command": "fylgia",
@@ -551,6 +738,10 @@ fn plan_mcp_servers_json(existing: Option<&str>, path: &Path) -> Result<PlannedW
         content: rendered,
         contains_secret: false,
     })
+}
+
+fn plan_mcp_servers_json(existing: Option<&str>, path: &Path) -> Result<PlannedWrite> {
+    plan_mcp_servers_json_with_key(existing, path, "mcpServers")
 }
 
 fn plan_opencode_json(
@@ -658,14 +849,14 @@ fn codex_fylgia_block(port: u16) -> String {
 
 fn plan_codex_toml(existing: Option<&str>, path: &Path, port: u16) -> Result<PlannedWrite> {
     let raw = existing.unwrap_or("");
-    let mut table: toml::Table = if raw.trim().is_empty() {
+    let table: toml::Table = if raw.trim().is_empty() {
         toml::Table::new()
     } else {
         toml::from_str(raw).with_context(|| format!("invalid TOML in '{}'", path.display()))?
     };
 
     let desired_base_url = format!("http://127.0.0.1:{port}/v1");
-    let already_wired = table
+    let provider_ok = table
         .get("model_providers")
         .and_then(|v| v.as_table())
         .and_then(|mp| mp.get("fylgia"))
@@ -674,94 +865,63 @@ fn plan_codex_toml(existing: Option<&str>, path: &Path, port: u16) -> Result<Pla
             fylgia.get("base_url").and_then(|v| v.as_str()) == Some(&desired_base_url)
                 && fylgia.get("env_key").and_then(|v| v.as_str()) == Some("FYLGIA_PROXY_API_KEY")
         });
+    let mcp_ok = toml_has_mcp_servers_fylgia(&table);
 
-    if already_wired {
+    if provider_ok && mcp_ok {
         return Ok(PlannedWrite::Unchanged);
     }
 
-    let block = codex_fylgia_block(port);
-    let lines: Vec<&str> = raw.lines().collect();
-    let header_idx = lines
-        .iter()
-        .position(|line| line.trim() == "[model_providers.fylgia]");
+    let mut rendered = raw.to_string();
+    if !provider_ok {
+        let block = codex_fylgia_block(port);
+        let desired_url_clone = desired_base_url.clone();
+        rendered = upsert_toml_section(
+            &rendered,
+            path,
+            "[model_providers.fylgia]",
+            &block,
+            |t| {
+                t.get("model_providers")
+                    .and_then(|v| v.as_table())
+                    .and_then(|mp| mp.get("fylgia"))
+                    .is_some()
+            },
+            |t| {
+                let mp = t
+                    .entry("model_providers")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                let mp_table = mp.as_table_mut().ok_or_else(|| {
+                    anyhow!(
+                        "expected 'model_providers' in '{}' to be a table",
+                        path.display()
+                    )
+                })?;
+                let mut fylgia = toml::Table::new();
+                fylgia.insert(
+                    "name".to_string(),
+                    toml::Value::String("Fylgia Sidecar".to_string()),
+                );
+                fylgia.insert(
+                    "base_url".to_string(),
+                    toml::Value::String(desired_url_clone),
+                );
+                fylgia.insert(
+                    "env_key".to_string(),
+                    toml::Value::String("FYLGIA_PROXY_API_KEY".to_string()),
+                );
+                fylgia.insert(
+                    "wire_api".to_string(),
+                    toml::Value::String("responses".to_string()),
+                );
+                mp_table.insert("fylgia".to_string(), toml::Value::Table(fylgia));
+                Ok(())
+            },
+        )?;
+    }
 
-    let rendered = if let Some(start) = header_idx {
-        let mut end = lines.len();
-        for (idx, line) in lines.iter().enumerate().skip(start + 1) {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']')
-                || (trimmed.starts_with("[[") && trimmed.ends_with("]]"))
-            {
-                end = idx;
-                break;
-            }
-        }
-        let mut out = String::new();
-        for line in &lines[..start] {
-            out.push_str(line);
-            out.push('\n');
-        }
-        out.push_str(&block);
-        if end < lines.len() {
-            out.push('\n');
-            for line in &lines[end..] {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        out
-    } else if table
-        .get("model_providers")
-        .and_then(|v| v.as_table())
-        .and_then(|mp| mp.get("fylgia"))
-        .is_some()
-    {
-        // Existing inline/dotted definition without a `[model_providers.fylgia]` header:
-        // merge via TOML table.
-        let mp = table
-            .entry("model_providers")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let mp_table = mp.as_table_mut().ok_or_else(|| {
-            anyhow!(
-                "expected 'model_providers' in '{}' to be a table",
-                path.display()
-            )
-        })?;
-        let mut fylgia = toml::Table::new();
-        fylgia.insert(
-            "name".to_string(),
-            toml::Value::String("Fylgia Sidecar".to_string()),
-        );
-        fylgia.insert(
-            "base_url".to_string(),
-            toml::Value::String(desired_base_url),
-        );
-        fylgia.insert(
-            "env_key".to_string(),
-            toml::Value::String("FYLGIA_PROXY_API_KEY".to_string()),
-        );
-        fylgia.insert(
-            "wire_api".to_string(),
-            toml::Value::String("responses".to_string()),
-        );
-        mp_table.insert("fylgia".to_string(), toml::Value::Table(fylgia));
-        toml::to_string_pretty(&table)?
-    } else if raw.trim().is_empty() {
-        block
-    } else {
-        let mut out = raw.trim_end().to_string();
-        out.push_str("\n\n");
-        out.push_str(&block);
-        out
-    };
-
-    // Sanity check that the resulting TOML is strictly valid.
-    let _: toml::Table = toml::from_str(&rendered).with_context(|| {
-        format!(
-            "internal error: generated invalid TOML for '{}'",
-            path.display()
-        )
-    })?;
+    if !mcp_ok {
+        rendered = upsert_mcp_servers_toml_section(&rendered, path)?;
+    }
 
     Ok(PlannedWrite::Write {
         content: rendered,
@@ -968,9 +1128,11 @@ fn plan_harness(
     proxy_token: &str,
 ) -> Result<PlannedWrite> {
     match harness {
-        Harness::Pi => plan_pi_json(existing, target_path, port, proxy_token),
+        Harness::Pi | Harness::Omp => plan_pi_json(existing, target_path, port, proxy_token),
         Harness::ClaudeCode => plan_claude_code_json(existing, target_path, port, proxy_token),
-        Harness::Opencode => plan_opencode_json(existing, target_path, port, proxy_token),
+        Harness::Opencode | Harness::Kilo => {
+            plan_opencode_json(existing, target_path, port, proxy_token)
+        }
         Harness::Openclaw => plan_openclaw_json(existing, target_path, port, proxy_token),
         Harness::Codex => plan_codex_toml(existing, target_path, port),
         Harness::Hermes => Ok(plan_hermes_yaml(existing, target_path, port)),
@@ -982,9 +1144,10 @@ fn plan_harness(
              API Key:      {proxy_token}\n\
              Model ID:     auto"
         ))),
-        Harness::Agy | Harness::Grok | Harness::CursorAgent => {
+        h if is_mcp_only_harness(h) => {
             bail!("{} is an MCP-only harness", harness.as_str())
         }
+        _ => unreachable!(),
     }
 }
 
@@ -1065,8 +1228,9 @@ where
             }
             let spec = harness_spec(h, home_dir);
             let binary_found = spec
-                .binary_name
-                .is_some_and(|bin| find_binary_in_path(bin, path_env));
+                .binary_names
+                .iter()
+                .any(|bin| find_binary_in_path(bin, path_env));
             let config_dir_exists = spec.config_dirs.iter().any(|dir| dir.is_dir());
             selected.push(DetectedHarness {
                 harness: h,
@@ -1151,6 +1315,11 @@ where
 
             let planned_res = match target.harness {
                 Harness::Grok => plan_mcp_servers_toml(mcp_existing.as_deref(), &mcp_path),
+                Harness::Amp => plan_mcp_servers_json_with_key(
+                    mcp_existing.as_deref(),
+                    &mcp_path,
+                    "amp.mcpServers",
+                ),
                 _ => plan_mcp_servers_json(mcp_existing.as_deref(), &mcp_path),
             };
             let mcp_outcome = match planned_res {
@@ -1211,7 +1380,10 @@ where
             },
         };
 
-        if target.harness == Harness::Opencode {
+        if matches!(
+            target.harness,
+            Harness::Opencode | Harness::Kilo | Harness::Codex
+        ) {
             mcp_entries.push(WireEntry {
                 harness: target.harness,
                 target_path: target.target_path.clone(),
@@ -1286,9 +1458,11 @@ pub fn format_wire_report(report: &WireReport) -> String {
         return out;
     }
     if report.entries.is_empty() && report.mcp_entries.is_empty() {
+        let checked: Vec<&str> = SURVEY_HARNESSES.iter().map(Harness::as_str).collect();
         let _ = writeln!(
             out,
-            "No supported AI coding harnesses detected (checked pi, claude-code, opencode, codex, hermes, goose, agy, grok, cursor-agent)."
+            "No supported AI coding harnesses detected (checked {}).",
+            checked.join(", ")
         );
         return out;
     }
@@ -1296,6 +1470,7 @@ pub fn format_wire_report(report: &WireReport) -> String {
     let mut snippets = Vec::new();
     let mut needs_env_note = Vec::new();
     let mut needs_cursor_enable_note = false;
+    let mut needs_qwen_openai_note = false;
 
     for entry in &report.entries {
         let name = entry.harness.as_str();
@@ -1352,6 +1527,9 @@ pub fn format_wire_report(report: &WireReport) -> String {
                 if entry.harness == Harness::CursorAgent {
                     needs_cursor_enable_note = true;
                 }
+                if entry.harness == Harness::Qwen {
+                    needs_qwen_openai_note = true;
+                }
             }
             WireOutcome::Updated { backup_path } => {
                 let _ = writeln!(
@@ -1361,6 +1539,9 @@ pub fn format_wire_report(report: &WireReport) -> String {
                 );
                 if entry.harness == Harness::CursorAgent {
                     needs_cursor_enable_note = true;
+                }
+                if entry.harness == Harness::Qwen {
+                    needs_qwen_openai_note = true;
                 }
             }
             WireOutcome::AlreadyWired => {
@@ -1395,6 +1576,14 @@ pub fn format_wire_report(report: &WireReport) -> String {
         let _ = writeln!(
             out,
             "\nNote: run `cursor-agent mcp enable fylgia` to enable the Fylgia MCP server in cursor-agent."
+        );
+    }
+
+    if needs_qwen_openai_note {
+        let _ = writeln!(
+            out,
+            "\nNote: for qwen OpenAI-compatible proxy routing, set OPENAI_BASE_URL=http://127.0.0.1:{}/v1 and OPENAI_API_KEY=$FYLGIA_PROXY_API_KEY.",
+            report.port
         );
     }
 
@@ -2368,6 +2557,526 @@ mod tests {
         assert_eq!(detected2[0].target_path, home2.join(".agy/mcp.json"));
         assert_eq!(detected2[1].harness, Harness::Grok);
         assert_eq!(detected2[2].harness, Harness::CursorAgent);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_cli_parsing_all_aliases_and_roster() {
+        let aliased = Cli::try_parse_from([
+            "fylgia",
+            "wire",
+            "--only",
+            "claude,cursor,antigravity-cli,kiro-cli",
+        ])
+        .unwrap();
+        assert_eq!(
+            aliased.command,
+            Some(Command::Wire(WireArgs {
+                dry_run: false,
+                yes: false,
+                port: 11435,
+                only: vec![
+                    Harness::ClaudeCode,
+                    Harness::CursorAgent,
+                    Harness::Agy,
+                    Harness::Kiro,
+                ],
+            }))
+        );
+
+        let all_names = [
+            "pi",
+            "omp",
+            "claude-code",
+            "opencode",
+            "kilo",
+            "codex",
+            "hermes",
+            "goose",
+            "openclaw",
+            "cline",
+            "agy",
+            "grok",
+            "cursor-agent",
+            "gemini",
+            "copilot",
+            "devin",
+            "droid",
+            "kimi",
+            "qodercli",
+            "qwen",
+            "mastracode",
+            "letta",
+            "kiro",
+            "amp",
+            "maki",
+            "muse",
+        ];
+        assert_eq!(all_names.len(), 26);
+        for name in all_names {
+            let parsed = Cli::try_parse_from(["fylgia", "wire", "--only", name]).unwrap();
+            let Some(Command::Wire(w)) = parsed.command else {
+                panic!("expected wire command for {name}");
+            };
+            assert_eq!(w.only.len(), 1);
+            assert_eq!(w.only[0].as_str(), name);
+        }
+    }
+
+    #[test]
+    fn test_detect_installed_harnesses_new_herdr_roster_and_ignores_uninstalled() {
+        let root = make_temp_dir("detect-herdr");
+
+        // 1. Detect each new harness individually via mock binary in PATH, ensuring uninstalled ones are ignored
+        let bin_cases: &[(&str, Harness, &str)] = &[
+            ("omp", Harness::Omp, ".omp/agent/models.json"),
+            ("gemini", Harness::Gemini, ".gemini/settings.json"),
+            ("copilot", Harness::Copilot, ".copilot/mcp-config.json"),
+            ("devin", Harness::Devin, ".config/devin/mcp.json"),
+            ("droid", Harness::Droid, ".factory/mcp.json"),
+            ("kimi", Harness::Kimi, ".kimi-code/mcp.json"),
+            ("kilo", Harness::Kilo, ".config/kilo/kilo.json"),
+            ("qodercli", Harness::Qodercli, ".qoder/mcp.json"),
+            ("qwen", Harness::Qwen, ".qwen/settings.json"),
+            ("mastracode", Harness::Mastracode, ".mastracode/mcp.json"),
+            ("letta", Harness::Letta, ".letta/settings.json"),
+            ("kiro", Harness::Kiro, ".kiro/settings/mcp.json"),
+            ("kiro-cli", Harness::Kiro, ".kiro/settings/mcp.json"),
+            ("amp", Harness::Amp, ".config/amp/settings.json"),
+            ("maki", Harness::Maki, ".config/maki/mcp.json"),
+            ("muse", Harness::Muse, ".config/muse/mcp.json"),
+            ("antigravity-cli", Harness::Agy, ".agy/mcp.json"),
+            ("openclaw", Harness::Openclaw, ".openclaw/openclaw.json"),
+        ];
+
+        for (idx, (bin_name, expected_harness, expected_rel_target)) in bin_cases.iter().enumerate()
+        {
+            let home = root.join(format!("home-bin-{idx}"));
+            let bin_dir = root.join(format!("bin-{idx}"));
+            std::fs::create_dir_all(&home).unwrap();
+            create_mock_bin(&bin_dir, bin_name);
+
+            let detected = detect_installed_harnesses(&home, Some(&bin_dir.to_string_lossy()));
+            assert_eq!(
+                detected.len(),
+                1,
+                "expected exactly 1 harness for binary {bin_name}, got {detected:?}"
+            );
+            assert_eq!(detected[0].harness, *expected_harness);
+            assert!(detected[0].binary_found);
+            assert!(!detected[0].config_dir_exists);
+            assert_eq!(detected[0].target_path, home.join(expected_rel_target));
+        }
+
+        // 2. Detect each harness individually via its home config dir, ignoring uninstalled ones
+        let dir_cases: &[(&str, Harness, &str)] = &[
+            (".omp/agent", Harness::Omp, ".omp/agent/models.json"),
+            (".gemini", Harness::Gemini, ".gemini/settings.json"),
+            (".copilot", Harness::Copilot, ".copilot/mcp-config.json"),
+            (".config/devin", Harness::Devin, ".config/devin/mcp.json"),
+            (".factory", Harness::Droid, ".factory/mcp.json"),
+            (".kimi-code", Harness::Kimi, ".kimi-code/mcp.json"),
+            (".kimi", Harness::Kimi, ".kimi/mcp.json"),
+            (".config/kilo", Harness::Kilo, ".config/kilo/kilo.json"),
+            (".qoder", Harness::Qodercli, ".qoder/mcp.json"),
+            (".qwen", Harness::Qwen, ".qwen/settings.json"),
+            (".mastracode", Harness::Mastracode, ".mastracode/mcp.json"),
+            (".letta", Harness::Letta, ".letta/settings.json"),
+            (".kiro", Harness::Kiro, ".kiro/settings/mcp.json"),
+            (".config/amp", Harness::Amp, ".config/amp/settings.json"),
+            (".config/maki", Harness::Maki, ".config/maki/mcp.json"),
+            (".config/muse", Harness::Muse, ".config/muse/mcp.json"),
+            (".openclaw", Harness::Openclaw, ".openclaw/openclaw.json"),
+            (".cline", Harness::Cline, "VS Code Cline Provider Settings"),
+        ];
+
+        for (idx, (dir_rel, expected_harness, expected_rel_target)) in dir_cases.iter().enumerate()
+        {
+            let home = root.join(format!("home-dir-{idx}"));
+            std::fs::create_dir_all(home.join(dir_rel)).unwrap();
+
+            let detected = detect_installed_harnesses(&home, None);
+            assert_eq!(
+                detected.len(),
+                1,
+                "expected exactly 1 harness for dir {dir_rel}, got {detected:?}"
+            );
+            assert_eq!(detected[0].harness, *expected_harness);
+            assert!(!detected[0].binary_found);
+            assert!(detected[0].config_dir_exists);
+            assert_eq!(
+                detected[0].target_path,
+                if *expected_harness == Harness::Cline {
+                    PathBuf::from(*expected_rel_target)
+                } else {
+                    home.join(expected_rel_target)
+                }
+            );
+        }
+
+        // 3. Verify ~/.gemini/config detects agy alongside gemini
+        let home_gemini_cfg = root.join("home-gemini-cfg");
+        std::fs::create_dir_all(home_gemini_cfg.join(".gemini/config")).unwrap();
+        let detected_gem = detect_installed_harnesses(&home_gemini_cfg, None);
+        let gem_ids: Vec<Harness> = detected_gem.iter().map(|d| d.harness).collect();
+        assert_eq!(gem_ids, vec![Harness::Agy, Harness::Gemini]);
+
+        // 4. Verify kilo picks opencode.json when present and kilo.json is absent
+        let home_kilo_oc = root.join("home-kilo-oc");
+        std::fs::create_dir_all(home_kilo_oc.join(".config/kilo")).unwrap();
+        std::fs::write(home_kilo_oc.join(".config/kilo/opencode.json"), "{}\n").unwrap();
+        let detected_kilo = detect_installed_harnesses(&home_kilo_oc, None);
+        assert_eq!(detected_kilo.len(), 1);
+        assert_eq!(detected_kilo[0].harness, Harness::Kilo);
+        assert_eq!(
+            detected_kilo[0].target_path,
+            home_kilo_oc.join(".config/kilo/opencode.json")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_codex_dual_proxy_and_mcp_idempotent() {
+        let root = make_temp_dir("codex-dual");
+        let home = root.join("home");
+        let token = "fylgia_local_codex0123456789abcdef01234567";
+        seed_proxy_token(&home, token);
+
+        // Existing codex config that already has [model_providers.fylgia] (upgrade case) + user config
+        let codex_path = home.join(".codex/config.toml");
+        std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        let codex_orig = "model = \"o3\"\n\n\
+            [model_providers.fylgia]\n\
+            name = \"Fylgia Sidecar\"\n\
+            base_url = \"http://127.0.0.1:11435/v1\"\n\
+            env_key = \"FYLGIA_PROXY_API_KEY\"\n\
+            wire_api = \"responses\"\n\n\
+            [mcp_servers.docs]\n\
+            command = \"docs-mcp\"\n";
+        std::fs::write(&codex_path, codex_orig).unwrap();
+
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 11435,
+            only: Vec::new(),
+        };
+        let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out1 = Vec::new();
+        let first =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut in1, &mut out1).unwrap();
+
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(first.mcp_entries.len(), 1);
+        assert!(matches!(
+            first.entries[0].outcome,
+            WireOutcome::Updated { .. }
+        ));
+        assert!(matches!(
+            first.mcp_entries[0].outcome,
+            WireOutcome::Updated { .. }
+        ));
+
+        let codex_raw = std::fs::read_to_string(&codex_path).unwrap();
+        let parsed: toml::Table = toml::from_str(&codex_raw).unwrap();
+        assert_eq!(parsed["model"].as_str(), Some("o3"));
+        assert_eq!(
+            parsed["model_providers"]["fylgia"]["base_url"].as_str(),
+            Some("http://127.0.0.1:11435/v1")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["docs"]["command"].as_str(),
+            Some("docs-mcp")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["fylgia"]["command"].as_str(),
+            Some("fylgia")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["fylgia"]["args"].as_array().unwrap(),
+            &vec![toml::Value::String("mcp-server".to_string())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&codex_path)).unwrap(),
+            codex_orig
+        );
+
+        // Second run must be idempotent
+        let mut in2 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out2 = Vec::new();
+        let second =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut in2, &mut out2).unwrap();
+        assert!(matches!(
+            second.entries[0].outcome,
+            WireOutcome::AlreadyWired
+        ));
+        assert!(matches!(
+            second.mcp_entries[0].outcome,
+            WireOutcome::AlreadyWired
+        ));
+        assert_eq!(std::fs::read_to_string(&codex_path).unwrap(), codex_raw);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wire_new_herdr_harnesses_non_destructive_json_merge() {
+        let root = make_temp_dir("herdr-merge");
+        let home = root.join("home");
+        let token = "fylgia_local_herdr0123456789abcdef01234567";
+        seed_proxy_token(&home, token);
+
+        // 1. Seed omp (dual proxy + MCP)
+        let omp_models = home.join(".omp/agent/models.json");
+        let omp_mcp = home.join(".omp/agent/mcp.json");
+        std::fs::create_dir_all(omp_models.parent().unwrap()).unwrap();
+        let omp_models_orig = r#"{
+  "defaultProvider": "openai",
+  "providers": { "openai": { "apiKey": "sk-omp" } }
+}
+"#;
+        let omp_mcp_orig = r#"{
+  "mcpServers": { "fs": { "command": "npx", "args": ["fs"] } }
+}
+"#;
+        std::fs::write(&omp_models, omp_models_orig).unwrap();
+        std::fs::write(&omp_mcp, omp_mcp_orig).unwrap();
+
+        // 2. Seed kilo (dual OpenCode-compatible proxy + MCP)
+        let kilo_path = home.join(".config/kilo/kilo.json");
+        std::fs::create_dir_all(kilo_path.parent().unwrap()).unwrap();
+        let kilo_orig = r#"{
+  "theme": "nord",
+  "provider": { "anthropic": { "options": { "apiKey": "sk-kilo" } } },
+  "mcp": { "existing": { "type": "local", "command": ["echo"] } }
+}
+"#;
+        std::fs::write(&kilo_path, kilo_orig).unwrap();
+
+        // 3. Seed amp (uses "amp.mcpServers")
+        let amp_path = home.join(".config/amp/settings.json");
+        std::fs::create_dir_all(amp_path.parent().unwrap()).unwrap();
+        let amp_orig = r#"{
+  "amp.tab.enabled": true,
+  "amp.mcpServers": {
+    "playwright": { "command": "npx", "args": ["@playwright/mcp"] }
+  }
+}
+"#;
+        std::fs::write(&amp_path, amp_orig).unwrap();
+
+        // 4. Seed all remaining standard mcpServers harnesses
+        let standard_mcp_targets: &[(Harness, &str)] = &[
+            (Harness::Copilot, ".copilot/mcp-config.json"),
+            (Harness::Gemini, ".gemini/settings.json"),
+            (Harness::Droid, ".factory/mcp.json"),
+            (Harness::Kiro, ".kiro/settings/mcp.json"),
+            (Harness::Letta, ".letta/settings.json"),
+            (Harness::Qwen, ".qwen/settings.json"),
+            (Harness::Kimi, ".kimi-code/mcp.json"),
+            (Harness::Devin, ".config/devin/mcp.json"),
+            (Harness::Qodercli, ".qoder/mcp.json"),
+            (Harness::Mastracode, ".mastracode/mcp.json"),
+            (Harness::Maki, ".config/maki/mcp.json"),
+            (Harness::Muse, ".config/muse/mcp.json"),
+        ];
+
+        let mut orig_contents = Vec::new();
+        for (h, rel) in standard_mcp_targets {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let orig = format!(
+                "{{\n  \"customFlag\": \"{}\",\n  \"mcpServers\": {{\n    \"existing\": {{ \"command\": \"existing-mcp\", \"args\": [] }}\n  }}\n}}\n",
+                h.as_str()
+            );
+            std::fs::write(&p, &orig).unwrap();
+            orig_contents.push((*h, p, orig));
+        }
+
+        // Dry run first -> zero writes
+        let dry_args = WireArgs {
+            dry_run: true,
+            yes: true,
+            port: 12435,
+            only: Vec::new(),
+        };
+        let mut dry_in = std::io::Cursor::new(Vec::<u8>::new());
+        let mut dry_out = Vec::new();
+        let dry_report = execute_wire_with(
+            &dry_args,
+            &home,
+            None,
+            false,
+            |_| None,
+            &mut dry_in,
+            &mut dry_out,
+        )
+        .unwrap();
+        assert_eq!(dry_report.entries.len(), 2); // omp, kilo
+        assert_eq!(dry_report.mcp_entries.len(), 15); // omp + kilo + amp + 12 standard
+        assert!(!backup_path_for(&omp_models).exists());
+        assert!(!backup_path_for(&kilo_path).exists());
+        assert!(!backup_path_for(&amp_path).exists());
+        for (_, p, orig) in &orig_contents {
+            assert_eq!(&std::fs::read_to_string(p).unwrap(), orig);
+            assert!(!backup_path_for(p).exists());
+        }
+
+        // Real run
+        let args = WireArgs {
+            dry_run: false,
+            yes: true,
+            port: 12435,
+            only: Vec::new(),
+        };
+        let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out1 = Vec::new();
+        let report =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut in1, &mut out1).unwrap();
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.mcp_entries.len(), 15);
+        assert!(report
+            .entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::Updated { .. })));
+        assert!(report
+            .mcp_entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::Updated { .. })));
+
+        // Verify omp proxy + MCP + 0600 backups
+        let omp_m: Value =
+            serde_json::from_str(&std::fs::read_to_string(&omp_models).unwrap()).unwrap();
+        assert_eq!(omp_m["defaultProvider"], "openai");
+        assert_eq!(omp_m["providers"]["openai"]["apiKey"], "sk-omp");
+        assert_eq!(
+            omp_m["providers"]["fylgia"]["baseUrl"],
+            "http://127.0.0.1:12435/v1"
+        );
+        assert_eq!(omp_m["providers"]["fylgia"]["apiKey"], token);
+        let omp_mcp_v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&omp_mcp).unwrap()).unwrap();
+        assert_eq!(omp_mcp_v["mcpServers"]["fs"]["command"], "npx");
+        assert_eq!(omp_mcp_v["mcpServers"]["fylgia"]["command"], "fylgia");
+        assert_eq!(
+            omp_mcp_v["mcpServers"]["fylgia"]["args"],
+            json!(["mcp-server"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&omp_models)).unwrap(),
+            omp_models_orig
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&omp_mcp)).unwrap(),
+            omp_mcp_orig
+        );
+        #[cfg(unix)]
+        {
+            assert_mode_0600(&omp_models);
+            assert_mode_0600(&backup_path_for(&omp_models));
+            assert_mode_0600(&backup_path_for(&omp_mcp));
+        }
+
+        // Verify kilo dual OpenCode-compatible merge + 0600
+        let kilo_v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&kilo_path).unwrap()).unwrap();
+        assert_eq!(kilo_v["theme"], "nord");
+        assert_eq!(
+            kilo_v["provider"]["anthropic"]["options"]["apiKey"],
+            "sk-kilo"
+        );
+        assert_eq!(
+            kilo_v["provider"]["fylgia"]["options"]["baseURL"],
+            "http://127.0.0.1:12435/v1"
+        );
+        assert_eq!(kilo_v["provider"]["fylgia"]["options"]["apiKey"], token);
+        assert_eq!(kilo_v["mcp"]["existing"]["type"], "local");
+        assert_eq!(kilo_v["mcp"]["fylgia"]["type"], "local");
+        assert_eq!(
+            kilo_v["mcp"]["fylgia"]["command"],
+            json!(["fylgia", "mcp-server"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&kilo_path)).unwrap(),
+            kilo_orig
+        );
+        #[cfg(unix)]
+        {
+            assert_mode_0600(&kilo_path);
+            assert_mode_0600(&backup_path_for(&kilo_path));
+        }
+
+        // Verify amp ("amp.mcpServers")
+        let amp_v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&amp_path).unwrap()).unwrap();
+        assert_eq!(amp_v["amp.tab.enabled"], true);
+        assert_eq!(amp_v["amp.mcpServers"]["playwright"]["command"], "npx");
+        assert_eq!(amp_v["amp.mcpServers"]["fylgia"]["command"], "fylgia");
+        assert_eq!(
+            amp_v["amp.mcpServers"]["fylgia"]["args"],
+            json!(["mcp-server"])
+        );
+        assert!(amp_v.get("mcpServers").is_none());
+        assert_eq!(
+            std::fs::read_to_string(backup_path_for(&amp_path)).unwrap(),
+            amp_orig
+        );
+
+        // Verify all 12 standard mcpServers harnesses
+        for (h, p, orig) in &orig_contents {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            assert_eq!(v["customFlag"], h.as_str());
+            assert_eq!(v["mcpServers"]["existing"]["command"], "existing-mcp");
+            assert_eq!(v["mcpServers"]["fylgia"]["command"], "fylgia");
+            assert_eq!(v["mcpServers"]["fylgia"]["args"], json!(["mcp-server"]));
+            assert_eq!(&std::fs::read_to_string(backup_path_for(p)).unwrap(), orig);
+        }
+
+        // Verify qwen note in report
+        let summary = format_wire_report(&report);
+        assert!(summary.contains("OPENAI_BASE_URL=http://127.0.0.1:12435/v1"));
+
+        // Idempotent rerun
+        let mut in2 = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out2 = Vec::new();
+        let second =
+            execute_wire_with(&args, &home, None, false, |_| None, &mut in2, &mut out2).unwrap();
+        assert!(second
+            .entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::AlreadyWired)));
+        assert!(second
+            .mcp_entries
+            .iter()
+            .all(|e| matches!(e.outcome, WireOutcome::AlreadyWired)));
+
+        // Also verify kimi fallback (~/.kimi/mcp.json when ~/.kimi exists and ~/.kimi-code does not)
+        let home_kimi = root.join("home-kimi");
+        let kimi_alt = home_kimi.join(".kimi/mcp.json");
+        std::fs::create_dir_all(kimi_alt.parent().unwrap()).unwrap();
+        let kimi_alt_orig = "{\"mcpServers\":{\"other\":{\"command\":\"x\"}}}\n";
+        std::fs::write(&kimi_alt, kimi_alt_orig).unwrap();
+        let mut in_k = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out_k = Vec::new();
+        let rep_k = execute_wire_with(
+            &args,
+            &home_kimi,
+            None,
+            false,
+            |_| None,
+            &mut in_k,
+            &mut out_k,
+        )
+        .unwrap();
+        assert_eq!(rep_k.mcp_entries.len(), 1);
+        assert_eq!(rep_k.mcp_entries[0].harness, Harness::Kimi);
+        assert_eq!(rep_k.mcp_entries[0].target_path, kimi_alt);
+        let kimi_v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&kimi_alt).unwrap()).unwrap();
+        assert_eq!(kimi_v["mcpServers"]["other"]["command"], "x");
+        assert_eq!(kimi_v["mcpServers"]["fylgia"]["command"], "fylgia");
 
         let _ = std::fs::remove_dir_all(&root);
     }
