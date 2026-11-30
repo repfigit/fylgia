@@ -214,6 +214,79 @@ pub fn normalize_client_id(raw: &str) -> String {
     }
 }
 
+/// Per-device monotonic G-Counter spend slot for a UTC day or month.
+///
+/// Costs are represented in integer micro-USD (`1 USD = 1_000_000 micro_usd`)
+/// so component-wise `max` merges across peers are exact, associative,
+/// commutative, and idempotent without floating-point drift.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSpendSlot {
+    #[serde(default)]
+    pub micro_usd: u64,
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub seq: u64,
+}
+
+impl DeviceSpendSlot {
+    /// Convert integer micro-USD into USD (`f64`).
+    pub fn usd(&self) -> f64 {
+        self.micro_usd as f64 / 1_000_000.0
+    }
+
+    /// Component-wise G-Counter `max` merge. Returns `true` if any field increased.
+    fn merge_max(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if other.micro_usd > self.micro_usd {
+            self.micro_usd = other.micro_usd;
+            changed = true;
+        }
+        if other.calls > self.calls {
+            self.calls = other.calls;
+            changed = true;
+        }
+        if other.tokens > self.tokens {
+            self.tokens = other.tokens;
+            changed = true;
+        }
+        if other.seq > self.seq {
+            self.seq = other.seq;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Compact CRDT digest broadcast by a device for its current UTC day and month.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetSpendDigest {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub day: String,
+    #[serde(default)]
+    pub day_slot: DeviceSpendSlot,
+    #[serde(default)]
+    pub month: String,
+    #[serde(default)]
+    pub month_slot: DeviceSpendSlot,
+}
+
+fn usd_to_micro(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    let scaled = (usd * 1_000_000.0).round();
+    if scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        scaled as u64
+    }
+}
+
 /// Structured spend report for status/IPC/proxy endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpendReportData {
@@ -238,6 +311,13 @@ pub struct SpendReportData {
     pub by_client: BTreeMap<String, ClientSpendSummary>,
     pub estimated_frontier_baseline_usd: f64,
     pub estimated_savings_usd: f64,
+    #[serde(default)]
+    pub fleet_spent_today_usd: f64,
+    #[serde(default)]
+    pub fleet_spent_month_usd: f64,
+    /// Per-device accumulated spend for the current UTC month (local + merged peers).
+    #[serde(default)]
+    pub by_device: BTreeMap<String, DeviceSpendSlot>,
 }
 
 /// Alias for structured spend report used by audit/telemetry modules.
@@ -361,6 +441,9 @@ struct DaySpend {
     /// Per-client spend attribution for this UTC day.
     #[serde(default)]
     by_client: BTreeMap<String, ClientSpendSummary>,
+    /// Monotonic local sequence counter for CRDT digest emission.
+    #[serde(default)]
+    local_seq: u64,
 }
 
 /// A single UTC month's (`YYYY-MM`) accumulated spend.
@@ -380,6 +463,9 @@ struct MonthSpend {
     calls: u64,
     #[serde(default)]
     by_client: BTreeMap<String, ClientSpendSummary>,
+    /// Monotonic local sequence counter for CRDT digest emission.
+    #[serde(default)]
+    local_seq: u64,
 }
 
 /// On-disk record. Keyed by ISO date (YYYY-MM-DD, UTC) and UTC month (YYYY-MM).
@@ -389,6 +475,18 @@ struct SpendRecord {
     days: HashMap<String, DaySpend>,
     #[serde(default)]
     months: HashMap<String, MonthSpend>,
+    /// UTC day (`YYYY-MM-DD`) corresponding to `peer_day_spend`.
+    #[serde(default)]
+    peer_day: String,
+    /// Per-device peer G-Counter slots for the current UTC day.
+    #[serde(default)]
+    peer_day_spend: BTreeMap<String, DeviceSpendSlot>,
+    /// UTC month (`YYYY-MM`) corresponding to `peer_month_spend`.
+    #[serde(default)]
+    peer_month: String,
+    /// Per-device peer G-Counter slots for the current UTC month.
+    #[serde(default)]
+    peer_month_spend: BTreeMap<String, DeviceSpendSlot>,
 }
 
 impl SpendRecord {
@@ -449,6 +547,7 @@ struct SpendGrant {
 #[derive(Debug, Default)]
 struct SpendInner {
     record: SpendRecord,
+    local_device_id: Option<String>,
     in_flight: HashMap<u64, InFlightReservation>,
     next_reservation_id: u64,
     recent_settled: VecDeque<VelocitySample>,
@@ -548,6 +647,57 @@ impl SpendInner {
             .and_then(|m| m.by_client.get(client_id))
             .map(|c| c.cost_usd)
             .unwrap_or(0.0)
+    }
+
+    fn rollover_peer_periods(&mut self, today: &str, month: &str) {
+        if self.record.peer_day != today {
+            self.record.peer_day_spend.clear();
+            self.record.peer_day = today.to_string();
+        }
+        if self.record.peer_month != month {
+            self.record.peer_month_spend.clear();
+            self.record.peer_month = month.to_string();
+        }
+    }
+
+    fn peer_spent_today_usd(&self) -> f64 {
+        self.record.peer_day_spend.values().map(|s| s.usd()).sum()
+    }
+
+    fn peer_spent_month_usd(&self) -> f64 {
+        self.record.peer_month_spend.values().map(|s| s.usd()).sum()
+    }
+
+    fn fleet_spent_today_usd(&self, today: &str) -> f64 {
+        self.spent_today_usd(today) + self.peer_spent_today_usd()
+    }
+
+    fn fleet_spent_month_usd(&self, month: &str) -> f64 {
+        self.spent_month_usd(month) + self.peer_spent_month_usd()
+    }
+
+    fn local_day_slot(&self, today: &str) -> DeviceSpendSlot {
+        match self.record.days.get(today) {
+            Some(day) => DeviceSpendSlot {
+                micro_usd: usd_to_micro(day.cost_usd),
+                calls: day.calls,
+                tokens: day.prompt_tokens.saturating_add(day.completion_tokens),
+                seq: day.local_seq.max(day.calls),
+            },
+            None => DeviceSpendSlot::default(),
+        }
+    }
+
+    fn local_month_slot(&self, month: &str) -> DeviceSpendSlot {
+        match self.record.months.get(month) {
+            Some(m) => DeviceSpendSlot {
+                micro_usd: usd_to_micro(m.cost_usd),
+                calls: m.calls,
+                tokens: m.prompt_tokens.saturating_add(m.completion_tokens),
+                seq: m.local_seq.max(m.calls),
+            },
+            None => DeviceSpendSlot::default(),
+        }
     }
 }
 
@@ -765,6 +915,120 @@ impl SpendTracker {
         }
     }
 
+    /// Configure the local device identifier used for fleet spend CRDT digests.
+    #[allow(dead_code)]
+    pub fn set_local_device_id(&self, device_id: &str) {
+        let trimmed = device_id.trim();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.local_device_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    /// Builder convenience for setting the local device identifier.
+    #[allow(dead_code)]
+    pub fn with_local_device_id(self, device_id: &str) -> Self {
+        self.set_local_device_id(device_id);
+        self
+    }
+
+    /// Export this device's current UTC day and month G-Counter slot digest.
+    #[allow(dead_code)]
+    pub fn export_fleet_digest(&self, local_device_id: &str) -> FleetSpendDigest {
+        let trimmed = local_device_id.trim();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.local_device_id.is_none() && !trimmed.is_empty() {
+            inner.local_device_id = Some(trimmed.to_string());
+        }
+        let (today, month) = Self::day_and_month_keys(inner.now_utc());
+        inner.rollover_peer_periods(&today, &month);
+        FleetSpendDigest {
+            device_id: trimmed.to_string(),
+            day: today.clone(),
+            day_slot: inner.local_day_slot(&today),
+            month: month.clone(),
+            month_slot: inner.local_month_slot(&month),
+        }
+    }
+
+    /// Merge a peer's [`FleetSpendDigest`] using component-wise `max` per
+    /// `(period, device_id)` G-Counter slot.
+    ///
+    /// Strictly idempotent and immune to replays or out-of-order delivery.
+    /// Ignores digests for empty/local device IDs or non-current days/months.
+    /// Returns `true` if any local peer slot increased.
+    #[allow(dead_code)]
+    pub fn merge_peer_digest(&self, digest: &FleetSpendDigest) -> bool {
+        let peer_id = digest.device_id.trim();
+        if peer_id.is_empty() {
+            return false;
+        }
+
+        let (changed, json) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner
+                .local_device_id
+                .as_deref()
+                .is_some_and(|local_id| local_id == peer_id)
+            {
+                return false;
+            }
+
+            let (today, month) = Self::day_and_month_keys(inner.now_utc());
+            inner.rollover_peer_periods(&today, &month);
+
+            let mut changed = false;
+
+            if digest.day == today && digest.day_slot != DeviceSpendSlot::default() {
+                let slot = inner
+                    .record
+                    .peer_day_spend
+                    .entry(peer_id.to_string())
+                    .or_default();
+                if slot.merge_max(&digest.day_slot) {
+                    changed = true;
+                }
+            }
+
+            if digest.month == month && digest.month_slot != DeviceSpendSlot::default() {
+                let slot = inner
+                    .record
+                    .peer_month_spend
+                    .entry(peer_id.to_string())
+                    .or_default();
+                if slot.merge_max(&digest.month_slot) {
+                    changed = true;
+                }
+            }
+
+            let json = if changed && self.path.is_some() {
+                serde_json::to_string_pretty(&inner.record).ok()
+            } else {
+                None
+            };
+            (changed, json)
+        };
+
+        if let (Some(path), Some(payload)) = (&self.path, json) {
+            if let Err(e) = write_atomic_0600(path, &payload) {
+                warn!("Failed to persist merged fleet spend digest: {}", e);
+            }
+        }
+
+        changed
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_utc(&self, dt: Option<DateTime<Utc>>) {
         let mut inner = self
@@ -812,6 +1076,7 @@ impl SpendTracker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (today, month) = Self::day_and_month_keys(inner.now_utc());
         inner.prune(now);
+        inner.rollover_peer_periods(&today, &month);
 
         if limits.runaway_max_repeat_failures > 0
             && inner.consecutive_failures >= limits.runaway_max_repeat_failures
@@ -833,7 +1098,7 @@ impl SpendTracker {
             });
         }
 
-        let spent_today = inner.spent_today_usd(&today);
+        let spent_today = inner.fleet_spent_today_usd(&today);
         let in_flight = inner.in_flight_total_usd();
         let projected_usd = spent_today + in_flight + worst_case_usd;
 
@@ -844,7 +1109,7 @@ impl SpendTracker {
             });
         }
 
-        let spent_month = inner.spent_month_usd(&month);
+        let spent_month = inner.fleet_spent_month_usd(&month);
         let projected_month_usd = spent_month + in_flight + worst_case_usd;
         if inner.monthly_budget_usd > 0.0 && projected_month_usd > inner.monthly_budget_usd {
             return Err(SpendBlockReason::HardCeilingExceeded {
@@ -953,17 +1218,18 @@ impl SpendTracker {
 
         {
             let day = inner.record.days.entry(today).or_default();
-            day.cost_usd += actual_cost;
+            day.cost_usd += actual_cost.max(0.0);
             day.prompt_tokens += total_prompt;
             day.completion_tokens += usage.output_tokens;
             day.cache_read_tokens += usage.cache_read_tokens;
             day.cache_creation_tokens += usage.cache_creation_tokens;
             day.calls += 1;
+            day.local_seq = day.local_seq.max(day.calls).saturating_add(1);
             day.estimated_frontier_baseline_usd += baseline_cost;
 
             let tier_stats = day.tiers.entry(tier.as_str().to_string()).or_default();
             tier_stats.calls += 1;
-            tier_stats.cost_usd += actual_cost;
+            tier_stats.cost_usd += actual_cost.max(0.0);
             tier_stats.prompt_tokens += total_prompt;
             tier_stats.completion_tokens += usage.output_tokens;
             tier_stats.cache_read_tokens += usage.cache_read_tokens;
@@ -977,12 +1243,16 @@ impl SpendTracker {
 
         {
             let month_entry = inner.record.months.entry(month).or_default();
-            month_entry.cost_usd += actual_cost;
+            month_entry.cost_usd += actual_cost.max(0.0);
             month_entry.prompt_tokens += total_prompt;
             month_entry.completion_tokens += usage.output_tokens;
             month_entry.cache_read_tokens += usage.cache_read_tokens;
             month_entry.cache_creation_tokens += usage.cache_creation_tokens;
             month_entry.calls += 1;
+            month_entry.local_seq = month_entry
+                .local_seq
+                .max(month_entry.calls)
+                .saturating_add(1);
             month_entry
                 .by_client
                 .entry(client_key)
@@ -1076,6 +1346,7 @@ impl SpendTracker {
             {
                 let day = inner.record.days.entry(today).or_default();
                 day.estimated_frontier_baseline_usd += baseline_cost;
+                day.local_seq = day.local_seq.max(day.calls).saturating_add(1);
                 let tier_stats = day.tiers.entry(tier.as_str().to_string()).or_default();
                 tier_stats.calls += 1;
                 tier_stats.prompt_tokens += prompt_tokens;
@@ -1090,6 +1361,10 @@ impl SpendTracker {
                 month_entry.prompt_tokens += prompt_tokens;
                 month_entry.completion_tokens += completion_tokens;
                 month_entry.calls += 1;
+                month_entry.local_seq = month_entry
+                    .local_seq
+                    .max(month_entry.calls)
+                    .saturating_add(1);
                 month_entry
                     .by_client
                     .entry(client_key)
@@ -1154,6 +1429,7 @@ impl SpendTracker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (today, month) = Self::day_and_month_keys(inner.now_utc());
         inner.prune(now);
+        inner.rollover_peer_periods(&today, &month);
         Self::compute_pacing(&inner, &today, &month, now, limits)
     }
 
@@ -1176,13 +1452,13 @@ impl SpendTracker {
         }
 
         let in_flight = inner.in_flight_total_usd();
-        let projected = inner.spent_today_usd(today) + in_flight;
+        let projected = inner.fleet_spent_today_usd(today) + in_flight;
         if limits.hard_ceiling_daily_usd > 0.0 && projected >= limits.hard_ceiling_daily_usd {
             return BudgetPacingState::HardCeiling;
         }
 
         if inner.monthly_budget_usd > 0.0
-            && inner.spent_month_usd(month) + in_flight >= inner.monthly_budget_usd
+            && inner.fleet_spent_month_usd(month) + in_flight >= inner.monthly_budget_usd
         {
             return BudgetPacingState::HardCeiling;
         }
@@ -1230,9 +1506,12 @@ impl SpendTracker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (today, month) = Self::day_and_month_keys(inner.now_utc());
         inner.prune(now);
+        inner.rollover_peer_periods(&today, &month);
 
         let spent_today_usd = inner.spent_today_usd(&today);
         let spent_month_usd = inner.spent_month_usd(&month);
+        let fleet_spent_today_usd = inner.fleet_spent_today_usd(&today);
+        let fleet_spent_month_usd = inner.fleet_spent_month_usd(&month);
         let monthly_budget_usd = inner.monthly_budget_usd;
         let in_flight_usd = inner.in_flight_total_usd();
         let velocity_5m_usd = inner.velocity_5m_usd(now);
@@ -1254,6 +1533,15 @@ impl SpendTracker {
             .get(&month)
             .map(|m| m.by_client.clone())
             .unwrap_or_default();
+        let mut by_device = inner.record.peer_month_spend.clone();
+        let local_month_slot = inner.local_month_slot(&month);
+        if local_month_slot != DeviceSpendSlot::default() || inner.local_device_id.is_some() {
+            let local_key = inner
+                .local_device_id
+                .clone()
+                .unwrap_or_else(|| "local".to_string());
+            by_device.insert(local_key, local_month_slot);
+        }
         let estimated_savings_usd = (estimated_frontier_baseline_usd - spent_today_usd).max(0.0);
 
         SpendReportData {
@@ -1274,6 +1562,9 @@ impl SpendTracker {
             by_client,
             estimated_frontier_baseline_usd,
             estimated_savings_usd,
+            fleet_spent_today_usd,
+            fleet_spent_month_usd,
+            by_device,
         }
     }
 
@@ -1318,11 +1609,12 @@ impl SpendTracker {
             let (today, month) = Self::day_and_month_keys(inner.now_utc());
             inner.prune(now);
             {
-                let day = inner.record.days.entry(today).or_default();
-                day.cost_usd += cost;
+                let day = inner.record.days.entry(today.clone()).or_default();
+                day.cost_usd += cost.max(0.0);
                 day.prompt_tokens += prompt_tokens;
                 day.completion_tokens += completion_tokens;
                 day.calls += 1;
+                day.local_seq = day.local_seq.max(day.calls).saturating_add(1);
                 day.estimated_frontier_baseline_usd += baseline;
                 day.by_client
                     .entry(client_key.clone())
@@ -1330,17 +1622,22 @@ impl SpendTracker {
                     .record_usage(usage, cost);
             }
             {
-                let month_entry = inner.record.months.entry(month).or_default();
-                month_entry.cost_usd += cost;
+                let month_entry = inner.record.months.entry(month.clone()).or_default();
+                month_entry.cost_usd += cost.max(0.0);
                 month_entry.prompt_tokens += prompt_tokens;
                 month_entry.completion_tokens += completion_tokens;
                 month_entry.calls += 1;
+                month_entry.local_seq = month_entry
+                    .local_seq
+                    .max(month_entry.calls)
+                    .saturating_add(1);
                 month_entry
                     .by_client
                     .entry(client_key)
                     .or_default()
                     .record_usage(usage, cost);
             }
+            inner.rollover_peer_periods(&today, &month);
             inner.recent_settled.push_back(VelocitySample {
                 at: now,
                 cost_usd: cost,
@@ -1385,6 +1682,30 @@ impl SpendTracker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (_, month) = Self::day_and_month_keys(inner.now_utc());
         inner.spent_month_usd(&month)
+    }
+
+    /// Unified fleet USD spent today (UTC): local spend + merged peer G-Counter slots.
+    #[allow(dead_code)]
+    pub async fn fleet_spent_today_usd(&self) -> f64 {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (today, month) = Self::day_and_month_keys(inner.now_utc());
+        inner.rollover_peer_periods(&today, &month);
+        inner.fleet_spent_today_usd(&today)
+    }
+
+    /// Unified fleet USD spent in the current UTC month (`YYYY-MM`).
+    #[allow(dead_code)]
+    pub async fn fleet_spent_month_usd(&self) -> f64 {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (today, month) = Self::day_and_month_keys(inner.now_utc());
+        inner.rollover_peer_periods(&today, &month);
+        inner.fleet_spent_month_usd(&month)
     }
 
     /// Human-readable summary of today's usage (for status/observability).
@@ -1971,6 +2292,181 @@ mod tests {
         assert!((reloaded.spent_month_usd().await - 1.40).abs() < 1e-6);
         let report = reloaded.report(&limits);
         assert_eq!(report.by_client["legacy-client"].requests, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_fleet_spend_g_counter_idempotent_merge_and_replay_immunity() {
+        use chrono::TimeZone;
+
+        let fixed_now = Utc.with_ymd_and_hms(2026, 4, 14, 15, 0, 0).unwrap();
+        let dev_a = SpendTracker::in_memory().with_local_device_id("dev-a");
+        let dev_b = SpendTracker::in_memory().with_local_device_id("dev-b");
+        dev_a.set_test_utc(Some(fixed_now));
+        dev_b.set_test_utc(Some(fixed_now));
+
+        // Peer A records first call ($0.15)
+        dev_a
+            .record_for_client("sess-a", "gpt-4o-mini", 0, 250_000)
+            .await
+            .unwrap();
+        let digest_a1 = dev_a.export_fleet_digest("dev-a");
+        assert_eq!(digest_a1.device_id, "dev-a");
+        assert_eq!(digest_a1.day_slot.micro_usd, 150_000);
+        assert_eq!(digest_a1.day_slot.calls, 1);
+
+        // First merge succeeds; exact replay is a no-op (zero double counting).
+        assert!(dev_b.merge_peer_digest(&digest_a1));
+        assert!(!dev_b.merge_peer_digest(&digest_a1));
+        assert!(!dev_b.merge_peer_digest(&digest_a1));
+        assert!((dev_b.fleet_spent_today_usd().await - 0.15).abs() < 1e-6);
+        assert!((dev_b.fleet_spent_month_usd().await - 0.15).abs() < 1e-6);
+
+        // Peer A records second call ($0.30 -> cumulative $0.45)
+        dev_a
+            .record_for_client("sess-a", "gpt-4o-mini", 0, 500_000)
+            .await
+            .unwrap();
+        let digest_a2 = dev_a.export_fleet_digest("dev-a");
+        assert_eq!(digest_a2.day_slot.micro_usd, 450_000);
+        assert_eq!(digest_a2.day_slot.calls, 2);
+
+        // Merge newer digest; stale out-of-order digest_a1 is ignored.
+        assert!(dev_b.merge_peer_digest(&digest_a2));
+        assert!(!dev_b.merge_peer_digest(&digest_a1));
+        assert!((dev_b.fleet_spent_today_usd().await - 0.45).abs() < 1e-6);
+
+        // Local device's own digest is ignored on merge.
+        dev_b
+            .record_for_client("sess-b", "gpt-4o-mini", 0, 250_000)
+            .await
+            .unwrap();
+        let digest_b = dev_b.export_fleet_digest("dev-b");
+        assert!(!dev_b.merge_peer_digest(&digest_b));
+
+        // Fleet totals = local ($0.15) + peer A ($0.45) = $0.60, while host-local
+        // spent_today_usd remains $0.15 and velocity/in_flight/failures remain host-local.
+        let mut limits = test_limits();
+        limits.runaway_velocity_usd_5m = 0.35; // Peer A spent $0.45, but B only spent $0.15 locally!
+        limits.hard_ceiling_daily_usd = 0.70;
+        limits.soft_target_daily_usd = 0.0;
+        limits.single_call_confirm_usd = 0.0;
+
+        let report = dev_b.report(&limits);
+        assert!((report.spent_today_usd - 0.15).abs() < 1e-6);
+        assert!((report.fleet_spent_today_usd - 0.60).abs() < 1e-6);
+        assert!((report.fleet_spent_month_usd - 0.60).abs() < 1e-6);
+        assert!((report.velocity_5m_usd - 0.15).abs() < 1e-6);
+        assert_eq!(report.consecutive_failures, 0);
+        assert_eq!(report.by_device.len(), 2);
+        assert_eq!(report.by_device["dev-a"].micro_usd, 450_000);
+        assert_eq!(report.by_device["dev-b"].micro_usd, 150_000);
+
+        // Host-local 5m velocity ($0.15 + $0.06 = $0.21 <= $0.25) and fleet hard ceiling
+        // ($0.60 + $0.06 = $0.66 <= $0.70) allow a $0.06 call, even though peer A spent $0.45.
+        let ok = dev_b
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 100_000, &limits)
+            .unwrap();
+        ok.cancel();
+
+        // A $0.15 call breaches the unified fleet hard ceiling ($0.60 + $0.15 = $0.75 > $0.70).
+        let blocked = dev_b
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 250_000, &limits)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            blocked,
+            SpendBlockReason::HardCeilingExceeded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_fleet_spend_day_and_month_rollover() {
+        use chrono::TimeZone;
+
+        let apr30 = Utc.with_ymd_and_hms(2026, 4, 30, 23, 50, 0).unwrap();
+        let may01 = Utc.with_ymd_and_hms(2026, 5, 1, 0, 5, 0).unwrap();
+        let apr29 = Utc.with_ymd_and_hms(2026, 4, 29, 12, 0, 0).unwrap();
+
+        let dev_a = SpendTracker::in_memory().with_local_device_id("dev-a");
+        let dev_b = SpendTracker::in_memory().with_local_device_id("dev-b");
+
+        dev_a.set_test_utc(Some(apr29));
+        dev_a
+            .record_for_client("c1", "gpt-4o-mini", 0, 250_000)
+            .await
+            .unwrap();
+        let digest_apr29 = dev_a.export_fleet_digest("dev-a");
+
+        // On Apr 30: digest from Apr 29 (older day, same month 2026-04) ignores day_slot
+        // while merging month_slot.
+        dev_b.set_test_utc(Some(apr30));
+        assert!(dev_b.merge_peer_digest(&digest_apr29));
+        assert_eq!(dev_b.fleet_spent_today_usd().await, 0.0);
+        assert!((dev_b.fleet_spent_month_usd().await - 0.15).abs() < 1e-6);
+
+        // On May 1: month rolls over; prior-month digest is ignored completely.
+        dev_b.set_test_utc(Some(may01));
+        assert_eq!(dev_b.fleet_spent_today_usd().await, 0.0);
+        assert_eq!(dev_b.fleet_spent_month_usd().await, 0.0);
+        assert!(!dev_b.merge_peer_digest(&digest_apr29));
+        assert_eq!(dev_b.fleet_spent_month_usd().await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_fleet_spend_backwards_compat_load_and_persistence() {
+        use chrono::TimeZone;
+
+        let dir = std::env::temp_dir().join(format!("mycel-fleet-spend-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spend.json");
+
+        // Legacy JSON without peer_* or local_seq fields.
+        let legacy_json = r#"{
+  "days": {
+    "2026-04-14": {
+      "cost_usd": 0.25,
+      "prompt_tokens": 0,
+      "completion_tokens": 1000,
+      "calls": 1
+    }
+  }
+}"#;
+        std::fs::write(&path, legacy_json).unwrap();
+
+        let apr14 = Utc.with_ymd_and_hms(2026, 4, 14, 12, 0, 0).unwrap();
+        let tracker = SpendTracker::load(path.clone())
+            .await
+            .with_local_device_id("dev-local");
+        tracker.set_test_utc(Some(apr14));
+
+        let peer_digest = FleetSpendDigest {
+            device_id: "dev-peer".to_string(),
+            day: "2026-04-14".to_string(),
+            day_slot: DeviceSpendSlot {
+                micro_usd: 500_000,
+                calls: 2,
+                tokens: 20_000,
+                seq: 2,
+            },
+            month: "2026-04".to_string(),
+            month_slot: DeviceSpendSlot {
+                micro_usd: 750_000,
+                calls: 3,
+                tokens: 30_000,
+                seq: 3,
+            },
+        };
+        assert!(tracker.merge_peer_digest(&peer_digest));
+
+        // Reload from disk and verify peer G-Counter slots persisted.
+        let reloaded = SpendTracker::load(path.clone())
+            .await
+            .with_local_device_id("dev-local");
+        reloaded.set_test_utc(Some(apr14));
+        assert!((reloaded.fleet_spent_today_usd().await - 0.75).abs() < 1e-6);
+        assert!((reloaded.fleet_spent_month_usd().await - 1.00).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

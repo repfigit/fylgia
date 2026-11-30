@@ -24,6 +24,22 @@ const COMPACT_MIN_DEAD_ENTRIES: usize = 64;
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
 
+/// Retention window (in days) for `Forget` tombstones across journal compaction
+/// so offline peers cannot resurrect deleted synced memories.
+pub const TOMBSTONE_GC_DAYS: i64 = 90;
+
+/// Cross-device replication policy for a stored memory.
+///
+/// Sovereign-by-default: records remain [`SyncPolicy::DeviceLocal`] unless
+/// explicitly opted into [`SyncPolicy::Synced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncPolicy {
+    #[default]
+    DeviceLocal,
+    Synced,
+}
+
 /// Visibility scope for a stored memory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -106,6 +122,54 @@ pub struct MemoryRecord {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub dlp_redacted_count: usize,
+    #[serde(default)]
+    pub sync_policy: SyncPolicy,
+    #[serde(default)]
+    pub origin_device_id: String,
+    #[serde(default)]
+    pub hlc_ms: u64,
+}
+
+/// Tombstone emitted when a synced memory is deleted via [`MemoryService::forget`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryTombstone {
+    pub id: String,
+    #[serde(default)]
+    pub deleted_at_hlc_ms: u64,
+    #[serde(default)]
+    pub origin_device_id: String,
+    pub deleted_at: String,
+}
+
+/// Compact anti-entropy digest advertising `Synced` memory and tombstone
+/// versions (`id -> (hlc_ms, origin_device_id, is_tombstone)`).
+///
+/// `DeviceLocal` records and tombstones are never included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemorySyncDigest {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub versions: BTreeMap<String, (u64, String, bool)>,
+}
+
+/// Delta payload of missing/newer `Synced` records and tombstones computed for a peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemorySyncDelta {
+    #[serde(default)]
+    pub upserts: Vec<MemoryRecord>,
+    #[serde(default)]
+    pub tombstones: Vec<MemoryTombstone>,
+}
+
+/// Summary counters returned by [`MemoryService::apply_remote_delta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemoryMergeStats {
+    pub upserts_applied: usize,
+    pub tombstones_applied: usize,
+    pub ignored_stale: usize,
+    pub ignored_device_local: usize,
+    pub dlp_sanitized_remote: usize,
 }
 
 /// Search hit returned by [`MemoryService::search`].
@@ -137,7 +201,39 @@ enum JournalEntry {
     Forget {
         id: String,
         deleted_at: DateTime<Utc>,
+        #[serde(default)]
+        deleted_at_hlc_ms: u64,
+        #[serde(default)]
+        origin_device_id: String,
+        #[serde(default)]
+        sync_policy: SyncPolicy,
     },
+}
+
+#[derive(Debug, Clone)]
+struct StoredTombstone {
+    tombstone: MemoryTombstone,
+    deleted_at_utc: DateTime<Utc>,
+    sync_policy: SyncPolicy,
+}
+
+fn wall_clock_ms() -> u64 {
+    let ms = Utc::now().timestamp_millis();
+    if ms <= 0 {
+        1
+    } else {
+        ms as u64
+    }
+}
+
+/// Total order for LWW-Element-Set: `(hlc_ms, is_tombstone, origin_device_id)`.
+///
+/// Tombstones strictly win over equal-HLC upserts regardless of `origin_device_id`,
+/// while strictly higher HLC wins across all operations and `origin_device_id`
+/// breaks ties deterministically between concurrent operations of the same kind.
+#[inline]
+fn crdt_version(hlc_ms: u64, origin_device_id: &str, is_tombstone: bool) -> (u64, bool, &str) {
+    (hlc_ms, is_tombstone, origin_device_id)
 }
 
 /// Pure-Rust in-memory BM25 inverted index over active memory records.
@@ -308,9 +404,46 @@ pub fn tokenize(text: &str) -> Vec<String> {
 #[derive(Debug)]
 struct MemoryStoreState {
     path: PathBuf,
+    local_device_id: String,
+    last_hlc_ms: u64,
     records: HashMap<String, MemoryRecord>,
+    tombstones: HashMap<String, StoredTombstone>,
     index: Bm25Index,
     journal_entries: usize,
+}
+
+impl MemoryStoreState {
+    fn next_hlc_ms(&mut self) -> u64 {
+        let wall = wall_clock_ms();
+        let next = wall.max(self.last_hlc_ms.saturating_add(1));
+        self.last_hlc_ms = next;
+        next
+    }
+
+    fn observe_hlc_ms(&mut self, remote_hlc_ms: u64) {
+        let wall = wall_clock_ms();
+        self.last_hlc_ms = self.last_hlc_ms.max(wall).max(remote_hlc_ms);
+    }
+
+    fn current_version(&self, id: &str) -> Option<(u64, bool, &str)> {
+        let rec_ver = self
+            .records
+            .get(id)
+            .map(|r| crdt_version(r.hlc_ms, &r.origin_device_id, false));
+        let tomb_ver = self.tombstones.get(id).map(|t| {
+            crdt_version(
+                t.tombstone.deleted_at_hlc_ms,
+                &t.tombstone.origin_device_id,
+                true,
+            )
+        });
+        match (rec_ver, tomb_ver) {
+            (Some(rv), Some(tv)) => Some(rv.max(tv)),
+            (Some(rv), None) => Some(rv),
+            (None, Some(tv)) => Some(tv),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Local-first memory service backed by an append-only/compacted JSONL journal
@@ -365,12 +498,47 @@ impl MemoryService {
 
     /// Open (or create) a [`MemoryService`] at `path` with a custom [`DlpScanner`].
     pub async fn open_with_scanner(path: impl Into<PathBuf>, scanner: DlpScanner) -> Result<Self> {
+        Self::open_for_device(path, scanner, "local").await
+    }
+
+    /// Open (or create) a [`MemoryService`] at `path` bound to a specific mesh `device_id`.
+    #[allow(dead_code)]
+    pub async fn open_for_device(
+        path: impl Into<PathBuf>,
+        scanner: DlpScanner,
+        device_id: impl Into<String>,
+    ) -> Result<Self> {
         let path = path.into();
-        let loaded = tokio::task::spawn_blocking(move || load_store(&path)).await??;
+        let trimmed = device_id.into().trim().to_string();
+        let local_device_id = if trimmed.is_empty() {
+            "local".to_string()
+        } else {
+            trimmed
+        };
+        let loaded =
+            tokio::task::spawn_blocking(move || load_store(&path, local_device_id)).await??;
         Ok(Self {
             state: Arc::new(RwLock::new(loaded)),
             scanner,
         })
+    }
+
+    /// Configure the local device identifier used for CRDT origin stamps and digests.
+    #[allow(dead_code)]
+    pub async fn set_local_device_id(&self, device_id: impl Into<String>) {
+        let trimmed = device_id.into().trim().to_string();
+        let mut state = self.state.write().await;
+        state.local_device_id = if trimmed.is_empty() {
+            "local".to_string()
+        } else {
+            trimmed
+        };
+    }
+
+    /// Return the configured local device identifier.
+    #[allow(dead_code)]
+    pub async fn local_device_id(&self) -> String {
+        self.state.read().await.local_device_id.clone()
     }
 
     /// Path to the backing JSONL store.
@@ -379,14 +547,28 @@ impl MemoryService {
         self.state.read().await.path.clone()
     }
 
-    /// Scan `content`, `tags`, and `source_client` via DLP, persist a new [`MemoryRecord`],
-    /// and index it in memory.
+    /// Scan `content`, `tags`, and `source_client` via DLP, persist a new [`MemoryRecord`]
+    /// with the sovereign default [`SyncPolicy::DeviceLocal`], and index it in memory.
     pub async fn add(
         &self,
         content: &str,
         scope: MemoryScope,
         tags: Vec<String>,
         source_client: &str,
+    ) -> Result<MemoryRecord> {
+        self.add_with_policy(content, scope, tags, source_client, SyncPolicy::DeviceLocal)
+            .await
+    }
+
+    /// Scan `content`, `tags`, and `source_client` via DLP, persist a new [`MemoryRecord`]
+    /// with an explicit [`SyncPolicy`], and index it in memory.
+    pub async fn add_with_policy(
+        &self,
+        content: &str,
+        scope: MemoryScope,
+        tags: Vec<String>,
+        source_client: &str,
+        sync_policy: SyncPolicy,
     ) -> Result<MemoryRecord> {
         let trimmed_content = content.trim();
         if trimmed_content.is_empty() {
@@ -397,6 +579,10 @@ impl MemoryService {
             self.scan_fields(trimmed_content, &tags, source_client);
 
         let now = Utc::now();
+        let mut state = self.state.write().await;
+        let hlc_ms = state.next_hlc_ms();
+        let origin_device_id = state.local_device_id.clone();
+
         let record = MemoryRecord {
             id: Uuid::new_v4().to_string(),
             content: redacted_content,
@@ -410,16 +596,19 @@ impl MemoryService {
             created_at: now,
             updated_at: now,
             dlp_redacted_count: redaction_count,
+            sync_policy,
+            origin_device_id,
+            hlc_ms,
         };
 
         let entry = JournalEntry::Upsert {
             record: record.clone(),
         };
 
-        let mut state = self.state.write().await;
         let path = state.path.clone();
         tokio::task::spawn_blocking(move || append_entry(&path, &entry)).await??;
 
+        state.tombstones.remove(&record.id);
         state.index.insert(&record);
         state.records.insert(record.id.clone(), record.clone());
         state.journal_entries += 1;
@@ -452,6 +641,9 @@ impl MemoryService {
         let (redacted_content, redacted_tags, redacted_client, redaction_count) =
             self.scan_fields(next_content_raw, &next_tags_raw, next_client_raw);
 
+        let hlc_ms = state.next_hlc_ms();
+        let origin_device_id = state.local_device_id.clone();
+
         let updated = MemoryRecord {
             id: existing.id,
             content: redacted_content,
@@ -465,6 +657,9 @@ impl MemoryService {
             created_at: existing.created_at,
             updated_at: Utc::now(),
             dlp_redacted_count: redaction_count,
+            sync_policy: existing.sync_policy,
+            origin_device_id,
+            hlc_ms,
         };
 
         let entry = JournalEntry::Upsert {
@@ -478,6 +673,34 @@ impl MemoryService {
         state.journal_entries += 1;
 
         Ok(Some(updated))
+    }
+
+    /// Update the [`SyncPolicy`] of an existing memory record (`DeviceLocal` <-> `Synced`).
+    #[allow(dead_code)]
+    pub async fn set_sync_policy(
+        &self,
+        id: &str,
+        sync_policy: SyncPolicy,
+    ) -> Result<Option<MemoryRecord>> {
+        let mut state = self.state.write().await;
+        let Some(mut record) = state.records.get(id).cloned() else {
+            return Ok(None);
+        };
+        record.sync_policy = sync_policy;
+        record.hlc_ms = state.next_hlc_ms();
+        record.origin_device_id = state.local_device_id.clone();
+        record.updated_at = Utc::now();
+
+        let entry = JournalEntry::Upsert {
+            record: record.clone(),
+        };
+        let path = state.path.clone();
+        tokio::task::spawn_blocking(move || append_entry(&path, &entry)).await??;
+
+        state.index.insert(&record);
+        state.records.insert(record.id.clone(), record.clone());
+        state.journal_entries += 1;
+        Ok(Some(record))
     }
 
     /// Search memories using tokenized BM25 ranking and optional scope filtering.
@@ -524,37 +747,285 @@ impl MemoryService {
         items
     }
 
-    /// Remove a memory by ID, appending a tombstone and compacting when stale lines accumulate.
+    /// Remove a memory by ID, immediately dropping its content, appending a tombstone,
+    /// and compacting when stale lines accumulate (retaining `Synced` tombstones for
+    /// [`TOMBSTONE_GC_DAYS`] days).
     pub async fn forget(&self, id: &str) -> Result<bool> {
         let mut state = self.state.write().await;
-        if !state.records.contains_key(id) {
+        let Some(existing) = state.records.get(id).cloned() else {
             return Ok(false);
-        }
+        };
+
+        let now = Utc::now();
+        let hlc_ms = state.next_hlc_ms();
+        let origin_device_id = state.local_device_id.clone();
+        let sync_policy = existing.sync_policy;
 
         let entry = JournalEntry::Forget {
             id: id.to_string(),
-            deleted_at: Utc::now(),
+            deleted_at: now,
+            deleted_at_hlc_ms: hlc_ms,
+            origin_device_id: origin_device_id.clone(),
+            sync_policy,
         };
         let path = state.path.clone();
         tokio::task::spawn_blocking(move || append_entry(&path, &entry)).await??;
 
+        // Immediately drop record content & BM25 postings.
+        drop(existing);
         state.records.remove(id);
         state.index.remove(id);
         state.journal_entries += 1;
 
-        let dead_entries = state.journal_entries.saturating_sub(state.records.len());
-        if dead_entries >= COMPACT_MIN_DEAD_ENTRIES && dead_entries > state.records.len() {
+        if sync_policy == SyncPolicy::Synced {
+            state.tombstones.insert(
+                id.to_string(),
+                StoredTombstone {
+                    tombstone: MemoryTombstone {
+                        id: id.to_string(),
+                        deleted_at_hlc_ms: hlc_ms,
+                        origin_device_id,
+                        deleted_at: now.to_rfc3339(),
+                    },
+                    deleted_at_utc: now,
+                    sync_policy: SyncPolicy::Synced,
+                },
+            );
+        }
+
+        let live_entries = state.records.len() + state.tombstones.len();
+        let dead_entries = state.journal_entries.saturating_sub(live_entries);
+        if dead_entries >= COMPACT_MIN_DEAD_ENTRIES && dead_entries > live_entries {
             compact_locked(&mut state).await?;
         }
 
         Ok(true)
     }
 
-    /// Compact the JSONL journal to active records only, preserving `0600` permissions.
+    /// Compact the JSONL journal to active records and non-expired `Synced` tombstones
+    /// (within [`TOMBSTONE_GC_DAYS`]), preserving `0600` permissions.
     #[allow(dead_code)]
     pub async fn compact(&self) -> Result<()> {
         let mut state = self.state.write().await;
         compact_locked(&mut state).await
+    }
+
+    /// Build a compact anti-entropy digest covering `SyncPolicy::Synced` records and
+    /// tombstones only (`DeviceLocal` entries are never included).
+    #[allow(dead_code)]
+    pub async fn build_sync_digest(&self) -> MemorySyncDigest {
+        let state = self.state.read().await;
+        let mut versions = BTreeMap::new();
+
+        for rec in state.records.values() {
+            if rec.sync_policy == SyncPolicy::Synced {
+                versions.insert(
+                    rec.id.clone(),
+                    (rec.hlc_ms, rec.origin_device_id.clone(), false),
+                );
+            }
+        }
+        for stored in state.tombstones.values() {
+            if stored.sync_policy == SyncPolicy::Synced {
+                let t = &stored.tombstone;
+                versions.insert(
+                    t.id.clone(),
+                    (t.deleted_at_hlc_ms, t.origin_device_id.clone(), true),
+                );
+            }
+        }
+
+        MemorySyncDigest {
+            device_id: state.local_device_id.clone(),
+            versions,
+        }
+    }
+
+    /// Compute the delta of `SyncPolicy::Synced` upserts and tombstones that are
+    /// missing or newer locally compared to `peer_digest`.
+    ///
+    /// `DeviceLocal` entries are strictly excluded.
+    #[allow(dead_code)]
+    pub async fn diff_for_peer(&self, peer_digest: &MemorySyncDigest) -> MemorySyncDelta {
+        let state = self.state.read().await;
+        let mut upserts = Vec::new();
+        let mut tombstones = Vec::new();
+
+        for rec in state.records.values() {
+            if rec.sync_policy != SyncPolicy::Synced {
+                continue;
+            }
+            let local_ver = crdt_version(rec.hlc_ms, &rec.origin_device_id, false);
+            let should_send = match peer_digest.versions.get(&rec.id) {
+                None => true,
+                Some((p_hlc, p_dev, p_tomb)) => local_ver > crdt_version(*p_hlc, p_dev, *p_tomb),
+            };
+            if should_send {
+                upserts.push(rec.clone());
+            }
+        }
+
+        for stored in state.tombstones.values() {
+            if stored.sync_policy != SyncPolicy::Synced {
+                continue;
+            }
+            let t = &stored.tombstone;
+            let local_ver = crdt_version(t.deleted_at_hlc_ms, &t.origin_device_id, true);
+            let should_send = match peer_digest.versions.get(&t.id) {
+                None => true,
+                Some((p_hlc, p_dev, p_tomb)) => local_ver > crdt_version(*p_hlc, p_dev, *p_tomb),
+            };
+            if should_send {
+                tombstones.push(t.clone());
+            }
+        }
+
+        upserts.sort_by(|a, b| a.hlc_ms.cmp(&b.hlc_ms).then_with(|| a.id.cmp(&b.id)));
+        tombstones.sort_by(|a, b| {
+            a.deleted_at_hlc_ms
+                .cmp(&b.deleted_at_hlc_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        MemorySyncDelta {
+            upserts,
+            tombstones,
+        }
+    }
+
+    /// Merge a remote peer's [`MemorySyncDelta`] using LWW-Element-Set CRDT rules
+    /// (`(hlc_ms, origin_device_id)` where tombstones win over equal or older upserts)
+    /// and defense-in-depth receive-side [`DlpScanner`] sanitization.
+    #[allow(dead_code)]
+    pub async fn apply_remote_delta(&self, delta: &MemorySyncDelta) -> Result<MemoryMergeStats> {
+        let mut stats = MemoryMergeStats::default();
+        if delta.upserts.is_empty() && delta.tombstones.is_empty() {
+            return Ok(stats);
+        }
+
+        // Pre-scan incoming remote records outside the write lock to avoid holding
+        // the lock across regex scanning, and reject/ignore any DeviceLocal payload.
+        let mut sanitized_upserts: Vec<MemoryRecord> = Vec::with_capacity(delta.upserts.len());
+        for raw in &delta.upserts {
+            if raw.sync_policy != SyncPolicy::Synced {
+                stats.ignored_device_local += 1;
+                continue;
+            }
+            let trimmed = raw.content.trim();
+            if trimmed.is_empty() {
+                stats.ignored_stale += 1;
+                continue;
+            }
+
+            // Defense-in-depth: never trust peer's `dlp_redacted_count`; always re-scan.
+            let (redacted_content, redacted_tags, redacted_client, hit_count) =
+                self.scan_fields(trimmed, &raw.tags, &raw.source_client);
+            let mut sanitized = raw.clone();
+            if hit_count > 0 {
+                stats.dlp_sanitized_remote += 1;
+                sanitized.content = redacted_content;
+                sanitized.tags = redacted_tags;
+                sanitized.source_client = if redacted_client.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    redacted_client
+                };
+                sanitized.dlp_redacted_count = raw.dlp_redacted_count.max(hit_count);
+            }
+            sanitized_upserts.push(sanitized);
+        }
+
+        let mut state = self.state.write().await;
+        let mut journal_to_append: Vec<JournalEntry> = Vec::new();
+
+        // Collect winning mutations first; apply tombstones and upserts under total LWW order.
+        for tomb in &delta.tombstones {
+            if state
+                .records
+                .get(&tomb.id)
+                .is_some_and(|r| r.sync_policy == SyncPolicy::DeviceLocal)
+            {
+                stats.ignored_device_local += 1;
+                continue;
+            }
+
+            let cand_ver = crdt_version(tomb.deleted_at_hlc_ms, &tomb.origin_device_id, true);
+            if let Some(curr_ver) = state.current_version(&tomb.id) {
+                if cand_ver <= curr_ver {
+                    stats.ignored_stale += 1;
+                    continue;
+                }
+            }
+
+            let deleted_at_utc = DateTime::parse_from_rfc3339(&tomb.deleted_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| {
+                    DateTime::from_timestamp_millis(tomb.deleted_at_hlc_ms as i64)
+                        .unwrap_or_else(Utc::now)
+                });
+
+            state.records.remove(&tomb.id);
+            state.index.remove(&tomb.id);
+            state.observe_hlc_ms(tomb.deleted_at_hlc_ms);
+
+            let stored = StoredTombstone {
+                tombstone: MemoryTombstone {
+                    id: tomb.id.clone(),
+                    deleted_at_hlc_ms: tomb.deleted_at_hlc_ms,
+                    origin_device_id: tomb.origin_device_id.clone(),
+                    deleted_at: deleted_at_utc.to_rfc3339(),
+                },
+                deleted_at_utc,
+                sync_policy: SyncPolicy::Synced,
+            };
+            state.tombstones.insert(tomb.id.clone(), stored);
+
+            journal_to_append.push(JournalEntry::Forget {
+                id: tomb.id.clone(),
+                deleted_at: deleted_at_utc,
+                deleted_at_hlc_ms: tomb.deleted_at_hlc_ms,
+                origin_device_id: tomb.origin_device_id.clone(),
+                sync_policy: SyncPolicy::Synced,
+            });
+            stats.tombstones_applied += 1;
+        }
+
+        for rec in sanitized_upserts {
+            if state
+                .records
+                .get(&rec.id)
+                .is_some_and(|r| r.sync_policy == SyncPolicy::DeviceLocal)
+            {
+                stats.ignored_device_local += 1;
+                continue;
+            }
+
+            let cand_ver = crdt_version(rec.hlc_ms, &rec.origin_device_id, false);
+            if let Some(curr_ver) = state.current_version(&rec.id) {
+                if cand_ver <= curr_ver {
+                    stats.ignored_stale += 1;
+                    continue;
+                }
+            }
+
+            state.tombstones.remove(&rec.id);
+            state.observe_hlc_ms(rec.hlc_ms);
+            state.index.insert(&rec);
+            state.records.insert(rec.id.clone(), rec.clone());
+
+            journal_to_append.push(JournalEntry::Upsert { record: rec });
+            stats.upserts_applied += 1;
+        }
+
+        if !journal_to_append.is_empty() {
+            let path = state.path.clone();
+            let count = journal_to_append.len();
+            tokio::task::spawn_blocking(move || append_entries(&path, &journal_to_append))
+                .await??;
+            state.journal_entries += count;
+        }
+
+        Ok(stats)
     }
 
     /// Return aggregate statistics for the memory store.
@@ -625,19 +1096,50 @@ impl MemoryService {
 
 async fn compact_locked(state: &mut MemoryStoreState) -> Result<()> {
     let path = state.path.clone();
+    let cutoff = Utc::now() - chrono::Duration::days(TOMBSTONE_GC_DAYS);
+
+    // Garbage-collect expired or DeviceLocal tombstones while retaining active
+    // Synced tombstones up to TOMBSTONE_GC_DAYS so offline peers cannot resurrect
+    // deleted memories.
+    state
+        .tombstones
+        .retain(|_, t| t.sync_policy == SyncPolicy::Synced && t.deleted_at_utc > cutoff);
+
     let mut records: Vec<MemoryRecord> = state.records.values().cloned().collect();
     records.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-    let count = records.len();
-    tokio::task::spawn_blocking(move || rewrite_store(&path, &records)).await??;
+
+    let mut tombstones: Vec<&StoredTombstone> = state.tombstones.values().collect();
+    tombstones.sort_by(|a, b| {
+        a.deleted_at_utc
+            .cmp(&b.deleted_at_utc)
+            .then_with(|| a.tombstone.id.cmp(&b.tombstone.id))
+    });
+
+    let mut entries = Vec::with_capacity(records.len() + tombstones.len());
+    for rec in records {
+        entries.push(JournalEntry::Upsert { record: rec });
+    }
+    for stored in tombstones {
+        entries.push(JournalEntry::Forget {
+            id: stored.tombstone.id.clone(),
+            deleted_at: stored.deleted_at_utc,
+            deleted_at_hlc_ms: stored.tombstone.deleted_at_hlc_ms,
+            origin_device_id: stored.tombstone.origin_device_id.clone(),
+            sync_policy: stored.sync_policy,
+        });
+    }
+
+    let count = entries.len();
+    tokio::task::spawn_blocking(move || rewrite_store(&path, &entries)).await??;
     state.journal_entries = count;
     Ok(())
 }
 
-fn load_store(path: &Path) -> Result<MemoryStoreState> {
+fn load_store(path: &Path, local_device_id: String) -> Result<MemoryStoreState> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
@@ -655,7 +1157,9 @@ fn load_store(path: &Path) -> Result<MemoryStoreState> {
     let reader = BufReader::new(file);
 
     let mut records: HashMap<String, MemoryRecord> = HashMap::new();
+    let mut tombstones: HashMap<String, StoredTombstone> = HashMap::new();
     let mut journal_entries = 0usize;
+    let mut last_hlc_ms = 0u64;
 
     for (line_idx, line_res) in reader.lines().enumerate() {
         let line = line_res.with_context(|| {
@@ -679,10 +1183,77 @@ fn load_store(path: &Path) -> Result<MemoryStoreState> {
         journal_entries += 1;
         match entry {
             JournalEntry::Upsert { record } => {
-                records.insert(record.id.clone(), record);
+                last_hlc_ms = last_hlc_ms.max(record.hlc_ms);
+                let cand_ver = crdt_version(record.hlc_ms, &record.origin_device_id, false);
+                let dominated_by_tomb = tombstones.get(&record.id).is_some_and(|t| {
+                    cand_ver
+                        <= crdt_version(
+                            t.tombstone.deleted_at_hlc_ms,
+                            &t.tombstone.origin_device_id,
+                            true,
+                        )
+                });
+                let dominated_by_rec = records
+                    .get(&record.id)
+                    .is_some_and(|r| cand_ver < crdt_version(r.hlc_ms, &r.origin_device_id, false));
+                if !dominated_by_tomb && !dominated_by_rec {
+                    tombstones.remove(&record.id);
+                    records.insert(record.id.clone(), record);
+                }
             }
-            JournalEntry::Forget { id, .. } => {
-                records.remove(&id);
+            JournalEntry::Forget {
+                id,
+                deleted_at,
+                deleted_at_hlc_ms,
+                origin_device_id,
+                sync_policy,
+            } => {
+                let effective_policy = if sync_policy == SyncPolicy::Synced
+                    || records
+                        .get(&id)
+                        .is_some_and(|r| r.sync_policy == SyncPolicy::Synced)
+                {
+                    SyncPolicy::Synced
+                } else {
+                    SyncPolicy::DeviceLocal
+                };
+                let effective_hlc = if deleted_at_hlc_ms > 0 {
+                    deleted_at_hlc_ms
+                } else {
+                    records.get(&id).map_or(0, |r| r.hlc_ms)
+                };
+                last_hlc_ms = last_hlc_ms.max(effective_hlc);
+
+                let cand_ver = crdt_version(effective_hlc, &origin_device_id, true);
+                let dominated_by_rec = records
+                    .get(&id)
+                    .is_some_and(|r| cand_ver < crdt_version(r.hlc_ms, &r.origin_device_id, false));
+                let dominated_by_tomb = tombstones.get(&id).is_some_and(|t| {
+                    cand_ver
+                        < crdt_version(
+                            t.tombstone.deleted_at_hlc_ms,
+                            &t.tombstone.origin_device_id,
+                            true,
+                        )
+                });
+                if !dominated_by_rec && !dominated_by_tomb {
+                    records.remove(&id);
+                    if effective_policy == SyncPolicy::Synced {
+                        tombstones.insert(
+                            id.clone(),
+                            StoredTombstone {
+                                tombstone: MemoryTombstone {
+                                    id,
+                                    deleted_at_hlc_ms: effective_hlc,
+                                    origin_device_id,
+                                    deleted_at: deleted_at.to_rfc3339(),
+                                },
+                                deleted_at_utc: deleted_at,
+                                sync_policy: SyncPolicy::Synced,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -694,7 +1265,10 @@ fn load_store(path: &Path) -> Result<MemoryStoreState> {
 
     Ok(MemoryStoreState {
         path: path.to_path_buf(),
+        local_device_id,
+        last_hlc_ms,
         records,
+        tombstones,
         index,
         journal_entries,
     })
@@ -708,7 +1282,20 @@ fn append_entry(path: &Path, entry: &JournalEntry) -> Result<()> {
     Ok(())
 }
 
-fn rewrite_store(path: &Path, records: &[MemoryRecord]) -> Result<()> {
+fn append_entries(path: &Path, entries: &[JournalEntry]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut file = open_append_0600(path)?;
+    for entry in entries {
+        let line = serde_json::to_string(entry)?;
+        writeln!(file, "{line}")?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+fn rewrite_store(path: &Path, entries: &[JournalEntry]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -737,11 +1324,8 @@ fn rewrite_store(path: &Path, records: &[MemoryRecord]) -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             tmp_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        for rec in records {
-            let entry = JournalEntry::Upsert {
-                record: rec.clone(),
-            };
-            let line = serde_json::to_string(&entry)?;
+        for entry in entries {
+            let line = serde_json::to_string(entry)?;
             writeln!(tmp_file, "{line}")?;
         }
         tmp_file.sync_all()?;
@@ -1018,5 +1602,226 @@ mod tests {
         );
         assert!(MemoryScope::parse("project:").is_err());
         assert!(MemoryScope::parse("unknown:foo").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_device_local_default_isolation_and_legacy_deserialization() {
+        let (dir_a, path_a) = temp_store_path("crdt-local-a");
+        let (dir_b, path_b) = temp_store_path("crdt-local-b");
+
+        // Write a legacy JSONL entry without sync_policy, origin_device_id, or hlc_ms.
+        std::fs::create_dir_all(&dir_a).unwrap();
+        let legacy_line = serde_json::json!({
+            "op": "upsert",
+            "record": {
+                "id": "legacy-rec-1",
+                "content": "Legacy local-only memory",
+                "scope": { "kind": "global" },
+                "tags": ["legacy"],
+                "source_client": "cli",
+                "created_at": "2026-04-01T00:00:00Z",
+                "updated_at": "2026-04-01T00:00:00Z",
+                "dlp_redacted_count": 0
+            }
+        });
+        std::fs::write(&path_a, format!("{legacy_line}\n")).unwrap();
+
+        let dev_a = MemoryService::open_for_device(&path_a, DlpScanner::default(), "dev-a")
+            .await
+            .unwrap();
+        let dev_b = MemoryService::open_for_device(&path_b, DlpScanner::default(), "dev-b")
+            .await
+            .unwrap();
+
+        let legacy_loaded = dev_a.get("legacy-rec-1").await.unwrap();
+        assert_eq!(legacy_loaded.sync_policy, SyncPolicy::DeviceLocal);
+
+        // Default add() must produce DeviceLocal.
+        let local_rec = dev_a
+            .add("Private local note", MemoryScope::Global, vec![], "cli")
+            .await
+            .unwrap();
+        assert_eq!(local_rec.sync_policy, SyncPolicy::DeviceLocal);
+
+        // Explicit Synced record.
+        let synced_rec = dev_a
+            .add_with_policy(
+                "Shared fleet preference",
+                MemoryScope::Global,
+                vec!["fleet".to_string()],
+                "cli",
+                SyncPolicy::Synced,
+            )
+            .await
+            .unwrap();
+        assert_eq!(synced_rec.sync_policy, SyncPolicy::Synced);
+        assert_eq!(synced_rec.origin_device_id, "dev-a");
+        assert!(synced_rec.hlc_ms > 0);
+
+        // Digest and delta must ONLY expose Synced records.
+        let digest_a = dev_a.build_sync_digest().await;
+        assert_eq!(digest_a.device_id, "dev-a");
+        assert_eq!(digest_a.versions.len(), 1);
+        assert!(digest_a.versions.contains_key(&synced_rec.id));
+        assert!(!digest_a.versions.contains_key(&local_rec.id));
+        assert!(!digest_a.versions.contains_key("legacy-rec-1"));
+
+        let digest_b = dev_b.build_sync_digest().await;
+        let delta_for_b = dev_a.diff_for_peer(&digest_b).await;
+        assert_eq!(delta_for_b.upserts.len(), 1);
+        assert_eq!(delta_for_b.upserts[0].id, synced_rec.id);
+
+        // Even if a malicious peer crafts a DeviceLocal upsert in delta, apply_remote_delta rejects it.
+        let mut forged = delta_for_b.clone();
+        forged.upserts.push(local_rec.clone());
+        let stats = dev_b.apply_remote_delta(&forged).await.unwrap();
+        assert_eq!(stats.upserts_applied, 1);
+        assert_eq!(stats.ignored_device_local, 1);
+        assert!(dev_b.get(&synced_rec.id).await.is_some());
+        assert!(dev_b.get(&local_rec.id).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn test_crdt_tombstone_wins_and_persists_across_compaction() {
+        let (dir_a, path_a) = temp_store_path("crdt-tomb-a");
+        let (dir_b, path_b) = temp_store_path("crdt-tomb-b");
+
+        let dev_a = MemoryService::open_for_device(&path_a, DlpScanner::default(), "dev-a")
+            .await
+            .unwrap();
+        let dev_b = MemoryService::open_for_device(&path_b, DlpScanner::default(), "dev-b")
+            .await
+            .unwrap();
+
+        let rec = dev_a
+            .add_with_policy(
+                "Ephemeral synced note",
+                MemoryScope::Global,
+                vec!["temp".to_string()],
+                "cli",
+                SyncPolicy::Synced,
+            )
+            .await
+            .unwrap();
+
+        // Sync initial creation to B.
+        let delta1 = dev_a.diff_for_peer(&dev_b.build_sync_digest().await).await;
+        dev_b.apply_remote_delta(&delta1).await.unwrap();
+        assert!(dev_b.get(&rec.id).await.is_some());
+
+        // Delete on A, compact A, and reload A from disk.
+        assert!(dev_a.forget(&rec.id).await.unwrap());
+        assert!(dev_a.get(&rec.id).await.is_none());
+        dev_a.compact().await.unwrap();
+
+        // Verify compacted JSONL dropped content but retained the Forget tombstone.
+        let compacted_disk = std::fs::read_to_string(&path_a).unwrap();
+        assert!(!compacted_disk.contains("Ephemeral synced note"));
+        assert!(compacted_disk.contains("\"op\":\"forget\""));
+
+        drop(dev_a);
+        let dev_a_reopened =
+            MemoryService::open_for_device(&path_a, DlpScanner::default(), "dev-a")
+                .await
+                .unwrap();
+
+        let digest_a = dev_a_reopened.build_sync_digest().await;
+        let tomb_ver = digest_a
+            .versions
+            .get(&rec.id)
+            .expect("tombstone must persist across compact + reopen");
+        assert!(tomb_ver.2, "entry in digest must be marked as tombstone");
+
+        // Offline peer attempts to resurrect via stale Upsert (older HLC) AND concurrent Upsert
+        // with equal HLC and lexicographically larger origin_device_id ("dev-z" > "dev-a"):
+        // tombstone must win in both cases!
+        let mut equal_hlc_upsert = rec.clone();
+        equal_hlc_upsert.hlc_ms = tomb_ver.0;
+        equal_hlc_upsert.origin_device_id = "dev-z".to_string();
+
+        let resurrect_delta = MemorySyncDelta {
+            upserts: vec![rec.clone(), equal_hlc_upsert],
+            tombstones: vec![],
+        };
+        let merge_stats = dev_a_reopened
+            .apply_remote_delta(&resurrect_delta)
+            .await
+            .unwrap();
+        assert_eq!(merge_stats.upserts_applied, 0);
+        assert_eq!(merge_stats.ignored_stale, 2);
+        assert!(dev_a_reopened.get(&rec.id).await.is_none());
+
+        // Replicate tombstone from A to B so B also deletes it.
+        let tomb_delta = dev_a_reopened
+            .diff_for_peer(&dev_b.build_sync_digest().await)
+            .await;
+        assert_eq!(tomb_delta.tombstones.len(), 1);
+        let b_stats = dev_b.apply_remote_delta(&tomb_delta).await.unwrap();
+        assert_eq!(b_stats.tombstones_applied, 1);
+        assert!(dev_b.get(&rec.id).await.is_none());
+
+        // Verify expired (> 90 days) synced tombstones ARE garbage-collected on compact().
+        {
+            let mut state = dev_a_reopened.state.write().await;
+            if let Some(stored) = state.tombstones.get_mut(&rec.id) {
+                stored.deleted_at_utc = Utc::now() - chrono::Duration::days(TOMBSTONE_GC_DAYS + 1);
+            }
+        }
+        dev_a_reopened.compact().await.unwrap();
+        assert!(dev_a_reopened.build_sync_digest().await.versions.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn test_receive_side_dlp_sanitizes_unredacted_peer_records() {
+        let (dir, path) = temp_store_path("crdt-dlp-recv");
+        let svc = MemoryService::open_for_device(&path, DlpScanner::default(), "dev-recv")
+            .await
+            .unwrap();
+
+        let raw_openai = "sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx";
+        let raw_github = "ghp_1234567890abcdefABCDEF1234567890abcd";
+
+        // Peer claims dlp_redacted_count == 0 while sending raw secrets!
+        let malicious_rec = MemoryRecord {
+            id: Uuid::new_v4().to_string(),
+            content: format!("Peer leaked OpenAI key {raw_openai}"),
+            scope: MemoryScope::Global,
+            tags: vec![format!("gh:{raw_github}")],
+            source_client: "peer-cli".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            dlp_redacted_count: 0,
+            sync_policy: SyncPolicy::Synced,
+            origin_device_id: "dev-peer".to_string(),
+            hlc_ms: wall_clock_ms(),
+        };
+
+        let delta = MemorySyncDelta {
+            upserts: vec![malicious_rec.clone()],
+            tombstones: vec![],
+        };
+
+        let stats = svc.apply_remote_delta(&delta).await.unwrap();
+        assert_eq!(stats.upserts_applied, 1);
+        assert_eq!(stats.dlp_sanitized_remote, 1);
+
+        let stored = svc.get(&malicious_rec.id).await.unwrap();
+        assert!(!stored.content.contains(raw_openai));
+        assert!(stored.content.contains("<<MYCEL_SEC_1>>"));
+        assert!(!stored.tags[0].contains(raw_github));
+        assert!(stored.tags[0].contains("<<MYCEL_SEC_2>>"));
+        assert_eq!(stored.dlp_redacted_count, 2);
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains(raw_openai));
+        assert!(!on_disk.contains(raw_github));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

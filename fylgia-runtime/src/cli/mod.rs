@@ -5174,6 +5174,9 @@ mod tests {
             by_client,
             estimated_frontier_baseline_usd: 0.80,
             estimated_savings_usd: 0.55,
+            fleet_spent_today_usd: 0.25,
+            fleet_spent_month_usd: 3.75,
+            by_device: BTreeMap::new(),
         };
 
         let rendered = format_spend_report(&report, &[]);
