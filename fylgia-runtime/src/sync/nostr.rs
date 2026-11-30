@@ -588,7 +588,7 @@ pub fn wrap_mailbox_event(
         bail!("sender_device_id cannot be empty");
     }
 
-    let eph_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let eph_secret = StaticSecret::random();
     let eph_pub = PublicKey::from(&eph_secret);
     let shared = eph_secret.diffie_hellman(recipient_x25519_pub);
     let key = hkdf_sha256_32(&[], shared.as_bytes(), b"fylgia-nostr-mailbox-v1");
@@ -830,9 +830,9 @@ mod tests {
         );
 
         let nostr_keys = NostrKeypair::generate().unwrap();
-        let recipient_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let recipient_secret = StaticSecret::random();
         let recipient_pub = PublicKey::from(&recipient_secret);
-        let wrong_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let wrong_secret = StaticSecret::random();
 
         let delta = br#"{"crdt":"memory_delta","items":[{"id":"m1","text":"secret-delta"}]}"#;
         let mailbox_ev = wrap_mailbox_event(

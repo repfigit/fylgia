@@ -2349,10 +2349,7 @@ mod tests {
         // 1. All 5 mesh requests must be rejected before authentication.
         let dummy_key = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random_from_rng(
-                rand::thread_rng(),
-            ))
-            .as_bytes(),
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random()).as_bytes(),
         );
         let unauth_reqs = vec![
             IpcRequest::SyncStatus,
@@ -2449,10 +2446,7 @@ mod tests {
         // 6. PairPeer with mycel-pair-v1 code for another peer
         let peer2_key = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random_from_rng(
-                rand::thread_rng(),
-            ))
-            .as_bytes(),
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random()).as_bytes(),
         );
         let payload = serde_json::json!({
             "device_id": peer2_key,

@@ -245,8 +245,7 @@ impl DeviceKeys {
             Ok(Self { private, public })
         } else {
             info!("Generating new device keys...");
-            let mut rng = rand::thread_rng();
-            let private = StaticSecret::random_from_rng(&mut rng);
+            let private = StaticSecret::random();
             let public = PublicKey::from(&private);
             std::fs::create_dir_all(path)?;
             write_owner_only(&key_path, &private.to_bytes())?;
@@ -2851,7 +2850,7 @@ mod tests {
     }
 
     fn peer_keys() -> (StaticSecret, String) {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = StaticSecret::random();
         let id = encode_id(PublicKey::from(&secret).as_bytes());
         (secret, id)
     }
@@ -3830,9 +3829,9 @@ mod tests {
         );
 
         // cipher_for is symmetric between A/B and differs from raw DH output
-        let sec_a = StaticSecret::random_from_rng(rand::thread_rng());
+        let sec_a = StaticSecret::random();
         let pub_a = PublicKey::from(&sec_a);
-        let sec_b = StaticSecret::random_from_rng(rand::thread_rng());
+        let sec_b = StaticSecret::random();
         let pub_b = PublicKey::from(&sec_b);
 
         let raw_dh = sec_a.diffie_hellman(&pub_b);
@@ -3858,7 +3857,7 @@ mod tests {
         cfg.mesh.listen_port = 0;
         cfg.mesh.sync_port = 0;
 
-        let peer_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let peer_secret = StaticSecret::random();
         let peer_pub = PublicKey::from(&peer_secret);
         let peer_id = encode_id(peer_pub.as_bytes());
         cfg.mesh.trusted_peers = vec![peer_id.clone()];

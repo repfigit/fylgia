@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn test_valid_lease_synthesizes_verified_peer_ip_endpoint() {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = StaticSecret::random();
         let now = 1_760_000_000;
         let lease = make_signed_lease(&secret, 11434, now, 60);
 
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn test_ssrf_forbidden_ips_and_ports_and_urls_rejected() {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = StaticSecret::random();
         let now = 1_760_000_000;
         let lease = make_signed_lease(&secret, 11434, now, 60);
         let mut reg = InferenceLeaseRegistry::new();
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn test_expired_ttl_bounds_and_tampered_signature_rejected() {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = StaticSecret::random();
         let now = 1_760_000_000;
         let peer_ip: IpAddr = "192.168.1.50".parse().unwrap();
         let mut reg = InferenceLeaseRegistry::new();
@@ -441,7 +441,7 @@ mod tests {
         assert!(reg.register_lease(&tampered, peer_ip, now + 5).is_err());
 
         // Impersonating another device fails verification
-        let other = StaticSecret::random_from_rng(rand::thread_rng());
+        let other = StaticSecret::random();
         let mut forged = lease.clone();
         forged.device_id = encode_id(PublicKey::from(&other).as_bytes());
         assert!(reg.register_lease(&forged, peer_ip, now + 5).is_err());
