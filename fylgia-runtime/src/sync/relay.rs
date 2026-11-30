@@ -303,7 +303,7 @@ async fn handle_relay_connection(
         let mut rng = rand::thread_rng();
         let mut nonce_bytes = [0u8; 32];
         rng.fill_bytes(&mut nonce_bytes);
-        let secret = StaticSecret::random_from_rng(rng);
+        let secret = StaticSecret::random();
         let pubkey = PublicKey::from(&secret);
         let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(pubkey.as_bytes());
         (to_hex(&nonce_bytes), secret, pubkey_b64)
@@ -742,10 +742,10 @@ mod tests {
         let mut observed_rx = server.subscribe_observed_payloads();
 
         // Connect two raw clients to test Challenge/Register, Ping/Pong & from_device_id overwrite
-        let secret_a = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret_a = StaticSecret::random();
         let dev_a =
             base64::engine::general_purpose::STANDARD.encode(PublicKey::from(&secret_a).as_bytes());
-        let secret_b = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret_b = StaticSecret::random();
         let dev_b =
             base64::engine::general_purpose::STANDARD.encode(PublicKey::from(&secret_b).as_bytes());
 
@@ -874,10 +874,10 @@ mod tests {
             srv_clone.run(shutdown_rx).await.unwrap();
         });
 
-        let secret_a = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret_a = StaticSecret::random();
         let dev_a =
             base64::engine::general_purpose::STANDARD.encode(PublicKey::from(&secret_a).as_bytes());
-        let secret_b = StaticSecret::random_from_rng(rand::thread_rng());
+        let secret_b = StaticSecret::random();
         let dev_b =
             base64::engine::general_purpose::STANDARD.encode(PublicKey::from(&secret_b).as_bytes());
 
@@ -928,10 +928,10 @@ mod tests {
             srv_clone.run(shutdown_rx).await.unwrap();
         });
 
-        let victim_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let victim_secret = StaticSecret::random();
         let victim_id = base64::engine::general_purpose::STANDARD
             .encode(PublicKey::from(&victim_secret).as_bytes());
-        let peer_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let peer_secret = StaticSecret::random();
         let peer_id = base64::engine::general_purpose::STANDARD
             .encode(PublicKey::from(&peer_secret).as_bytes());
 
@@ -988,7 +988,7 @@ mod tests {
             } => (nonce, decode_pubkey_b64(&server_pubkey).unwrap()),
             other => panic!("Expected Challenge, got {other:?}"),
         };
-        let attacker_secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let attacker_secret = StaticSecret::random();
         let forged_proof = compute_relay_proof(&attacker_secret, &srv_pk, &victim_id, &nonce);
         write_relay_frame(
             &mut attacker2,
