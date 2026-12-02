@@ -1,81 +1,77 @@
-# Mycel OS - Agent Instructions
+# Fylgia — Agent Instructions
 
-This document provides essential instructions for AI agents operating in the Mycel OS repository.
+This document provides essential instructions for AI agents operating in the Fylgia repository.
 
 ## 1. Project Context
-**Mycel OS** is an AI-native operating system (forked from Void Linux) where users interact via natural language.
-- **Core Runtime**: Rust daemon (`fylgia-runtime`, binary `fylgia`).
-- **Architecture**: Async event loop, local LLM (Ollama) + Cloud LLM (Claude), Linux namespaces for sandboxing.
-- **Target**: Linux (musl).
+**Fylgia** (`fylgia-runtime`, primary binary `fylgia`, legacy aliases `mycel` / `mycel-runtime`) is a single-binary, local-first AI agent governance, memory, and cost-routing sidecar written in Rust.
+- **Core Capabilities**:
+  - Loopback OpenAI Chat (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`) governance proxy with streaming protocol translation.
+  - Session-Aware Adaptive Auto-Router (`SAAR`), local Ollama / llama.cpp + `PeerLocal` GPU lease routing + multi-provider cloud routing with crash-durable pre-flight spend ceilings, velocity guard, and 402 approval workflows.
+  - Outbound DLP secret redaction & streaming cross-chunk rehydration, Tool-Call Firewall (JSON + selective-buffering SSE), semantic loop breaker, and tamper-evident SHA-256 hash-chained `audit.jsonl`.
+  - Local-first `flock`-safe BM25 + LWW CRDT memory store (`~/.local/share/fylgia/memory.jsonl`), daemon-owned Cross-Agent Bus (`agent_bus.jsonl`) & advisory workspace locks, and stdio MCP gateway (`fylgia mcp-server`).
+  - Sovereign multi-device mesh sync (X25519 + ChaCha20-Poly1305 over WireGuard/TCP, G-Counter spend gossip, `SyncPolicy::Synced`-only memory CRDT, SSRF-proof `InferenceLease` heartbeats, and strictly opt-in Nostr WebSocket mailbox sync).
+  - Strictly opt-in sidecar client hooks for OTLP/HTTP JSON (`[otlp]`) and upstream enterprise gateway forwarding (`[gateway]`).
+- **Boundaries**: Honor [DECISIONS.md](DECISIONS.md) and [docs/COMMERCIAL_BOUNDARY.md](docs/COMMERCIAL_BOUNDARY.md). Keep individual developer sovereignty and sidecar client hooks MIT; never add multi-user SaaS/VPC gateway servers or enterprise admin planes to this public repo.
 
 ## 2. Build & Test Commands
 
-All Rust commands must be run from the `fylgia-runtime/` directory.
+All Rust commands must be run from the `fylgia-runtime/` directory. The crate exposes a shared library (`src/lib.rs`) with thin binary shims in `src/bin/{fylgia,mycel,mycel-runtime}.rs`.
 
-### Build
-- **Standard Build**: `cargo build`
-- **Check (Fast)**: `cargo check`
+### Build & Check
+- **Check (Fast)**: `cargo check --all-targets`
+- **Build**: `cargo build`
 - **Release Build**: `cargo build --release`
-- **Watch Mode**: `cargo watch -x check`
 
 ### Run
-- **Dev Mode (Required for agents)**: `cargo run -- --dev --verbose`
-  - `--dev`: Runs without root privileges, uses local paths.
+- **Dev Mode (Required for agents)**: `cargo run --bin fylgia -- --dev --verbose`
+  - `--dev`: Runs without root privileges using local paths (`./mycel-data`, `/tmp/mycel-dev.sock`).
   - `--verbose`: Enables debug logging.
 
-### Test
-- **Run All Tests**: `cargo test`
+### Test & Lint
+- **Run Library Tests (Fast, Default Features)**: `cargo test --lib`
+- **Run Library Tests (All Features)**: `cargo test --lib --all-features`
 - **Run Single Test**: `cargo test --lib <module_name> -- <test_name>`
-  - Example: `cargo test --lib intent -- parse_simple_intent`
-- **Lint**: `cargo clippy` (Fix warnings immediately)
-- **Format**: `cargo fmt`
+- **Lint (CI Gate)**:
+  - `cargo clippy --all-targets -- -D warnings`
+  - `cargo clippy --all-features --all-targets -- -D warnings`
+- **Format**: `cargo fmt --all` (`cargo fmt --all -- --check` in CI)
 
 ## 3. Code Style & Conventions
 
 ### General Rust
-- **Formatting**: Strictly follow `cargo fmt`.
-- **Linting**: Ensure `cargo clippy` passes without warnings.
-- **Async**: Use `tokio` runtime. Most I/O-bound functions should be `async`.
-- **Paths**: Use `std::path::PathBuf` for file system paths.
+- **Formatting**: Strictly follow `cargo fmt --all`.
+- **Linting**: Ensure `cargo clippy --all-targets -- -D warnings` passes for both default features and `--all-features`.
+- **Async**: Use `tokio` runtime. Keep I/O-bound operations `async`; use `spawn_blocking` for blocking filesystem/flock calls.
+- **Paths**: Use `std::path::PathBuf` / `Path`. Canonical user paths are `~/.config/fylgia/` and `~/.local/share/fylgia/` (with legacy `~/.config/mycel/` and `~/.local/share/mycel/` fallback on upgrade).
 
-### Architecture & patterns
-- **Error Handling**: 
-  - Application logic: Use `anyhow::Result` for easy error propagation.
-  - Library/Modules: Use `thiserror` for structured, typed errors.
-  - Never use `.unwrap()` in production code; use `?` or `expect("context")`.
-- **Logging**: Use `tracing` crate (`info!`, `debug!`, `error!`, `warn!`). Do not use `println!` for logging.
-- **Configuration**: Use `config` crate. Define structs in `src/config/mod.rs` with `serde`.
+### Architecture & Patterns
+- **Error Handling**:
+  - Application logic: `anyhow::Result`.
+  - Structured/module errors: typed enums (or `thiserror`).
+  - Never use `.unwrap()` in production code; use `?` or contextual error handling.
+- **Logging**: Use `tracing` (`info!`, `debug!`, `warn!`, `error!`). Never use `println!` for daemon logging (CLI user output in `src/cli/` is fine).
+- **Configuration**: Strict TOML structs in `src/config/mod.rs` using `#[serde(deny_unknown_fields)]` on `MycelConfigRaw`.
+- **Security**:
+  - Persist secrets, keys, tokens, audit logs, and memory stores with `0600` permissions on Unix.
+  - Never weaken SSRF defenses (`InferenceLease`, `UpstreamGatewayClient`), DLP sanitization, or hash-chain verification.
 
-### Module Structure
-- **New Modules**: Create `src/<module_name>/mod.rs`. Register in `main.rs`.
-- **Imports**: Group imports: `std`, external crates, internal modules (`crate::...`).
-- **Visibility**: Default to private. Use `pub` only when necessary for external API.
-
-## 4. Specific Implementation Details
-
-### IPC & Communication
-- **Protocol**: JSON over Unix Domain Sockets (`/tmp/mycel-dev.sock` in dev).
-- **Serialization**: Use `serde` and `serde_json`.
-
-### AI & Intents
-- **Router**: `AiRouter` in `src/ai/mod.rs` handles switching between Local and Cloud LLMs.
-- **Intents**: Define new actions in `src/intent/mod.rs`.
-
-### Sandbox Execution
-- Code execution happens in `src/executor/mod.rs`.
-- **Safety**: Always assume code is untrusted. Use `nix` crate for isolation.
+## 4. Key Modules (`fylgia-runtime/src/`)
+- `lib.rs` — Core `MycelRuntime`, daemon startup, and `run_cli()`.
+- `bin/{fylgia,mycel,mycel-runtime}.rs` — Thin 4-line binary entry points.
+- `ai/` — `AiRouter`, `SaarRouter`, `SpendTracker` (G-Counter, ceilings, velocity, approvals), provider registry, local GPU queue.
+- `proxy/` — Loopback OpenAI/Anthropic proxy, protocol translators, streaming DLP rehydrator, `SseToolFirewall`, `UpstreamGatewayClient` + `AuditShipper`.
+- `policy/` — `PolicyEvaluator`, `DlpScanner`, `ToolFirewall`, `SemanticLoopTracker`, signed org policy bundles.
+- `audit/` — SHA-256 hash-chained `AuditLogger`, `verify_audit_log`, `tail_audit_log`, Prometheus metrics, `OtlpExporter`.
+- `memory/` — `flock`-safe BM25 + LWW CRDT JSONL memory service (`SyncPolicy::DeviceLocal` default).
+- `agent_bus/` — Persistent cross-harness Agent Bus, DLP-redacted messaging, advisory workspace locks, `herdr` notifications, ACP bridge.
+- `mcp/` — Stdio MCP JSON-RPC 2.0 gateway (daemon IPC delegation + local fallback) and upstream MCP manager.
+- `sync/` — WireGuard/TCP encrypted mesh sync, `FleetSpendDigest` gossip, `MemoryService` CRDT sync, `InferenceLeaseRegistry`, opt-in Nostr WebSocket mailbox client.
+- `cli/` — `up`, `wire`, `watch`, `doctor`, `status`, `report`, `approve-spend`, `memory`, `bus`, `mcp-server`, `audit`, `policy`, `service`, `export`, `import`, `nuke`.
+- `ipc/` — Unix domain socket JSON IPC server & live `SystemEvent` subscriptions.
+- `executor/` — Sandboxed code execution (`bwrap` / host fallback).
 
 ## 5. Workflow Rules for Agents
-
-1.  **Verification**: After every code change, run `cargo check` inside `fylgia-runtime`.
-2.  **Safety**: Never run `cargo run` without the `--dev` flag.
-3.  **Context**: Always read `CLAUDE.md` and `README.md` if unsure about architecture.
-4.  **Dependencies**: Check `Cargo.toml` before adding new crates. Prefer existing dependencies.
-5.  **Paths**: Always use absolute paths when using file tools (e.g., `/workspaces/mycel-os/...`).
-6.  **Refactoring**: Do not refactor generic logic without understanding the specific Mycel context (e.g., this is a Linux OS, not a generic web app).
-
-## 6. Common Issues & Fixes
-
-- **Missing Imports**: If `cargo check` fails with "unknown type", check if `use crate::...` is needed.
-- **Async Mismatch**: If "future cannot be sent between threads", check for non-Send types held across `.await` points.
-- **Ollama Connection**: If LLM fails, verify Ollama is running (`curl http://localhost:11434/api/tags`).
+1. **Verification**: Run `cargo check --all-targets` after every edit, and run `cargo fmt --all -- --check`, both `clippy` gates, and `cargo test --lib` (+ `--all-features`) before finishing.
+2. **Safety**: Never run the daemon without `--dev` or an isolated temporary `HOME`/socket/data dir.
+3. **Context**: Read `CLAUDE.md`, `DECISIONS.md`, and `docs/COMMERCIAL_BOUNDARY.md` when making architectural changes.
+4. **Dependencies**: Check `fylgia-runtime/Cargo.toml` before adding crates; prefer existing dependencies.

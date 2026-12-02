@@ -181,6 +181,10 @@ pub enum Command {
     Policy(PolicyArgs),
     /// Inspect and cryptographically verify the tamper-evident audit ledger
     Audit(AuditArgs),
+    /// Live terminal flight recorder for spend, agents, locks, firewall, and audit events
+    Watch(WatchArgs),
+    /// Run a comprehensive local health and configuration drift check
+    Doctor(DoctorArgs),
     /// Export local Fylgia config/memory/spend/audit state into an encrypted archive
     Export(ExportArgs),
     /// Restore an encrypted sovereign archive produced by `fylgia export`
@@ -193,6 +197,38 @@ pub enum Command {
 pub struct AuditArgs {
     #[command(subcommand)]
     pub action: AuditCommand,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct WatchArgs {
+    /// Print a single snapshot and exit immediately (CI / non-interactive mode)
+    #[arg(long)]
+    pub once: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Polling refresh interval in milliseconds for live mode [default: 2000]
+    #[arg(long, default_value_t = 2000)]
+    pub interval_ms: u64,
+    /// Number of recent audit events to include [default: 10]
+    #[arg(long, default_value_t = 10)]
+    pub limit: usize,
+    /// Optional explicit path to audit.jsonl
+    #[arg(long, value_name = "PATH")]
+    pub audit_log: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct DoctorArgs {
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Optional explicit config.toml path to inspect
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Optional explicit audit.jsonl path to verify
+    #[arg(long, value_name = "PATH")]
+    pub audit_log: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -1005,6 +1041,8 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         Command::Run { prompt } => cmd_run(&socket_path, prompt).await,
         Command::Chat => cmd_chat(&socket_path).await,
         Command::Bus(args) => cmd_bus(&socket_path, args).await,
+        Command::Watch(args) => cmd_watch(&socket_path, args).await,
+        Command::Doctor(args) => cmd_doctor(&socket_path, args).await,
     }
 }
 
@@ -1229,6 +1267,552 @@ fn cmd_audit(args: &AuditArgs) -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    /// `"ok"`, `"warn"`, or `"fail"`
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+/// Run a non-mutating health & configuration drift check (`fylgia doctor`).
+pub async fn run_doctor(args: &DoctorArgs, socket_path: &str) -> DoctorReport {
+    let mut checks = Vec::new();
+
+    // 1. Config file resolution & strict TOML parsing
+    let cfg_path = args.config.clone().unwrap_or_else(|| {
+        let primary = default_sovereign_config_dir().join("config.toml");
+        if primary.exists() {
+            return primary;
+        }
+        if let Some(base) = dirs::config_dir() {
+            let legacy = base.join("mycel").join("config.toml");
+            if legacy.exists() {
+                return legacy;
+            }
+        }
+        primary
+    });
+    let loaded_cfg = if cfg_path.exists() {
+        match crate::config::MycelConfig::load(&cfg_path.to_string_lossy(), false) {
+            Ok(cfg) => {
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: "ok".to_string(),
+                    detail: format!("Valid config at {}", cfg_path.display()),
+                });
+                cfg
+            }
+            Err(e) => {
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: "fail".to_string(),
+                    detail: format!("Invalid config at {}: {e}", cfg_path.display()),
+                });
+                crate::config::MycelConfig::default()
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "config".to_string(),
+            status: "warn".to_string(),
+            detail: format!(
+                "No config file at {} (using defaults; run `fylgia up`)",
+                cfg_path.display()
+            ),
+        });
+        crate::config::MycelConfig::default()
+    };
+
+    // 2. Data directories hygiene
+    let dirs_found = all_default_sovereign_data_dirs();
+    let has_legacy = dirs_found.iter().any(|p| p.ends_with("mycel"));
+    let has_canonical = dirs_found.iter().any(|p| p.ends_with("fylgia"));
+    let dir_list: Vec<String> = dirs_found.iter().map(|p| p.display().to_string()).collect();
+    checks.push(DoctorCheck {
+        name: "data_dirs".to_string(),
+        status: if has_legacy && has_canonical {
+            "warn".to_string()
+        } else {
+            "ok".to_string()
+        },
+        detail: if has_legacy && has_canonical {
+            format!(
+                "Both canonical and legacy data dirs exist: {}",
+                dir_list.join(", ")
+            )
+        } else {
+            format!("Active data dir(s): {}", dir_list.join(", "))
+        },
+    });
+
+    // 3. Daemon IPC liveness & uptime
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        send_request(socket_path, &IpcRequest::Status, None),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::Status {
+            version,
+            uptime,
+            sessions,
+            llm_model,
+            cloud_spend_usd,
+        })) => {
+            checks.push(DoctorCheck {
+                name: "daemon_ipc".to_string(),
+                status: "ok".to_string(),
+                detail: format!(
+                    "Running v{version} on {socket_path} (uptime={uptime}s, sessions={sessions}, model={llm_model}, spend=${cloud_spend_usd:.4})"
+                ),
+            });
+        }
+        _ => {
+            checks.push(DoctorCheck {
+                name: "daemon_ipc".to_string(),
+                status: "warn".to_string(),
+                detail: format!("Daemon not reachable at {socket_path}"),
+            });
+        }
+    }
+
+    // 4. Proxy token file permissions (must be 0600 on Unix)
+    if let Some(tok_raw) = crate::proxy::default_proxy_token_path() {
+        let tok_path = PathBuf::from(tok_raw);
+        if tok_path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&tok_path)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0);
+                if mode & 0o077 != 0 {
+                    checks.push(DoctorCheck {
+                        name: "proxy_token".to_string(),
+                        status: "fail".to_string(),
+                        detail: format!(
+                            "{} has overly broad permissions {:o} (expected 0600)",
+                            tok_path.display(),
+                            mode
+                        ),
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "proxy_token".to_string(),
+                        status: "ok".to_string(),
+                        detail: format!("{} present (mode {:04o})", tok_path.display(), mode),
+                    });
+                }
+            }
+            #[cfg(not(unix))]
+            checks.push(DoctorCheck {
+                name: "proxy_token".to_string(),
+                status: "ok".to_string(),
+                detail: format!("{} present", tok_path.display()),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "proxy_token".to_string(),
+                status: "warn".to_string(),
+                detail: format!("Proxy token not yet created at {}", tok_path.display()),
+            });
+        }
+    }
+
+    // 5. Sandbox backend
+    let backend = crate::executor::resolve_backend(loaded_cfg.sandbox.backend);
+    checks.push(DoctorCheck {
+        name: "sandbox_backend".to_string(),
+        status: if backend.as_str() == "bwrap" {
+            "ok".to_string()
+        } else {
+            "warn".to_string()
+        },
+        detail: format!("Resolved sandbox backend: {}", backend.as_str()),
+    });
+
+    // 6. Local LLM reachability (non-blocking 1s probe)
+    let probe_url = match loaded_cfg.local_backend {
+        crate::config::LocalBackend::Ollama | crate::config::LocalBackend::Auto => {
+            format!("{}/api/tags", loaded_cfg.ollama_url.trim_end_matches('/'))
+        }
+        crate::config::LocalBackend::LlamaCpp => {
+            format!(
+                "{}/v1/models",
+                loaded_cfg.llama_cpp_url.trim_end_matches('/')
+            )
+        }
+    };
+    let probe_ok = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(1))
+        .build()
+    {
+        Ok(c) => c
+            .get(&probe_url)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success()),
+        Err(_) => false,
+    };
+    checks.push(DoctorCheck {
+        name: "local_llm".to_string(),
+        status: if probe_ok {
+            "ok".to_string()
+        } else {
+            "warn".to_string()
+        },
+        detail: if probe_ok {
+            format!(
+                "Reachable at {probe_url} (model={})",
+                loaded_cfg.local_model
+            )
+        } else {
+            format!("Not reachable at {probe_url}")
+        },
+    });
+
+    // 7. Tamper-evident audit chain verification
+    let audit_path = args
+        .audit_log
+        .clone()
+        .unwrap_or_else(default_audit_log_path);
+    if audit_path.exists() {
+        match crate::audit::verify_audit_log(&audit_path) {
+            Ok(rep) if rep.valid => {
+                checks.push(DoctorCheck {
+                    name: "audit_chain".to_string(),
+                    status: "ok".to_string(),
+                    detail: format!(
+                        "{} verified ({} total, {} chained)",
+                        audit_path.display(),
+                        rep.total_entries,
+                        rep.chained_entries
+                    ),
+                });
+            }
+            Ok(rep) => {
+                checks.push(DoctorCheck {
+                    name: "audit_chain".to_string(),
+                    status: "fail".to_string(),
+                    detail: format!(
+                        "TAMPERING DETECTED in {}: {}",
+                        audit_path.display(),
+                        rep.first_error.unwrap_or_else(|| "chain mismatch".into())
+                    ),
+                });
+            }
+            Err(e) => {
+                checks.push(DoctorCheck {
+                    name: "audit_chain".to_string(),
+                    status: "fail".to_string(),
+                    detail: format!("Failed to read {}: {e}", audit_path.display()),
+                });
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "audit_chain".to_string(),
+            status: "ok".to_string(),
+            detail: format!("No audit log yet at {}", audit_path.display()),
+        });
+    }
+
+    // 8. Detected coding harnesses
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let path_env = std::env::var("PATH").ok();
+    let harnesses = wire::detect_installed_harnesses(&home, path_env.as_deref());
+    let detected_names: Vec<String> = harnesses
+        .iter()
+        .filter(|h| h.binary_found || h.config_dir_exists)
+        .map(|h| h.harness.as_str().to_string())
+        .collect();
+    checks.push(DoctorCheck {
+        name: "harnesses".to_string(),
+        status: "ok".to_string(),
+        detail: if detected_names.is_empty() {
+            "No external coding harnesses detected".to_string()
+        } else {
+            format!("Detected: {}", detected_names.join(", "))
+        },
+    });
+
+    // 9. Sovereign sync & telemetry posture
+    checks.push(DoctorCheck {
+        name: "sovereignty".to_string(),
+        status: "ok".to_string(),
+        detail: format!(
+            "mesh={}, nostr_relays={}, otlp={}, upstream_gateway={}",
+            loaded_cfg.mesh.enabled,
+            loaded_cfg.mesh.nostr.relays.len(),
+            loaded_cfg.otlp.enabled,
+            loaded_cfg.gateway.enabled
+        ),
+    });
+
+    let ok = checks.iter().all(|c| c.status != "fail");
+    DoctorReport { ok, checks }
+}
+
+async fn cmd_doctor(socket_path: &str, args: &DoctorArgs) -> Result<()> {
+    let report = run_doctor(args, socket_path).await;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Fylgia Doctor");
+        println!("─────────────");
+        for check in &report.checks {
+            let badge = match check.status.as_str() {
+                "ok" => "[OK]  ",
+                "warn" => "[WARN]",
+                _ => "[FAIL]",
+            };
+            println!("{badge} {:<18} {}", check.name, check.detail);
+        }
+        println!(
+            "\nOverall: {}",
+            if report.ok {
+                "HEALTHY"
+            } else {
+                "ISSUES DETECTED"
+            }
+        );
+    }
+    if !report.ok {
+        bail!("fylgia doctor detected one or more critical failures");
+    }
+    Ok(())
+}
+
+/// Build a single flight-recorder snapshot for `fylgia watch` (daemon + spend + bus + audit).
+pub async fn build_watch_snapshot(
+    socket_path: &str,
+    audit_log: Option<&Path>,
+    limit: usize,
+) -> serde_json::Value {
+    let ipc_timeout = std::time::Duration::from_millis(800);
+
+    let daemon = match tokio::time::timeout(
+        ipc_timeout,
+        send_request(socket_path, &IpcRequest::Status, None),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::Status {
+            version,
+            uptime,
+            sessions,
+            llm_model,
+            cloud_spend_usd,
+        })) => serde_json::json!({
+            "running": true,
+            "version": version,
+            "uptime_secs": uptime,
+            "sessions": sessions,
+            "llm_model": llm_model,
+            "cloud_spend_usd": cloud_spend_usd,
+        }),
+        _ => serde_json::json!({
+            "running": false,
+            "socket": socket_path,
+        }),
+    };
+
+    let spend = match tokio::time::timeout(
+        ipc_timeout,
+        send_request(socket_path, &IpcRequest::SpendReport, None),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::SpendReport { report, .. })) => {
+            serde_json::to_value(report).unwrap_or(serde_json::Value::Null)
+        }
+        _ => serde_json::Value::Null,
+    };
+
+    let agents = match tokio::time::timeout(
+        ipc_timeout,
+        send_request(socket_path, &IpcRequest::AgentList, None),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::AgentList { agents })) => agents,
+        _ => Vec::new(),
+    };
+
+    let locks = match tokio::time::timeout(
+        ipc_timeout,
+        send_request(socket_path, &IpcRequest::WorkspaceLockList, None),
+    )
+    .await
+    {
+        Ok(Ok(IpcResponse::WorkspaceLocks { locks })) => locks,
+        _ => Vec::new(),
+    };
+
+    let log_path = audit_log
+        .map(PathBuf::from)
+        .unwrap_or_else(default_audit_log_path);
+    let recent_audit = if log_path.exists() {
+        crate::audit::tail_audit_log(&log_path, limit).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    serde_json::json!({
+        "timestamp_utc": chrono::Utc::now().to_rfc3339(),
+        "daemon": daemon,
+        "spend": spend,
+        "agents": agents,
+        "locks": locks,
+        "recent_audit": recent_audit,
+    })
+}
+
+fn render_watch_snapshot_text(snap: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let ts = snap["timestamp_utc"].as_str().unwrap_or("-");
+    out.push_str(&format!("=== Fylgia Watch ({ts}) ===\n"));
+    if snap["daemon"]["running"].as_bool() == Some(true) {
+        out.push_str(&format!(
+            "Daemon: RUNNING v{} | uptime={}s | model={} | spend_today=${:.4}\n",
+            snap["daemon"]["version"].as_str().unwrap_or("?"),
+            snap["daemon"]["uptime_secs"].as_u64().unwrap_or(0),
+            snap["daemon"]["llm_model"].as_str().unwrap_or("?"),
+            snap["daemon"]["cloud_spend_usd"].as_f64().unwrap_or(0.0),
+        ));
+    } else {
+        out.push_str("Daemon: OFFLINE\n");
+    }
+
+    if snap["spend"].is_object() {
+        out.push_str(&format!(
+            "Budget: state={} | daily=${:.4} / soft=${:.2} / hard=${:.2}\n",
+            snap["spend"]["budget_state"].as_str().unwrap_or("unknown"),
+            snap["spend"]["spent_today_usd"].as_f64().unwrap_or(0.0),
+            snap["spend"]["soft_target_daily_usd"]
+                .as_f64()
+                .unwrap_or(0.0),
+            snap["spend"]["hard_ceiling_daily_usd"]
+                .as_f64()
+                .unwrap_or(0.0),
+        ));
+    }
+
+    let agent_count = snap["agents"].as_array().map(|a| a.len()).unwrap_or(0);
+    let lock_count = snap["locks"].as_array().map(|a| a.len()).unwrap_or(0);
+    out.push_str(&format!(
+        "Agent Bus: {agent_count} active agent(s) | {lock_count} active workspace lock(s)\n"
+    ));
+
+    if let Some(events) = snap["recent_audit"].as_array() {
+        out.push_str(&format!("Recent Audit ({}):\n", events.len()));
+        for ev in events {
+            out.push_str(&format!(
+                "  [#{}] {} {:<20} {:<10} client={} model={} cost=${:.5}\n",
+                ev["seq"].as_u64().unwrap_or(0),
+                ev["timestamp_utc"].as_str().unwrap_or("-"),
+                ev["event_type"].as_str().unwrap_or("-"),
+                ev["outcome"].as_str().unwrap_or("-"),
+                ev["client_id"].as_str().unwrap_or("-"),
+                ev["model"].as_str().unwrap_or("-"),
+                ev["cost_usd"].as_f64().unwrap_or(0.0),
+            ));
+        }
+    }
+    out
+}
+
+async fn cmd_watch(socket_path: &str, args: &WatchArgs) -> Result<()> {
+    let snap = build_watch_snapshot(socket_path, args.audit_log.as_deref(), args.limit).await;
+    if args.once {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&snap)?);
+        } else {
+            print!("{}", render_watch_snapshot_text(&snap));
+        }
+        return Ok(());
+    }
+
+    if !args.json {
+        print!("{}", render_watch_snapshot_text(&snap));
+        println!("Streaming live events (Ctrl+C to exit)...");
+    } else {
+        println!("{}", serde_json::to_string(&snap)?);
+    }
+
+    // Best-effort live IPC event subscription stream alongside periodic refresh.
+    let sock_clone = socket_path.to_string();
+    let json_mode = args.json;
+    let sub_task = tokio::spawn(async move {
+        if let Ok(stream) = tokio::net::UnixStream::connect(&sock_clone).await {
+            let (read_half, mut write_half) = stream.into_split();
+            let req = IpcRequest::Subscribe { events: None };
+            if let Ok(mut line) = serde_json::to_string(&req) {
+                line.push('\n');
+                if write_half.write_all(line.as_bytes()).await.is_ok()
+                    && write_half.flush().await.is_ok()
+                {
+                    let mut lines = tokio::io::BufReader::new(read_half).lines();
+                    while let Ok(Some(raw)) = lines.next_line().await {
+                        if json_mode {
+                            println!("{raw}");
+                        } else if let Ok(IpcResponse::Event { event }) =
+                            serde_json::from_str::<IpcResponse>(&raw)
+                        {
+                            match event {
+                                crate::events::SystemEvent::SpendApprovalRequired {
+                                    id,
+                                    scope,
+                                    reason,
+                                    ..
+                                } => {
+                                    println!(
+                                        "[APPROVAL REQUIRED] id={id} scope={scope} reason={reason}\n  -> Run: fylgia approve-spend {id} bump|cheap|local|deny"
+                                    );
+                                }
+                                other => {
+                                    println!("[EVENT] {other:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut ticker =
+        tokio::time::interval(std::time::Duration::from_millis(args.interval_ms.max(250)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            _ = ticker.tick() => {
+                let s = build_watch_snapshot(socket_path, args.audit_log.as_deref(), args.limit).await;
+                if args.json {
+                    println!("{}", serde_json::to_string(&s)?);
+                } else {
+                    print!("\n{}", render_watch_snapshot_text(&s));
+                }
+            }
+        }
+    }
+
+    sub_task.abort();
+    Ok(())
 }
 
 fn cmd_export(args: &ExportArgs) -> Result<()> {
@@ -1521,13 +2105,14 @@ async fn cmd_status(socket_path: &str) -> Result<()> {
     match send_request(socket_path, &IpcRequest::Status, None).await? {
         IpcResponse::Status {
             version,
+            uptime,
             sessions,
             llm_model,
             cloud_spend_usd,
-            ..
         } => {
             println!("Runtime: Running");
             println!("Version: {version}");
+            println!("Uptime: {uptime}s");
             println!("Sessions: {sessions}");
             println!("LLM Model: {llm_model}");
             println!("Cloud Spend Today: ${cloud_spend_usd:.4}");
@@ -7230,5 +7815,155 @@ mod tests {
                 action: BusCommand::Locks,
             }))
         );
+    }
+
+    #[tokio::test]
+    async fn test_sprint4_doctor_watch_and_ipc_uptime() {
+        // 1. CLI parsing for `watch` and `doctor`
+        assert_eq!(
+            parse(&["fylgia", "watch", "--once", "--json", "--limit", "5"]).command,
+            Some(Command::Watch(WatchArgs {
+                once: true,
+                json: true,
+                interval_ms: 2000,
+                limit: 5,
+                audit_log: None,
+            }))
+        );
+        assert_eq!(
+            parse(&["fylgia", "doctor", "--json"]).command,
+            Some(Command::Doctor(DoctorArgs {
+                json: true,
+                config: None,
+                audit_log: None,
+            }))
+        );
+
+        // 2. Spin up a live daemon with backdated started_at so uptime >= 5s.
+        let dir = std::env::temp_dir().join(format!("fylgia-s4-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("runtime.sock");
+        let cfg_path = dir.join("config.toml");
+        let audit_path = dir.join("audit.jsonl");
+
+        std::fs::write(&cfg_path, "local_model = \"qwen3:8b\"\n").unwrap();
+
+        let mut cfg = crate::config::MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+            llama_cpp_url: "http://127.0.0.1:9".to_string(),
+            local_model: "qwen3:8b".to_string(),
+            ipc_socket_path: sock_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        cfg.mcp.enabled = false;
+        cfg.sandbox.mode = crate::config::SandboxMode::Host;
+
+        let context_manager = crate::context::ContextManager::new(&cfg).await.unwrap();
+        let ai_router = crate::ai::AiRouter::cloud_only(&cfg).await.unwrap();
+        let executor = crate::executor::CodeExecutor::new(&cfg).unwrap();
+        let policy_evaluator = crate::policy::PolicyEvaluator::with_defaults();
+        let confirmations = crate::policy::ConfirmationStore::new();
+        let (event_bus, _) = tokio::sync::broadcast::channel(16);
+        let mcp_manager = crate::mcp::McpManager::new(&cfg.mcp, ".", event_bus.clone())
+            .await
+            .unwrap();
+        let sync_service = crate::sync::SyncService::new(&cfg, None, event_bus.clone())
+            .await
+            .unwrap();
+        let selfdev =
+            crate::selfdev::SelfDevService::new(cfg.selfdev.clone(), dir.join("selfdev.json"))
+                .await;
+        let command_registry =
+            crate::commands::CommandRegistry::load(dir.join("commands.json")).await;
+        let audit_logger =
+            std::sync::Arc::new(crate::audit::AuditLogger::new(audit_path.clone()).unwrap());
+        audit_logger
+            .log(crate::audit::AuditEvent::new("inference", "allowed"))
+            .unwrap();
+        let memory_service = crate::memory::MemoryService::open(dir.join("memory.jsonl"))
+            .await
+            .unwrap();
+        let agent_bus =
+            crate::agent_bus::AgentBus::with_persistence(dir.join("agent_bus.jsonl")).unwrap();
+        #[cfg(feature = "collective")]
+        let collective_service = crate::collective::CollectiveService::new(&cfg, false)
+            .await
+            .unwrap();
+
+        let runtime = crate::MycelRuntime {
+            config: cfg.clone(),
+            context_manager,
+            ai_router,
+            executor,
+            policy_evaluator,
+            confirmations,
+            sync_service,
+            mcp_manager,
+            selfdev,
+            command_registry,
+            audit_logger,
+            memory_service,
+            agent_bus,
+            #[cfg(feature = "collective")]
+            collective_service,
+            event_bus,
+            started_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(7))
+                .unwrap_or_else(std::time::Instant::now),
+        };
+
+        let ipc_server = std::sync::Arc::new(crate::ipc::IpcServer::new(&runtime).await.unwrap());
+        let ipc_task = {
+            let s = std::sync::Arc::clone(&ipc_server);
+            tokio::spawn(async move {
+                let _ = s.run().await;
+            })
+        };
+        tokio::task::yield_now().await;
+
+        let sock_str = sock_path.to_string_lossy().to_string();
+
+        // 3. Watch snapshot reports live daemon, uptime >= 5, and recent audit entry.
+        let snap = build_watch_snapshot(&sock_str, Some(&audit_path), 10).await;
+        assert_eq!(snap["daemon"]["running"], true);
+        assert!(
+            snap["daemon"]["uptime_secs"].as_u64().unwrap_or(0) >= 5,
+            "IPC uptime must be tracked, got: {snap}"
+        );
+        assert_eq!(snap["recent_audit"].as_array().unwrap().len(), 1);
+        let rendered = render_watch_snapshot_text(&snap);
+        assert!(rendered.contains("RUNNING"));
+
+        // 4. Doctor passes with valid config + valid hash-chained audit log.
+        let doc_args = DoctorArgs {
+            json: true,
+            config: Some(cfg_path.clone()),
+            audit_log: Some(audit_path.clone()),
+        };
+        let doc = run_doctor(&doc_args, &sock_str).await;
+        let ipc_check = doc.checks.iter().find(|c| c.name == "daemon_ipc").unwrap();
+        assert_eq!(ipc_check.status, "ok");
+        assert!(ipc_check.detail.contains("uptime="));
+        let audit_check = doc.checks.iter().find(|c| c.name == "audit_chain").unwrap();
+        assert_eq!(audit_check.status, "ok");
+
+        // 5. Tampering with audit.jsonl causes doctor to report `ok == false` and `audit_chain == fail`.
+        let tampered = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .replace("\"allowed\"", "\"tampered\"");
+        std::fs::write(&audit_path, tampered).unwrap();
+        let doc_tampered = run_doctor(&doc_args, &sock_str).await;
+        assert!(!doc_tampered.ok);
+        let audit_bad = doc_tampered
+            .checks
+            .iter()
+            .find(|c| c.name == "audit_chain")
+            .unwrap();
+        assert_eq!(audit_bad.status, "fail");
+
+        ipc_task.abort();
+        drop(ipc_server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

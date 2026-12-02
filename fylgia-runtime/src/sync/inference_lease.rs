@@ -178,6 +178,8 @@ pub fn synthesize_endpoint_url(verified_peer_ip: IpAddr, port: u16) -> Result<St
 pub struct InferenceLeaseRegistry {
     trusted_peers: Option<HashSet<String>>,
     leases: HashMap<String, VerifiedPeerEndpoint>,
+    #[cfg(test)]
+    allow_loopback_for_tests: bool,
 }
 
 impl InferenceLeaseRegistry {
@@ -192,7 +194,14 @@ impl InferenceLeaseRegistry {
         Self {
             trusted_peers: Some(trusted_peers),
             leases: HashMap::new(),
+            #[cfg(test)]
+            allow_loopback_for_tests: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_allow_loopback_for_tests(&mut self, allow: bool) {
+        self.allow_loopback_for_tests = allow;
     }
 
     /// Update the optional trusted-peer allowlist and purge any non-trusted leases.
@@ -268,6 +277,23 @@ impl InferenceLeaseRegistry {
         }
 
         verify_inference_lease_signature(lease)?;
+        #[cfg(test)]
+        let endpoint_url = if self.allow_loopback_for_tests && verified_peer_ip.is_loopback() {
+            if lease.port < MIN_LEASE_PORT {
+                bail!(
+                    "Invalid InferenceLease port {}: must be >= {}",
+                    lease.port,
+                    MIN_LEASE_PORT
+                );
+            }
+            match verified_peer_ip {
+                IpAddr::V4(v4) => format!("http://{v4}:{}/v1", lease.port),
+                IpAddr::V6(v6) => format!("http://[{v6}]:{}/v1", lease.port),
+            }
+        } else {
+            synthesize_endpoint_url(verified_peer_ip, lease.port)?
+        };
+        #[cfg(not(test))]
         let endpoint_url = synthesize_endpoint_url(verified_peer_ip, lease.port)?;
 
         let verified = VerifiedPeerEndpoint {

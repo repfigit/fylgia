@@ -818,7 +818,7 @@ async fn process_request_with_ownership(
             let cloud_spend = runtime.ai_router.cloud_spend_today().await;
             IpcResponse::Status {
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                uptime: 0, // TODO: Track uptime
+                uptime: runtime.started_at.elapsed().as_secs(),
                 sessions: session_count,
                 llm_model: runtime.config.local_model.clone(),
                 cloud_spend_usd: cloud_spend,
@@ -1525,7 +1525,7 @@ pub enum IpcResponse {
     /// Chat response
     Chat {
         response: String,
-        surface: Option<crate::ui::Surface>,
+        surface: Option<serde_json::Value>,
     },
     /// Chat chunk (for streaming)
     ChatChunk { delta: String },
@@ -1995,7 +1995,6 @@ mod tests {
         let executor = crate::executor::CodeExecutor::new(&config).unwrap();
         let policy_evaluator = crate::policy::PolicyEvaluator::with_defaults();
         let confirmations = crate::policy::ConfirmationStore::new();
-        let ui_factory = crate::ui::UiFactory::new(&config).unwrap();
         let (event_bus, _) = tokio::sync::broadcast::channel(16);
         let mcp_manager = crate::mcp::McpManager::new(&config.mcp, ".", event_bus.clone())
             .await
@@ -2031,7 +2030,6 @@ mod tests {
             executor,
             policy_evaluator,
             confirmations,
-            ui_factory,
             sync_service,
             mcp_manager,
             selfdev,
@@ -2042,6 +2040,7 @@ mod tests {
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,
+            started_at: std::time::Instant::now(),
         }
     }
 

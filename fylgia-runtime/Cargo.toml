@@ -7,17 +7,21 @@ description = "Fylgia — AI agent governance, memory, and cost-routing sidecar"
 license = "MIT"
 repository = "https://github.com/repfigit/fylgia"
 
+[lib]
+name = "fylgia_runtime"
+path = "src/lib.rs"
+
 [[bin]]
 name = "fylgia"
-path = "src/main.rs"
+path = "src/bin/fylgia.rs"
 
 [[bin]]
 name = "mycel"
-path = "src/main.rs"
+path = "src/bin/mycel.rs"
 
 [[bin]]
 name = "mycel-runtime"
-path = "src/main.rs"
+path = "src/bin/mycel-runtime.rs"
 
 [dependencies]
 # Async runtime
@@ -78,6 +82,7 @@ chacha20poly1305 = "0.10.1"
 ring = "0.17"
 sha2 = "0.10"
 tokio-util = { version = "0.7.18", features = ["codec"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [features]
 default = ["ollama"]

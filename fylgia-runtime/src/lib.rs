@@ -19,7 +19,6 @@ mod agent_bus;
 mod ai;
 mod audit;
 mod cli;
-mod codegen;
 #[cfg(feature = "collective")]
 mod collective;
 mod commands;
@@ -38,7 +37,6 @@ mod recovery;
 mod selfdev;
 mod service;
 mod sync;
-mod ui;
 
 use crate::config::MycelConfig;
 
@@ -104,8 +102,7 @@ fn load_daemon_env_file_if_present() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+pub async fn run_cli() -> Result<()> {
     let parsed = cli::Cli::parse();
     let args = match parsed.mode() {
         cli::CliMode::Client(cmd) => {
@@ -189,7 +186,6 @@ async fn main() -> Result<()> {
     let executor = executor::CodeExecutor::new(&config)?;
     let policy_evaluator = policy::PolicyEvaluator::with_defaults();
     let confirmations = policy::ConfirmationStore::new();
-    let ui_factory = ui::UiFactory::new(&config)?;
 
     // Initialize MCP manager with default void-tools config if none specified
     let runtime_path = std::env::current_dir()
@@ -236,10 +232,35 @@ async fn main() -> Result<()> {
     )
     .await;
 
-    // Durable, secret-redacted governance audit log (0600 permissions).
-    let audit_logger = std::sync::Arc::new(audit::AuditLogger::new(
+    // Durable, secret-redacted governance audit log (0600 permissions) with optional
+    // non-blocking OTLP telemetry and upstream enterprise gateway audit shipping.
+    let (telemetry_shutdown_tx, telemetry_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut audit_logger_raw = audit::AuditLogger::new(
         std::path::PathBuf::from(&config.context_path).join("audit.jsonl"),
-    )?);
+    )?;
+    let mut audit_flush_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if config.gateway.enabled && config.gateway.forward_audit_events {
+        let gw_client = proxy::gateway::UpstreamGatewayClient::new(config.gateway.clone())?;
+        let shipper = proxy::gateway::AuditShipper::with_defaults(gw_client);
+        audit_flush_handle = Some(shipper.spawn_flush_loop(
+            std::time::Duration::from_secs(5),
+            telemetry_shutdown_rx.clone(),
+        ));
+        audit_logger_raw = audit_logger_raw.with_audit_shipper(shipper);
+        tracing::info!("Upstream gateway audit shipper enabled (non-blocking 5s batch flush)");
+    }
+    let otlp_exporter = if config.otlp.enabled {
+        let exporter = audit::OtlpExporter::new(config.otlp.clone())?;
+        audit_logger_raw = audit_logger_raw.with_otlp_exporter(exporter.clone());
+        tracing::info!(
+            endpoint = %config.otlp.endpoint,
+            "OTLP/HTTP JSON telemetry exporter enabled"
+        );
+        Some(exporter)
+    } else {
+        None
+    };
+    let audit_logger = std::sync::Arc::new(audit_logger_raw);
 
     // Canonical local-first memory service (0600 JSONL + BM25 + flock) and Cross-Agent Bus.
     let memory_path = std::env::var("FYLGIA_MEMORY_PATH")
@@ -262,14 +283,48 @@ async fn main() -> Result<()> {
         .with_dlp_config(config.effective_dlp_config())
         .with_audit_logger((*audit_logger).clone());
 
-    // Let the sync service apply DefineCommand events from the mesh into the
-    // registry, so commands follow the user across their devices.
+    // Wire Phase 6 sovereign mesh sync (commands, context, synced memory CRDT, spend G-Counter,
+    // and dynamic SSRF-proof PeerLocal GPU inference leases).
     sync_service
         .set_command_registry(command_registry.clone())
         .await;
     sync_service
         .set_context_manager(context_manager.clone())
         .await;
+    sync_service
+        .set_memory_service(memory_service.clone())
+        .await;
+    sync_service
+        .set_spend_tracker(ai_router.spend_tracker())
+        .await;
+    ai_router.set_inference_lease_registry(sync_service.inference_lease_registry());
+
+    // Periodic OTLP metrics export when `[otlp] enabled = true` (opt-in, off by default).
+    let otlp_metrics_handle = otlp_exporter.map(|exporter| {
+        let router_clone = ai_router.clone();
+        let audit_clone = std::sync::Arc::clone(&audit_logger);
+        let mut shutdown_rx = telemetry_shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let report = router_clone.spend_report();
+                        let stats = audit_clone.stats();
+                        if let Err(e) = exporter.export_metrics(&report, &stats).await {
+                            tracing::debug!(error = %e, "Periodic OTLP metrics export failed");
+                        }
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
 
     #[cfg(feature = "collective")]
     let collective_service =
@@ -285,7 +340,6 @@ async fn main() -> Result<()> {
         executor,
         policy_evaluator,
         confirmations,
-        ui_factory,
         sync_service,
         mcp_manager,
         selfdev,
@@ -296,6 +350,7 @@ async fn main() -> Result<()> {
         #[cfg(feature = "collective")]
         collective_service,
         event_bus,
+        started_at: std::time::Instant::now(),
     };
 
     let ipc_server = ipc::IpcServer::new(&runtime).await?;
@@ -393,6 +448,14 @@ async fn main() -> Result<()> {
         }
     }
 
+    let _ = telemetry_shutdown_tx.send(true);
+    if let Some(handle) = audit_flush_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
+    }
+    if let Some(handle) = otlp_metrics_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+    }
+
     if let Some((proxy_server, proxy_join)) = proxy_handle {
         proxy_server.shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_join).await;
@@ -417,7 +480,6 @@ pub struct MycelRuntime {
     pub executor: executor::CodeExecutor,
     pub policy_evaluator: policy::PolicyEvaluator,
     pub confirmations: policy::ConfirmationStore,
-    pub ui_factory: ui::UiFactory,
     pub sync_service: sync::SyncService,
     pub mcp_manager: mcp::McpManager,
     pub selfdev: selfdev::SelfDevService,
@@ -428,6 +490,7 @@ pub struct MycelRuntime {
     #[cfg(feature = "collective")]
     pub collective_service: collective::CollectiveService,
     pub event_bus: tokio::sync::broadcast::Sender<events::SystemEvent>,
+    pub started_at: std::time::Instant,
 }
 
 impl MycelRuntime {
@@ -1703,7 +1766,6 @@ mod tests {
         let executor = executor::CodeExecutor::new(&config).unwrap();
         let policy_evaluator = policy::PolicyEvaluator::with_defaults();
         let confirmations = policy::ConfirmationStore::new();
-        let ui_factory = ui::UiFactory::new(&config).unwrap();
         let (event_bus, _) = tokio::sync::broadcast::channel(16);
         let mcp_manager = mcp::McpManager::new(&config.mcp, ".", event_bus.clone())
             .await
@@ -1738,7 +1800,6 @@ mod tests {
             executor,
             policy_evaluator,
             confirmations,
-            ui_factory,
             sync_service,
             mcp_manager,
             selfdev,
@@ -1749,6 +1810,7 @@ mod tests {
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,
+            started_at: std::time::Instant::now(),
         }
     }
 

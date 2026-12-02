@@ -426,6 +426,8 @@ struct AuditInner {
 pub struct AuditLogger {
     path: Option<PathBuf>,
     inner: Arc<Mutex<AuditInner>>,
+    shipper: Option<Arc<crate::proxy::gateway::AuditShipper>>,
+    otlp: Option<Arc<OtlpExporter>>,
 }
 
 impl AuditLogger {
@@ -470,6 +472,8 @@ impl AuditLogger {
                 last_seq,
                 last_hash,
             })),
+            shipper: None,
+            otlp: None,
         })
     }
 
@@ -478,7 +482,21 @@ impl AuditLogger {
         Self {
             path: None,
             inner: Arc::new(Mutex::new(AuditInner::default())),
+            shipper: None,
+            otlp: None,
         }
+    }
+
+    /// Attach an optional non-blocking [`crate::proxy::gateway::AuditShipper`].
+    pub fn with_audit_shipper(mut self, shipper: crate::proxy::gateway::AuditShipper) -> Self {
+        self.shipper = Some(Arc::new(shipper));
+        self
+    }
+
+    /// Attach an optional non-blocking [`OtlpExporter`] for shipping redacted audit logs.
+    pub fn with_otlp_exporter(mut self, exporter: OtlpExporter) -> Self {
+        self.otlp = Some(Arc::new(exporter));
+        self
     }
 
     /// Path to the JSONL audit log file, if file-backed.
@@ -526,6 +544,22 @@ impl AuditLogger {
         inner.last_seq = next_seq;
         inner.last_hash = Some(entry_hash);
         inner.stats.record(&clean);
+        drop(inner);
+
+        if let Some(shipper) = &self.shipper {
+            let _ = shipper.enqueue(clean.clone());
+        }
+        if let Some(exporter) = &self.otlp {
+            if exporter.is_enabled() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let exp = Arc::clone(exporter);
+                    let ev = clean.clone();
+                    handle.spawn(async move {
+                        let _ = exp.export_audit_events(&[ev]).await;
+                    });
+                }
+            }
+        }
         Ok(clean)
     }
 

@@ -704,6 +704,212 @@ pub fn unwrap_mailbox_event(
     })
 }
 
+/// Persist or load this node's 32-byte Nostr Ed25519 keypair at `<context_path>/nostr_key` (mode `0600`).
+pub fn load_or_generate_nostr_keypair(context_path: &std::path::Path) -> Result<NostrKeypair> {
+    let key_path = context_path.join("nostr_key");
+    if key_path.exists() {
+        super::restrict_to_owner(&key_path)?;
+        let bytes = std::fs::read(&key_path)
+            .with_context(|| format!("Failed to read Nostr key at {}", key_path.display()))?;
+        let seed: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow!("Invalid Nostr key length at {}", key_path.display()))?;
+        return NostrKeypair::from_seed(seed);
+    }
+    let kp = NostrKeypair::generate()?;
+    std::fs::create_dir_all(context_path)?;
+    super::write_owner_only(&key_path, &kp.seed)?;
+    Ok(kp)
+}
+
+/// Publish a signed NIP-01 [`NostrEvent`] to all configured relays over WebSocket (`["EVENT", event]`).
+///
+/// Strictly obeys [`NostrSyncConfig::dispatch_plan`]: returns `Ok(0)` with zero
+/// network I/O when `enabled == false` or `relays` is empty.
+pub async fn publish_event_to_relays(
+    config: &NostrSyncConfig,
+    event: &NostrEvent,
+    timeout: std::time::Duration,
+) -> Result<usize> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let relays = plan_relay_publish(config, event)?;
+    if relays.is_empty() {
+        return Ok(0);
+    }
+
+    let wire = serde_json::to_string(&serde_json::json!(["EVENT", event]))
+        .context("Failed to serialize NIP-01 EVENT frame")?;
+    let mut accepted = 0usize;
+
+    for relay in relays {
+        let publish_one = async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&relay)
+                .await
+                .with_context(|| format!("Failed to connect to Nostr relay {relay}"))?;
+            ws.send(Message::Text(wire.clone()))
+                .await
+                .with_context(|| format!("Failed to send EVENT to Nostr relay {relay}"))?;
+
+            let mut ok_received = false;
+            while let Some(frame) = ws.next().await {
+                match frame {
+                    Ok(Message::Text(txt)) => {
+                        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) {
+                            if arr.first().and_then(|v| v.as_str()) == Some("OK")
+                                && arr.get(1).and_then(|v| v.as_str()) == Some(event.id.as_str())
+                            {
+                                ok_received = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        let _ = ws.send(Message::Pong(payload)).await;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+            let _ = ws.close(None).await;
+            Ok::<bool, anyhow::Error>(ok_received)
+        };
+
+        match tokio::time::timeout(timeout, publish_one).await {
+            Ok(Ok(true)) => accepted += 1,
+            Ok(Ok(false)) => {
+                tracing::debug!(relay = %relay, event_id = %event.id, "Nostr relay rejected or did not OK event");
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(relay = %relay, error = %e, "Nostr relay publish failed");
+            }
+            Err(_) => {
+                tracing::debug!(relay = %relay, "Nostr relay publish timed out");
+            }
+        }
+    }
+
+    Ok(accepted)
+}
+
+/// Fetch verified `kind: 30078` (`#d: fylgia-mailbox-v1`) mailbox events from all
+/// configured relays over WebSocket (`["REQ", sub_id, filter]` until `["EOSE", sub_id]`).
+///
+/// Strictly obeys [`NostrSyncConfig::dispatch_plan`]: returns `Ok(vec![])` with zero
+/// network I/O when `enabled == false` or `relays` is empty.
+pub async fn fetch_mailbox_events_from_relays(
+    config: &NostrSyncConfig,
+    authors: Option<&[String]>,
+    since: Option<i64>,
+    limit: usize,
+    timeout: std::time::Duration,
+) -> Result<Vec<NostrEvent>> {
+    use futures_util::{SinkExt, StreamExt};
+    use std::collections::HashSet;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let relays = match config.dispatch_plan()? {
+        NostrDispatchPlan::Disabled => return Ok(Vec::new()),
+        NostrDispatchPlan::Active { relays } => relays,
+    };
+
+    let mut filter = serde_json::Map::new();
+    filter.insert(
+        "kinds".to_string(),
+        serde_json::json!([NOSTR_KIND_APP_DATA]),
+    );
+    filter.insert("#d".to_string(), serde_json::json!(["fylgia-mailbox-v1"]));
+    if let Some(auths) = authors.filter(|a| !a.is_empty()) {
+        filter.insert("authors".to_string(), serde_json::json!(auths));
+    }
+    if let Some(ts) = since {
+        filter.insert("since".to_string(), serde_json::json!(ts));
+    }
+    filter.insert("limit".to_string(), serde_json::json!(limit.clamp(1, 200)));
+
+    let mut seen_ids = HashSet::new();
+    let mut collected = Vec::new();
+
+    for relay in relays {
+        let sub_id = format!("fylgia-mb-{}", uuid::Uuid::new_v4().simple());
+        let req_wire = serde_json::to_string(&serde_json::json!([
+            "REQ",
+            sub_id,
+            serde_json::Value::Object(filter.clone())
+        ]))?;
+        let close_wire = serde_json::to_string(&serde_json::json!(["CLOSE", sub_id]))?;
+
+        let fetch_one = async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&relay)
+                .await
+                .with_context(|| format!("Failed to connect to Nostr relay {relay}"))?;
+            ws.send(Message::Text(req_wire))
+                .await
+                .with_context(|| format!("Failed to send REQ to Nostr relay {relay}"))?;
+
+            let mut relay_events = Vec::new();
+            while let Some(frame) = ws.next().await {
+                match frame {
+                    Ok(Message::Text(txt)) => {
+                        let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
+                            continue;
+                        };
+                        match arr.first().and_then(|v| v.as_str()) {
+                            Some("EVENT") => {
+                                if arr.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) {
+                                    if let Some(ev_val) = arr.get(2) {
+                                        if let Ok(ev) =
+                                            serde_json::from_value::<NostrEvent>(ev_val.clone())
+                                        {
+                                            if verify_nostr_event(&ev).is_ok() {
+                                                relay_events.push(ev);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some("EOSE")
+                                if arr.get(1).and_then(|v| v.as_str()) == Some(sub_id.as_str()) =>
+                            {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        let _ = ws.send(Message::Pong(payload)).await;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+            let _ = ws.send(Message::Text(close_wire)).await;
+            let _ = ws.close(None).await;
+            Ok::<Vec<NostrEvent>, anyhow::Error>(relay_events)
+        };
+
+        match tokio::time::timeout(timeout, fetch_one).await {
+            Ok(Ok(events)) => {
+                for ev in events {
+                    if seen_ids.insert(ev.id.clone()) {
+                        collected.push(ev);
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(relay = %relay, error = %e, "Nostr relay mailbox fetch failed");
+            }
+            Err(_) => {
+                tracing::debug!(relay = %relay, "Nostr relay mailbox fetch timed out");
+            }
+        }
+    }
+
+    collected.sort_by_key(|ev| ev.created_at);
+    Ok(collected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,5 +1075,122 @@ mod tests {
         let mut tampered_ev = mailbox_ev.clone();
         tampered_ev.created_at += 1;
         assert!(unwrap_mailbox_event(&tampered_ev, &recipient_secret).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_sprint4_nostr_websocket_publish_and_mailbox_roundtrip() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // 1. Default disabled config performs zero network calls.
+        let nostr_keys = NostrKeypair::generate().unwrap();
+        let recipient_secret = StaticSecret::random();
+        let recipient_pub = PublicKey::from(&recipient_secret);
+        let delta =
+            br#"{"upserts":[{"id":"s4-nostr-1","content":"hello-over-ws"}],"tombstones":[]}"#;
+        let ev = wrap_mailbox_event(
+            &nostr_keys,
+            "dev-sender-ws",
+            &recipient_pub,
+            delta,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+
+        let disabled = NostrSyncConfig::default();
+        assert_eq!(
+            publish_event_to_relays(&disabled, &ev, std::time::Duration::from_secs(2))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(fetch_mailbox_events_from_relays(
+            &disabled,
+            None,
+            None,
+            10,
+            std::time::Duration::from_secs(2)
+        )
+        .await
+        .unwrap()
+        .is_empty());
+
+        // 2. Spin up a real local NIP-01 WebSocket mock relay.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stored: Arc<Mutex<Vec<NostrEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let stored_srv = Arc::clone(&stored);
+
+        let relay_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = Arc::clone(&stored_srv);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(txt) = msg {
+                            let arr: Vec<serde_json::Value> = serde_json::from_str(&txt).unwrap();
+                            match arr[0].as_str().unwrap_or("") {
+                                "EVENT" => {
+                                    let event: NostrEvent =
+                                        serde_json::from_value(arr[1].clone()).unwrap();
+                                    let id = event.id.clone();
+                                    store.lock().await.push(event);
+                                    let ok = serde_json::json!(["OK", id, true, ""]).to_string();
+                                    let _ = ws.send(Message::Text(ok)).await;
+                                }
+                                "REQ" => {
+                                    let sub_id = arr[1].as_str().unwrap().to_string();
+                                    let events = store.lock().await.clone();
+                                    for e in events {
+                                        let frame =
+                                            serde_json::json!(["EVENT", sub_id, e]).to_string();
+                                        let _ = ws.send(Message::Text(frame)).await;
+                                    }
+                                    let eose = serde_json::json!(["EOSE", sub_id]).to_string();
+                                    let _ = ws.send(Message::Text(eose)).await;
+                                }
+                                "CLOSE" => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let active = NostrSyncConfig {
+            enabled: true,
+            relays: vec![format!("ws://{addr}")],
+            pubkey_hex: Some(nostr_keys.pubkey_hex()),
+        };
+
+        let published = publish_event_to_relays(&active, &ev, std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(published, 1, "mock relay must accept NIP-01 EVENT");
+
+        let fetched = fetch_mailbox_events_from_relays(
+            &active,
+            None,
+            None,
+            10,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].id, ev.id);
+
+        let delivered = unwrap_mailbox_event(&fetched[0], &recipient_secret).unwrap();
+        assert_eq!(delivered.sender_device_id, "dev-sender-ws");
+        assert_eq!(delivered.payload, delta);
+
+        relay_task.abort();
     }
 }

@@ -4996,4 +4996,183 @@ hard_ceiling_daily_usd = 1.5
         mock_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn test_sprint4_upstream_gateway_and_otlp_audit_forwarding() {
+        let dir = std::env::temp_dir().join(format!("mycel-proxy-s4-gw-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let token_file = dir.join("oidc.token");
+        std::fs::write(&token_file, "short-lived-oidc-jwt-xyz\n").unwrap();
+
+        // Mock central enterprise gateway + OTLP receiver on loopback.
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let seen_chat_headers = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let seen_audit_batches = Arc::new(tokio::sync::Mutex::new(0usize));
+        let seen_otlp_logs = Arc::new(tokio::sync::Mutex::new(0usize));
+
+        let chat_hdr_srv = Arc::clone(&seen_chat_headers);
+        let audit_srv = Arc::clone(&seen_audit_batches);
+        let otlp_srv = Arc::clone(&seen_otlp_logs);
+
+        let mock_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let chat_hdr = Arc::clone(&chat_hdr_srv);
+                let audit_cnt = Arc::clone(&audit_srv);
+                let otlp_cnt = Arc::clone(&otlp_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /v1/chat/completions") {
+                        *chat_hdr.lock().await = req.clone();
+                        let body = serde_json::json!({
+                            "id": "chatcmpl-gw-1",
+                            "object": "chat.completion",
+                            "model": "gpt-4o-mini",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "served-via-gateway" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25 }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /v1/audit/events") {
+                        *audit_cnt.lock().await += 1;
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /v1/logs") {
+                        *otlp_cnt.lock().await += 1;
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+            llama_cpp_url: "http://127.0.0.1:9".to_string(),
+            ..Default::default()
+        };
+        cfg.gateway = crate::proxy::gateway::UpstreamGatewayConfig {
+            enabled: true,
+            url: Some(format!("http://{mock_addr}")),
+            auth_mode: crate::proxy::gateway::UpstreamAuthMode::OidcTokenFile,
+            token_env: None,
+            token_file: Some(token_file.to_string_lossy().to_string()),
+            org_id: Some("org-acme".to_string()),
+            team_id: Some("team-sec".to_string()),
+            user_id: Some("dev-alice".to_string()),
+            forward_audit_events: true,
+            timeout_secs: 5,
+        };
+        cfg.otlp = crate::audit::OtlpConfig {
+            enabled: true,
+            endpoint: format!("http://{mock_addr}"),
+            headers: std::collections::BTreeMap::new(),
+            service_name: "fylgia-test".to_string(),
+            timeout_ms: 3000,
+        };
+
+        // Zero local provider keys configured — gateway must still route cloud calls!
+        let ai_router = crate::ai::AiRouter::cloud_only_with_env(&cfg, |_| None)
+            .await
+            .unwrap();
+        assert!(ai_router.has_upstream_gateway());
+
+        let gw_client =
+            crate::proxy::gateway::UpstreamGatewayClient::new(cfg.gateway.clone()).unwrap();
+        let shipper = crate::proxy::gateway::AuditShipper::with_defaults(gw_client);
+        let otlp = crate::audit::OtlpExporter::new(cfg.otlp.clone()).unwrap();
+        let audit_logger = Arc::new(
+            crate::audit::AuditLogger::new(dir.join("audit.jsonl"))
+                .unwrap()
+                .with_audit_shipper(shipper.clone())
+                .with_otlp_exporter(otlp),
+        );
+
+        let proxy_cfg = ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            token: "s4-proxy-token".to_string(),
+            ..Default::default()
+        };
+        let server = Arc::new(
+            ProxyServer::bind(proxy_cfg, ai_router)
+                .await
+                .unwrap()
+                .with_audit_logger(audit_logger),
+        );
+        let proxy_addr = server.local_addr();
+        let srv_task = {
+            let s = Arc::clone(&server);
+            tokio::spawn(async move {
+                let _ = s.run().await;
+            })
+        };
+
+        let payload = serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [{ "role": "user", "content": "Hello via central gateway" }]
+        })
+        .to_string();
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer s4-proxy-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+
+        let (status, _hdrs, body) = send_raw_http_request(proxy_addr, &raw_req).await;
+        assert_eq!(status, 200, "gateway proxy call failed: {body}");
+        assert!(body.contains("served-via-gateway"));
+
+        // Verify upstream gateway received OIDC bearer token + identity headers.
+        let gw_headers_low = seen_chat_headers.lock().await.to_ascii_lowercase();
+        assert!(gw_headers_low.contains("authorization: bearer short-lived-oidc-jwt-xyz"));
+        assert!(gw_headers_low.contains("x-mycel-org-id: org-acme"));
+        assert!(gw_headers_low.contains("x-mycel-team-id: team-sec"));
+        assert!(gw_headers_low.contains("x-mycel-user-id: dev-alice"));
+
+        // Flush AuditShipper and wait briefly for background OTLP log export.
+        let shipped = shipper.flush_all().await.unwrap();
+        assert!(shipped >= 1, "AuditShipper must ship recorded audit events");
+        assert!(*seen_audit_batches.lock().await >= 1);
+
+        let mut otlp_ok = false;
+        for _ in 0..30 {
+            if *seen_otlp_logs.lock().await >= 1 {
+                otlp_ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(otlp_ok, "OtlpExporter must forward audit logs to /v1/logs");
+
+        server.shutdown();
+        let _ = srv_task.await;
+        mock_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

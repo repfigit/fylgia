@@ -176,6 +176,12 @@ pub struct AiRouter {
     active_cloud: Arc<RwLock<Option<(String, String)>>>,
     live_cloud_override: Arc<RwLock<LiveCloudOverride>>,
     saar_router: saar::SaarRouter,
+    peer_lease_registry: Arc<
+        std::sync::RwLock<
+            Option<Arc<std::sync::RwLock<crate::sync::inference_lease::InferenceLeaseRegistry>>>,
+        >,
+    >,
+    upstream_gateway: Option<crate::proxy::gateway::UpstreamGatewayClient>,
 }
 
 use std::pin::Pin;
@@ -305,6 +311,14 @@ impl AiRouter {
         let active_cloud = Arc::new(RwLock::new(provider_registry.auto_select()));
         let live_cloud_override = Arc::new(RwLock::new(None));
 
+        let upstream_gateway = if config.gateway.enabled {
+            Some(crate::proxy::gateway::UpstreamGatewayClient::new(
+                config.gateway.clone(),
+            )?)
+        } else {
+            None
+        };
+
         let router = Self {
             config: config.clone(),
             http_client,
@@ -318,6 +332,8 @@ impl AiRouter {
             active_cloud,
             live_cloud_override,
             saar_router: saar::SaarRouter::load(Self::saar_bandit_path(config)),
+            peer_lease_registry: Arc::new(std::sync::RwLock::new(None)),
+            upstream_gateway,
         };
 
         // Preload the model in the background so the first user request
@@ -392,6 +408,14 @@ impl AiRouter {
         let spend_tracker = SpendTracker::load(Self::spend_path(config)).await;
         Self::configure_spend_tracker(&spend_tracker, config);
 
+        let upstream_gateway = if config.gateway.enabled {
+            Some(crate::proxy::gateway::UpstreamGatewayClient::new(
+                config.gateway.clone(),
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             config: config.clone(),
             http_client,
@@ -405,6 +429,8 @@ impl AiRouter {
             active_cloud,
             live_cloud_override,
             saar_router: saar::SaarRouter::load(Self::saar_bandit_path(config)),
+            peer_lease_registry: Arc::new(std::sync::RwLock::new(None)),
+            upstream_gateway,
         })
     }
 
@@ -418,6 +444,56 @@ impl AiRouter {
     #[allow(dead_code)]
     pub fn saar_router(&self) -> &saar::SaarRouter {
         &self.saar_router
+    }
+
+    /// Access the underlying `SpendTracker` (e.g. for Phase 6 fleet G-Counter gossip).
+    pub fn spend_tracker(&self) -> SpendTracker {
+        self.spend_tracker.clone()
+    }
+
+    /// Attach the live mesh `InferenceLeaseRegistry` for dynamic `PeerLocal` GPU routing.
+    pub fn set_inference_lease_registry(
+        &self,
+        registry: Arc<std::sync::RwLock<crate::sync::inference_lease::InferenceLeaseRegistry>>,
+    ) {
+        if let Ok(mut slot) = self.peer_lease_registry.write() {
+            *slot = Some(registry);
+        }
+    }
+
+    /// Resolve the active `PeerLocal` `(base_url, model)` from static config or live verified
+    /// mesh inference leases (preferring static config if explicitly set, else lowest-load lease).
+    pub fn resolve_peer_local_target(
+        &self,
+        requested_model: Option<&str>,
+    ) -> Option<(String, String)> {
+        if let Some(url) = self.config.router.effective_peer_local_url() {
+            return Some((
+                url.to_string(),
+                self.config.router.effective_peer_local_model().to_string(),
+            ));
+        }
+        let reg_arc = self.peer_lease_registry.read().ok()?.clone()?;
+        let mut reg = reg_arc.write().ok()?;
+        let now = chrono::Utc::now().timestamp();
+        let wanted = requested_model.map(str::trim).filter(|m| {
+            !m.is_empty()
+                && !m.eq_ignore_ascii_case("auto")
+                && !m.starts_with("fylgia/")
+                && !m.starts_with("mycel/")
+        });
+        if let Some(m) = wanted {
+            if let Some(ep) = reg.find_for_model(m, now) {
+                return Some((ep.endpoint_url, m.to_string()));
+            }
+        }
+        let ep = reg.active_endpoints(now).into_iter().next()?;
+        let model = ep
+            .models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.config.router.effective_peer_local_model().to_string());
+        Some((ep.endpoint_url, model))
     }
 
     /// Snapshot current local GPU queue stats.
@@ -905,17 +981,14 @@ Provide a helpful response based on these results. Include relevant details, com
         &self,
         prompt: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
-        let base_url = self
-            .config
-            .router
-            .effective_peer_local_url()
+        let (base_url, model) = self
+            .resolve_peer_local_target(None)
             .ok_or_else(|| anyhow!("PeerLocal URL is not configured"))?;
-        let model = self.config.router.effective_peer_local_model();
         debug!(
             "🌐 Streaming with PeerLocal ({}) model '{}'",
             base_url, model
         );
-        self.openai_compat_generate_stream(base_url, model, prompt)
+        self.openai_compat_generate_stream(&base_url, &model, prompt)
             .await
     }
 
@@ -1696,19 +1769,16 @@ Reply (1-2 sentences max):"#,
         }
     }
 
-    /// Generate using the configured `PeerLocal` (`mesh-llm` / Tailscale GPU) endpoint.
+    /// Generate using the configured or mesh-leased `PeerLocal` (`mesh-llm` / Tailscale GPU) endpoint.
     async fn peer_local_generate(&self, prompt: &str) -> Result<String> {
-        let base_url = self
-            .config
-            .router
-            .effective_peer_local_url()
+        let (base_url, model) = self
+            .resolve_peer_local_target(None)
             .ok_or_else(|| anyhow!("PeerLocal URL is not configured"))?;
-        let model = self.config.router.effective_peer_local_model();
         debug!(
             "🌐 Generating with PeerLocal ({}) model '{}'",
             base_url, model
         );
-        self.openai_compat_generate(base_url, model, prompt).await
+        self.openai_compat_generate(&base_url, &model, prompt).await
     }
 
     async fn ollama_generate(&self, prompt: &str) -> Result<String> {
@@ -2243,9 +2313,9 @@ Reply (1-2 sentences max):"#,
             dlp_cfg.action,
             |cand_tier| match cand_tier {
                 ModelTier::Local => Some(self.config.local_model.clone()),
-                ModelTier::PeerLocal => {
-                    Some(self.config.router.effective_peer_local_model().to_string())
-                }
+                ModelTier::PeerLocal => self
+                    .resolve_peer_local_target(Some(&req.requested_model))
+                    .map(|(_, m)| m),
                 ModelTier::Cheap | ModelTier::Frontier => self
                     .resolve_cloud_provider_model(
                         req.protocol,
@@ -2386,11 +2456,14 @@ Reply (1-2 sentences max):"#,
             return outcome;
         }
 
-        // 2b. PeerLocal tier (mesh-llm / trusted Tailscale/WG GPU host)
+        // 2b. PeerLocal tier (mesh-llm / trusted Tailscale/WG GPU host or live lease)
         if selected_tier == ModelTier::PeerLocal {
             let client_name = req.client_name.clone();
             let protocol = req.protocol;
-            let peer_model = self.config.router.effective_peer_local_model().to_string();
+            let peer_model = self
+                .resolve_peer_local_target(Some(&req.requested_model))
+                .map(|(_, m)| m)
+                .unwrap_or_else(|| self.config.router.effective_peer_local_model().to_string());
             let stream_saar = SaarStreamRecorder::new(
                 self.saar_router.clone(),
                 client_name.clone(),
@@ -2425,8 +2498,66 @@ Reply (1-2 sentences max):"#,
             return outcome;
         }
 
-        // 3. Paid tiers (Cheap / Frontier): honor locked session provider/model when valid,
-        //    otherwise resolve configured provider + model.
+        // 3. Paid tiers (Cheap / Frontier): if `[gateway] enabled = true`, forward
+        //    directly through the upstream enterprise gateway (bearer/OIDC + org headers)
+        //    so raw provider API keys never need to reside on the developer laptop.
+        if let Some(gw) = self.upstream_gateway.as_ref().filter(|g| g.is_enabled()) {
+            let gw_model = explicit_spec
+                .map(str::to_string)
+                .or_else(|| match selected_tier {
+                    ModelTier::Cheap if !self.config.router.cheap_model.is_empty() => {
+                        Some(self.config.router.cheap_model.clone())
+                    }
+                    ModelTier::Frontier if !self.config.router.frontier_model.is_empty() => {
+                        Some(self.config.router.frontier_model.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    if req.requested_model.trim().is_empty() {
+                        self.config.cloud_model.clone()
+                    } else {
+                        req.requested_model.clone()
+                    }
+                });
+            if self.is_model_denied(&gw_model) {
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 403,
+                    message: format!("Policy denied model '{gw_model}'"),
+                };
+            }
+            let reservation = match self.spend_tracker.reserve_spend(
+                &gw_model,
+                selected_tier,
+                est_prompt,
+                max_comp,
+                &limits,
+            ) {
+                Ok(res) => res,
+                Err(block) => {
+                    return self
+                        .handle_spend_block(&req.client_name, selected_tier, block, unattended)
+                        .await;
+                }
+            };
+            return self
+                .execute_upstream_gateway_proxy_request(
+                    gw,
+                    req,
+                    selected_tier,
+                    &gw_model,
+                    downshifted,
+                    direct_dlp_hits,
+                    est_prompt,
+                    reservation,
+                    &limits,
+                    saar_tags,
+                )
+                .await;
+        }
+
+        // 3b. Direct cloud providers: honor locked session provider/model when valid,
+        //     otherwise resolve configured provider + model.
         let resolved = locked_provider_model
             .filter(|(lp, lm)| {
                 !lp.is_empty()
@@ -3116,15 +3247,15 @@ Reply (1-2 sentences max):"#,
         saar_tags: SaarOutcomeTags,
         stream_saar: SaarStreamRecorder,
     ) -> crate::proxy::ProxyExecutionOutcome {
-        let Some(base_url) = self.config.router.effective_peer_local_url() else {
+        let Some((base_url, model)) = self.resolve_peer_local_target(Some(&req.requested_model))
+        else {
             return crate::proxy::ProxyExecutionOutcome::ServiceError {
                 status_code: 503,
                 message: "PeerLocal endpoint is not configured".to_string(),
             };
         };
 
-        let model = self.config.router.effective_peer_local_model().to_string();
-        let url = openai_compat_chat_completions_url(base_url);
+        let url = openai_compat_chat_completions_url(&base_url);
 
         self.execute_openai_compat_proxy_request(
             req,
@@ -3538,9 +3669,9 @@ Provide a concise final response based on these tool results."#,
         self.active_local.is_some()
     }
 
-    /// Check if a PeerLocal (`mesh-llm` / remote GPU) endpoint is configured.
+    /// Check if a PeerLocal (`mesh-llm` / remote GPU or active mesh lease) endpoint is available.
     pub fn has_peer_local(&self) -> bool {
-        self.config.router.effective_peer_local_url().is_some()
+        self.resolve_peer_local_target(None).is_some()
     }
 
     /// Name of the active local LLM backend, if any (`"ollama"` or `"llama-cpp"`).
@@ -3548,9 +3679,143 @@ Provide a concise final response based on these tool results."#,
         self.active_local.map(ActiveLocalBackend::as_str)
     }
 
-    /// Check if cloud API is available
+    /// Whether an upstream enterprise gateway client is enabled.
+    pub fn has_upstream_gateway(&self) -> bool {
+        self.upstream_gateway
+            .as_ref()
+            .is_some_and(|gw| gw.is_enabled())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_upstream_gateway_proxy_request(
+        &self,
+        gw: &crate::proxy::gateway::UpstreamGatewayClient,
+        req: crate::proxy::ProxyRequest,
+        tier: spend::ModelTier,
+        model: &str,
+        downshifted: bool,
+        dlp_hits: usize,
+        est_prompt: u64,
+        reservation: spend::SpendReservation,
+        limits: &spend::SpendLimits,
+        saar_tags: SaarOutcomeTags,
+    ) -> crate::proxy::ProxyExecutionOutcome {
+        let mut payload = req.raw_payload.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "model".to_string(),
+                serde_json::Value::String(model.to_string()),
+            );
+        }
+        let body = match serde_json::to_vec(&payload) {
+            Ok(b) => b,
+            Err(e) => {
+                reservation.cancel();
+                return crate::proxy::ProxyExecutionOutcome::ServiceError {
+                    status_code: 400,
+                    message: format!("Failed to serialize gateway request payload: {e}"),
+                };
+            }
+        };
+
+        let resp = match gw.forward_bytes(req.protocol, body, None).await {
+            Ok(r) => r,
+            Err(e) => {
+                reservation.cancel();
+                return crate::proxy::ProxyExecutionOutcome::ServiceError {
+                    status_code: 502,
+                    message: format!("Upstream gateway request failed: {e}"),
+                };
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+
+        if status >= 400 {
+            let err_body = resp.text().await.unwrap_or_default();
+            reservation.cancel();
+            return crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code: status,
+                message: if err_body.trim().is_empty() {
+                    format!("Upstream gateway returned HTTP {status}")
+                } else {
+                    err_body
+                },
+            };
+        }
+
+        let raw_bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => {
+                reservation.cancel();
+                return crate::proxy::ProxyExecutionOutcome::ServiceError {
+                    status_code: 502,
+                    message: format!("Failed reading upstream gateway response: {e}"),
+                };
+            }
+        };
+
+        let (prompt_tok, comp_tok, cached_tok) =
+            serde_json::from_slice::<serde_json::Value>(&raw_bytes)
+                .ok()
+                .map(|v| {
+                    let u = v.get("usage");
+                    let p = u
+                        .and_then(|x| x.get("prompt_tokens").or_else(|| x.get("input_tokens")))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(est_prompt);
+                    let c = u
+                        .and_then(|x| {
+                            x.get("completion_tokens")
+                                .or_else(|| x.get("output_tokens"))
+                        })
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let cached = u
+                        .and_then(|x| x.get("prompt_tokens_details"))
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    (p, c, cached)
+                })
+                .unwrap_or((est_prompt, 0, 0));
+
+        let _ = reservation.reconcile_usage(spend::TokenUsage {
+            input_tokens: prompt_tok,
+            output_tokens: comp_tok,
+            cache_read_tokens: cached_tok,
+            cache_creation_tokens: 0,
+        });
+        let pacing = self.spend_tracker.pacing_state(limits);
+        let spend_today_usd = self.spend_tracker.report(limits).spent_today_usd;
+
+        crate::proxy::ProxyExecutionOutcome::Complete {
+            status_code: status,
+            content_type,
+            body: raw_bytes,
+            meta: crate::proxy::ProxyMetadata {
+                tier: tier.as_str().to_string(),
+                model: model.to_string(),
+                budget_state: pacing.as_str().to_string(),
+                spend_today_usd,
+                downshifted,
+                dlp_hits,
+                phase: saar_tags.phase.to_string(),
+                continuity_lock: saar_tags.continuity_lock.to_string(),
+                escalated: saar_tags.escalated,
+            },
+        }
+    }
+
+    /// Check if cloud API is available (direct provider key or configured upstream gateway).
     async fn has_cloud_api(&self) -> bool {
-        self.active_cloud.read().await.is_some()
+        self.active_cloud.read().await.is_some() || self.has_upstream_gateway()
     }
 }
 

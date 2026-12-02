@@ -458,6 +458,14 @@ pub struct MycelConfig {
     /// `[policy]` section (organization policy bundle and monotonic floors)
     #[serde(default)]
     pub policy: OrgPolicyConfig,
+
+    /// `[otlp]` section (optional, disabled-by-default OTLP/HTTP JSON telemetry exporter)
+    #[serde(default)]
+    pub otlp: crate::audit::OtlpConfig,
+
+    /// `[gateway]` section (optional, disabled-by-default upstream enterprise gateway sidecar client)
+    #[serde(default)]
+    pub gateway: crate::proxy::gateway::UpstreamGatewayConfig,
 }
 
 /// Raw deserialization target for `MycelConfig` with `deny_unknown_fields`
@@ -533,6 +541,10 @@ struct MycelConfigRaw {
     dlp: crate::policy::dlp::DlpConfig,
     #[serde(default)]
     policy: OrgPolicyConfig,
+    #[serde(default)]
+    otlp: crate::audit::OtlpConfig,
+    #[serde(default)]
+    gateway: crate::proxy::gateway::UpstreamGatewayConfig,
 }
 
 impl From<MycelConfigRaw> for MycelConfig {
@@ -570,6 +582,8 @@ impl From<MycelConfigRaw> for MycelConfig {
             proxy: raw.proxy,
             dlp: raw.dlp,
             policy: raw.policy,
+            otlp: raw.otlp,
+            gateway: raw.gateway,
         };
         cfg.sync_ai_section();
         cfg
@@ -1040,6 +1054,8 @@ impl Default for MycelConfig {
             proxy: crate::proxy::ProxyConfig::default(),
             dlp: crate::policy::dlp::DlpConfig::default(),
             policy: OrgPolicyConfig::default(),
+            otlp: crate::audit::OtlpConfig::default(),
+            gateway: crate::proxy::gateway::UpstreamGatewayConfig::default(),
         }
     }
 }

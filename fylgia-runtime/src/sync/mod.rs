@@ -636,6 +636,31 @@ enum SyncMessage {
         events: Vec<SyncEvent>,
         sender_clock: VectorClock,
     },
+    /// Phase 6: G-Counter daily/monthly spend digest gossip.
+    SpendGossip {
+        digest: crate::ai::spend::FleetSpendDigest,
+    },
+    /// Phase 6: LWW CRDT synced-memory digest (`SyncPolicy::Synced` only).
+    MemoryDigest {
+        digest: crate::memory::MemorySyncDigest,
+    },
+    /// Phase 6: LWW CRDT synced-memory delta (`SyncPolicy::Synced` only, DLP-redacted).
+    MemoryDelta {
+        delta: crate::memory::MemorySyncDelta,
+    },
+    /// Phase 6: Authenticated `PeerLocal` GPU inference lease heartbeat.
+    InferenceLeaseAnnounce {
+        lease: inference_lease::InferenceLease,
+    },
+}
+
+/// Summary returned by [`SyncService::sync_fleet_state_with_peer`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FleetSyncSummary {
+    pub spend_merged: bool,
+    pub memory_upserts_applied: usize,
+    pub memory_tombstones_applied: usize,
+    pub memory_upserts_pushed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -853,6 +878,16 @@ pub struct SyncService {
     command_registry: Arc<RwLock<Option<crate::commands::CommandRegistry>>>,
     /// Optional context manager for replicating preferences and conversation turns.
     context_manager: Arc<RwLock<Option<crate::context::ContextManager>>>,
+    /// Optional sovereign memory service for `SyncPolicy::Synced` CRDT replication.
+    memory_service: Arc<RwLock<Option<crate::memory::MemoryService>>>,
+    /// Optional cloud spend tracker for G-Counter fleet spend gossip.
+    spend_tracker: Arc<RwLock<Option<crate::ai::spend::SpendTracker>>>,
+    /// Live SSRF-proof registry of authenticated `PeerLocal` GPU inference leases.
+    inference_leases: Arc<std::sync::RwLock<inference_lease::InferenceLeaseRegistry>>,
+    /// Strictly opt-in Nostr relay mailbox config (`enabled = false`, `relays = []` by default).
+    nostr_config: nostr::NostrSyncConfig,
+    /// Watermark (unix seconds) for incremental Nostr mailbox polling.
+    nostr_last_since: Arc<RwLock<Option<i64>>>,
     /// Shutdown signal for background listener loops.
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Optional zero-knowledge relay client for NAT-traversed fallback.
@@ -1007,6 +1042,10 @@ impl SyncService {
             "disabled".to_string()
         };
 
+        let inference_leases = Arc::new(std::sync::RwLock::new(
+            inference_lease::InferenceLeaseRegistry::with_trusted_peers(trusted_peers.clone()),
+        ));
+
         let sync_state = SyncState {
             peers,
             peer_wg,
@@ -1034,6 +1073,11 @@ impl SyncService {
             event_bus,
             command_registry: Arc::new(RwLock::new(None)),
             context_manager: Arc::new(RwLock::new(None)),
+            memory_service: Arc::new(RwLock::new(None)),
+            spend_tracker: Arc::new(RwLock::new(None)),
+            inference_leases,
+            nostr_config: mesh.nostr.clone(),
+            nostr_last_since: Arc::new(RwLock::new(None)),
             shutdown_tx,
             relay_client: Arc::new(RwLock::new(None)),
         })
@@ -1076,6 +1120,23 @@ impl SyncService {
     /// Attach the context manager so preference and conversation turn events can be applied.
     pub async fn set_context_manager(&self, cm: crate::context::ContextManager) {
         *self.context_manager.write().await = Some(cm);
+    }
+
+    /// Attach the sovereign memory service for `SyncPolicy::Synced` CRDT replication.
+    pub async fn set_memory_service(&self, memory: crate::memory::MemoryService) {
+        *self.memory_service.write().await = Some(memory);
+    }
+
+    /// Attach the cloud spend tracker for G-Counter fleet spend gossip.
+    pub async fn set_spend_tracker(&self, tracker: crate::ai::spend::SpendTracker) {
+        *self.spend_tracker.write().await = Some(tracker);
+    }
+
+    /// Shared handle to the live SSRF-proof `PeerLocal` inference lease registry.
+    pub fn inference_lease_registry(
+        &self,
+    ) -> Arc<std::sync::RwLock<inference_lease::InferenceLeaseRegistry>> {
+        Arc::clone(&self.inference_leases)
     }
 
     pub async fn status(&self) -> MeshStatusInfo {
@@ -1348,6 +1409,9 @@ impl SyncService {
                 .values()
                 .filter(|p| matches!(p.status, PeerStatus::Connected))
                 .count();
+            if let Ok(mut reg) = self.inference_leases.write() {
+                reg.set_trusted_peers(state.trusted_peers.clone());
+            }
             (peer_info, snapshot, wg_registration, connected_count)
         };
 
@@ -1420,6 +1484,10 @@ impl SyncService {
             state.peers.remove(&report.device_id);
             state.peer_wg.remove(&report.device_id);
             state.revoked_peers.insert(report.device_id.clone());
+            if let Ok(mut reg) = self.inference_leases.write() {
+                reg.revoke_device(&report.device_id);
+                reg.set_trusted_peers(state.trusted_peers.clone());
+            }
             let connected_count = state
                 .peers
                 .values()
@@ -1975,6 +2043,26 @@ impl SyncService {
                 }
             }
             SyncMessage::PullSince { .. } => {}
+            SyncMessage::SpendGossip { digest } => {
+                if digest.device_id != sender_id || digest.device_id == own_id {
+                    return Err(anyhow!(
+                        "SpendGossip device_id '{}' does not match authenticated sender '{}'",
+                        digest.device_id,
+                        sender_id
+                    ));
+                }
+            }
+            SyncMessage::MemoryDigest { .. } | SyncMessage::MemoryDelta { .. } => {}
+            SyncMessage::InferenceLeaseAnnounce { lease } => {
+                if lease.device_id != sender_id || lease.device_id == own_id {
+                    return Err(anyhow!(
+                        "InferenceLease device_id '{}' does not match authenticated sender '{}'",
+                        lease.device_id,
+                        sender_id
+                    ));
+                }
+                inference_lease::verify_inference_lease_signature(lease)?;
+            }
         }
         Ok(())
     }
@@ -2059,6 +2147,86 @@ impl SyncService {
                     }
                 }
             }
+            SyncMessage::SpendGossip { digest } => {
+                if let Some(tracker) = self.spend_tracker.read().await.clone() {
+                    let _ = tracker.merge_peer_digest(&digest);
+                    let reply = SyncMessage::SpendGossip {
+                        digest: tracker.export_fleet_digest(&self.keys.id()),
+                    };
+                    let reply_frame =
+                        seal_sync_message(&self.keys.private, &self.keys.id(), &peer_pk, &reply)?;
+                    let mut line = serde_json::to_string(&reply_frame)?;
+                    line.push('\n');
+                    tokio::time::timeout(TCP_IO_TIMEOUT, write_half.write_all(line.as_bytes()))
+                        .await
+                        .map_err(|_| anyhow!("Timed out writing SpendGossip reply"))??;
+                    tokio::time::timeout(TCP_IO_TIMEOUT, write_half.flush())
+                        .await
+                        .map_err(|_| anyhow!("Timed out flushing SpendGossip reply"))??;
+                }
+            }
+            SyncMessage::MemoryDigest { digest } => {
+                if let Some(memory) = self.memory_service.read().await.clone() {
+                    let delta = memory.diff_for_peer(&digest).await;
+                    let reply = SyncMessage::MemoryDelta { delta };
+                    let reply_frame =
+                        seal_sync_message(&self.keys.private, &self.keys.id(), &peer_pk, &reply)?;
+                    let mut line = serde_json::to_string(&reply_frame)?;
+                    line.push('\n');
+                    tokio::time::timeout(TCP_IO_TIMEOUT, write_half.write_all(line.as_bytes()))
+                        .await
+                        .map_err(|_| anyhow!("Timed out writing MemoryDelta reply"))??;
+                    tokio::time::timeout(TCP_IO_TIMEOUT, write_half.flush())
+                        .await
+                        .map_err(|_| anyhow!("Timed out flushing MemoryDelta reply"))??;
+
+                    if let Some(rev_frame) = read_wire_frame(&mut reader).await? {
+                        let trusted_now = self.state.read().await.trusted_peers.clone();
+                        let (rev_sender, rev_msg) =
+                            self.decrypt_wire_frame(&rev_frame, &trusted_now)?;
+                        if rev_sender == sender_id
+                            && self
+                                .validate_incoming_message(&rev_sender, &rev_msg, &trusted_now)
+                                .is_ok()
+                        {
+                            if let SyncMessage::MemoryDelta { delta } = rev_msg {
+                                let _ = memory.apply_remote_delta(&delta).await;
+                            }
+                        }
+                    }
+                }
+            }
+            SyncMessage::MemoryDelta { delta } => {
+                if let Some(memory) = self.memory_service.read().await.clone() {
+                    let _ = memory.apply_remote_delta(&delta).await?;
+                }
+            }
+            SyncMessage::InferenceLeaseAnnounce { lease } => {
+                let now_unix = Utc::now().timestamp();
+                let res = self
+                    .inference_leases
+                    .write()
+                    .map_err(|_| anyhow!("InferenceLeaseRegistry lock poisoned"))?
+                    .register_lease(&lease, remote_addr.ip(), now_unix);
+                match res {
+                    Ok(verified) => {
+                        debug!(
+                            peer = %sender_id,
+                            endpoint = %verified.endpoint_url,
+                            models = ?verified.models,
+                            "Registered verified PeerLocal inference lease"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            peer = %sender_id,
+                            remote = %remote_addr,
+                            error = %e,
+                            "Rejected InferenceLeaseAnnounce"
+                        );
+                    }
+                }
+            }
         }
 
         debug!(peer = %sender_id, remote = %remote_addr, "Handled TCP sync session");
@@ -2114,6 +2282,31 @@ impl SyncService {
                         self.apply_event_internal(event).await?;
                     }
                 }
+            }
+            SyncMessage::SpendGossip { digest } => {
+                if let Some(tracker) = self.spend_tracker.read().await.clone() {
+                    let _ = tracker.merge_peer_digest(&digest);
+                }
+            }
+            SyncMessage::MemoryDigest { digest } => {
+                if let Some(memory) = self.memory_service.read().await.clone() {
+                    let delta = memory.diff_for_peer(&digest).await;
+                    let _ = self
+                        .send_via_relay(&sender_id, &SyncMessage::MemoryDelta { delta })
+                        .await;
+                }
+            }
+            SyncMessage::MemoryDelta { delta } => {
+                if let Some(memory) = self.memory_service.read().await.clone() {
+                    let _ = memory.apply_remote_delta(&delta).await?;
+                }
+            }
+            SyncMessage::InferenceLeaseAnnounce { .. } => {
+                // Leases require a verified direct transport IP (SSRF defense); ignore over relay.
+                debug!(
+                    peer = %sender_id,
+                    "Ignoring relayed InferenceLeaseAnnounce (requires verified peer IP)"
+                );
             }
         }
 
@@ -2313,6 +2506,288 @@ impl SyncService {
         Ok(applied_count)
     }
 
+    /// Exchange Phase 6 fleet state (G-Counter cloud spend digest + `SyncPolicy::Synced`
+    /// CRDT memory delta) with a single trusted peer over encrypted TCP.
+    pub async fn sync_fleet_state_with_peer(&self, peer_id: &str) -> Result<FleetSyncSummary> {
+        if !self.sync_config.enabled {
+            return Err(anyhow!("Mesh sync is disabled"));
+        }
+
+        let (peer_pk, addresses, trusted_peers) = {
+            let state = self.state.read().await;
+            if !state.trusted_peers.contains(peer_id) {
+                return Err(anyhow!("Peer {} is not in trusted_peers", peer_id));
+            }
+            let pk =
+                decode_id(peer_id).ok_or_else(|| anyhow!("Invalid peer public key {}", peer_id))?;
+            let addrs = state
+                .peers
+                .get(peer_id)
+                .map(|p| p.addresses.clone())
+                .unwrap_or_default();
+            (pk, addrs, state.trusted_peers.clone())
+        };
+
+        if addresses.is_empty() {
+            return Err(anyhow!("No known endpoint address for peer {}", peer_id));
+        }
+
+        let own_id = self.keys.id();
+        let mut summary = FleetSyncSummary::default();
+
+        // 1. G-Counter fleet spend gossip exchange
+        if let Some(tracker) = self.spend_tracker.read().await.clone() {
+            if let Some(mut stream) = self.connect_peer_tcp(&addresses).await {
+                let digest = tracker.export_fleet_digest(&own_id);
+                let frame = seal_sync_message(
+                    &self.keys.private,
+                    &own_id,
+                    &peer_pk,
+                    &SyncMessage::SpendGossip { digest },
+                )?;
+                if write_wire_frame(&mut stream, &frame).await.is_ok() {
+                    let (read_half, _write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if let Ok(Some(reply_frame)) = read_wire_frame(&mut reader).await {
+                        if let Ok((sender, msg)) =
+                            self.decrypt_wire_frame(&reply_frame, &trusted_peers)
+                        {
+                            if sender == peer_id
+                                && self
+                                    .validate_incoming_message(&sender, &msg, &trusted_peers)
+                                    .is_ok()
+                            {
+                                if let SyncMessage::SpendGossip { digest } = msg {
+                                    summary.spend_merged = tracker.merge_peer_digest(&digest);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Sovereign `SyncPolicy::Synced` LWW CRDT memory digest/delta exchange
+        if let Some(memory) = self.memory_service.read().await.clone() {
+            if let Some(mut stream) = self.connect_peer_tcp(&addresses).await {
+                let local_digest = memory.build_sync_digest().await;
+                let frame = seal_sync_message(
+                    &self.keys.private,
+                    &own_id,
+                    &peer_pk,
+                    &SyncMessage::MemoryDigest {
+                        digest: local_digest,
+                    },
+                )?;
+                write_wire_frame(&mut stream, &frame).await?;
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                if let Some(reply_frame) = read_wire_frame(&mut reader).await? {
+                    let (sender, msg) = self.decrypt_wire_frame(&reply_frame, &trusted_peers)?;
+                    if sender == peer_id {
+                        self.validate_incoming_message(&sender, &msg, &trusted_peers)?;
+                        if let SyncMessage::MemoryDelta { delta } = msg {
+                            let apply_stats = memory.apply_remote_delta(&delta).await?;
+                            summary.memory_upserts_applied = apply_stats.upserts_applied;
+                            summary.memory_tombstones_applied = apply_stats.tombstones_applied;
+                        }
+                    }
+                }
+                // Push our own synced records (Peer applies with LWW + receive-side DLP).
+                let empty_digest = crate::memory::MemorySyncDigest::default();
+                let our_delta = memory.diff_for_peer(&empty_digest).await;
+                if !our_delta.upserts.is_empty() || !our_delta.tombstones.is_empty() {
+                    summary.memory_upserts_pushed = our_delta.upserts.len();
+                    let push_frame = seal_sync_message(
+                        &self.keys.private,
+                        &own_id,
+                        &peer_pk,
+                        &SyncMessage::MemoryDelta { delta: our_delta },
+                    )?;
+                    let mut line = serde_json::to_string(&push_frame)?;
+                    line.push('\n');
+                    let _ =
+                        tokio::time::timeout(TCP_IO_TIMEOUT, write_half.write_all(line.as_bytes()))
+                            .await;
+                    let _ = tokio::time::timeout(TCP_IO_TIMEOUT, write_half.flush()).await;
+                }
+                let _ = write_half.shutdown().await;
+            }
+        }
+
+        Ok(summary)
+    }
+
+    async fn connect_peer_tcp(&self, addresses: &[String]) -> Option<TcpStream> {
+        for addr_str in addresses {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr_str)).await
+            {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    /// Sign and announce an authenticated `PeerLocal` GPU [`inference_lease::InferenceLease`]
+    /// to all trusted peers with reachable TCP sync endpoints.
+    pub async fn announce_inference_lease(
+        &self,
+        port: u16,
+        models: Vec<String>,
+        context_window: u32,
+        load_factor: f32,
+        ttl_secs: u64,
+    ) -> Result<usize> {
+        if !self.sync_config.enabled {
+            return Ok(0);
+        }
+        let own_id = self.keys.id();
+        let mut lease = inference_lease::InferenceLease {
+            device_id: own_id.clone(),
+            port,
+            models,
+            context_window,
+            load_factor,
+            issued_at_unix: Utc::now().timestamp(),
+            ttl_secs: ttl_secs.clamp(
+                inference_lease::MIN_LEASE_TTL_SECS,
+                inference_lease::MAX_LEASE_TTL_SECS,
+            ),
+            signature: String::new(),
+        };
+        inference_lease::sign_inference_lease(&self.keys.private, &mut lease)?;
+
+        let peer_targets: Vec<(String, Vec<String>)> = {
+            let state = self.state.read().await;
+            state
+                .trusted_peers
+                .iter()
+                .filter_map(|id| {
+                    state
+                        .peers
+                        .get(id)
+                        .filter(|p| !p.addresses.is_empty())
+                        .map(|p| (id.clone(), p.addresses.clone()))
+                })
+                .collect()
+        };
+
+        let mut sent = 0usize;
+        for (peer_id, addresses) in peer_targets {
+            let Some(peer_pk) = decode_id(&peer_id) else {
+                continue;
+            };
+            let Some(mut stream) = self.connect_peer_tcp(&addresses).await else {
+                continue;
+            };
+            let frame = seal_sync_message(
+                &self.keys.private,
+                &own_id,
+                &peer_pk,
+                &SyncMessage::InferenceLeaseAnnounce {
+                    lease: lease.clone(),
+                },
+            )?;
+            if write_wire_frame(&mut stream, &frame).await.is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Encrypt and publish a `SyncPolicy::Synced` [`crate::memory::MemorySyncDelta`] to configured
+    /// Nostr relays for a specific trusted `peer_id`. Strictly returns `Ok(0)` when Nostr is disabled.
+    pub async fn publish_nostr_memory_delta_for_peer(
+        &self,
+        peer_id: &str,
+        delta: &crate::memory::MemorySyncDelta,
+    ) -> Result<usize> {
+        if !self.nostr_config.is_active()
+            || (delta.upserts.is_empty() && delta.tombstones.is_empty())
+        {
+            return Ok(0);
+        }
+        if !self.is_trusted(peer_id).await {
+            return Err(anyhow!(
+                "Refusing to publish Nostr mailbox delta to untrusted peer {}",
+                peer_id
+            ));
+        }
+        let peer_pk = decode_id(peer_id)
+            .ok_or_else(|| anyhow!("Invalid trusted peer public key {}", peer_id))?;
+        let nostr_keys = nostr::load_or_generate_nostr_keypair(&self.context_path)?;
+        let payload = serde_json::to_vec(delta)?;
+        let event = nostr::wrap_mailbox_event(
+            &nostr_keys,
+            &self.keys.id(),
+            &peer_pk,
+            &payload,
+            Utc::now().timestamp(),
+        )?;
+        nostr::publish_event_to_relays(&self.nostr_config, &event, Duration::from_secs(5)).await
+    }
+
+    /// Poll configured Nostr relays for encrypted `kind: 30078` mailbox deltas addressed to
+    /// this device, decrypting only messages from trusted, non-revoked peers and applying
+    /// them to `MemoryService` (with receive-side DLP). Returns `Ok(0)` when Nostr is disabled.
+    pub async fn poll_nostr_mailbox(&self) -> Result<usize> {
+        if !self.nostr_config.is_active() {
+            return Ok(0);
+        }
+        let Some(memory) = self.memory_service.read().await.clone() else {
+            return Ok(0);
+        };
+        let since = *self.nostr_last_since.read().await;
+        let events = nostr::fetch_mailbox_events_from_relays(
+            &self.nostr_config,
+            None,
+            since,
+            100,
+            Duration::from_secs(5),
+        )
+        .await?;
+        if events.is_empty() {
+            return Ok(0);
+        }
+
+        let (trusted_peers, revoked_peers) = {
+            let state = self.state.read().await;
+            (state.trusted_peers.clone(), state.revoked_peers.clone())
+        };
+
+        let mut max_ts = since.unwrap_or(0);
+        let mut applied_total = 0usize;
+        for ev in events {
+            if ev.created_at > max_ts {
+                max_ts = ev.created_at;
+            }
+            let Ok(delivery) = nostr::unwrap_mailbox_event(&ev, &self.keys.private) else {
+                continue; // Not addressed to this device's X25519 key
+            };
+            if revoked_peers.contains(&delivery.sender_device_id)
+                || !trusted_peers.contains(&delivery.sender_device_id)
+            {
+                debug!(
+                    sender = %delivery.sender_device_id,
+                    "Ignoring Nostr mailbox delivery from untrusted or revoked peer"
+                );
+                continue;
+            }
+            if let Ok(delta) =
+                serde_json::from_slice::<crate::memory::MemorySyncDelta>(&delivery.payload)
+            {
+                if let Ok(stats) = memory.apply_remote_delta(&delta).await {
+                    applied_total += stats.upserts_applied + stats.tombstones_applied;
+                }
+            }
+        }
+        if max_ts > 0 {
+            *self.nostr_last_since.write().await = Some(max_ts);
+        }
+        Ok(applied_total)
+    }
+
     pub async fn sync_all_peers(&self) -> usize {
         let peer_ids: Vec<String> = {
             let state = self.state.read().await;
@@ -2326,6 +2801,14 @@ impl SyncService {
                 Err(e) => {
                     debug!(peer = %peer_id, error = %e, "Peer sync skipped or failed");
                 }
+            }
+            if let Ok(summary) = self.sync_fleet_state_with_peer(&peer_id).await {
+                total += summary.memory_upserts_applied + summary.memory_tombstones_applied;
+            }
+        }
+        if self.nostr_config.is_active() {
+            if let Ok(n) = self.poll_nostr_mailbox().await {
+                total += n;
             }
         }
         total
@@ -4111,5 +4594,185 @@ mod tests {
         assert_eq!(restarted.status().await.trusted_peers, 0);
 
         let _ = std::fs::remove_dir_all(&svc.context_path);
+    }
+
+    #[tokio::test]
+    async fn test_sprint4_live_fleet_spend_synced_memory_and_dynamic_peer_local_lease() {
+        let dir_a = std::env::temp_dir().join(format!("mycel-s4-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("mycel-s4-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let make_cfg = |dir: &std::path::Path| MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            mesh: crate::config::MeshConfig {
+                enabled: true,
+                listen_port: 0,
+                sync_port: 0,
+                mdns_enabled: false,
+                transport: MeshTransportMode::Direct,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (tx_a, _) = broadcast::channel(16);
+        let (tx_b, _) = broadcast::channel(16);
+        let cfg_a = make_cfg(&dir_a);
+        let cfg_b = make_cfg(&dir_b);
+
+        let node_a = SyncService::new(&cfg_a, None, tx_a).await.unwrap();
+        let node_b = SyncService::new(&cfg_b, None, tx_b).await.unwrap();
+
+        // Attach MemoryService + SpendTracker to both nodes.
+        let mem_a = crate::memory::MemoryService::open_for_device(
+            dir_a.join("memory.jsonl"),
+            crate::policy::DlpScanner::default(),
+            node_a.device_id(),
+        )
+        .await
+        .unwrap();
+        let mem_b = crate::memory::MemoryService::open_for_device(
+            dir_b.join("memory.jsonl"),
+            crate::policy::DlpScanner::default(),
+            node_b.device_id(),
+        )
+        .await
+        .unwrap();
+        let spend_a = crate::ai::spend::SpendTracker::load(dir_a.join("cloud_spend.json")).await;
+        let spend_b = crate::ai::spend::SpendTracker::load(dir_b.join("cloud_spend.json")).await;
+
+        node_a.set_memory_service(mem_a.clone()).await;
+        node_b.set_memory_service(mem_b.clone()).await;
+        node_a.set_spend_tracker(spend_a.clone()).await;
+        node_b.set_spend_tracker(spend_b.clone()).await;
+
+        node_a.start().await.unwrap();
+        node_b.start().await.unwrap();
+
+        let addr_a = format!(
+            "127.0.0.1:{}",
+            node_a.tcp_listen_addr().await.unwrap().port()
+        );
+        let addr_b = format!(
+            "127.0.0.1:{}",
+            node_b.tcp_listen_addr().await.unwrap().port()
+        );
+
+        node_a
+            .add_trusted_peer(&node_b.device_id(), Some("node-b".into()), Some(addr_b))
+            .await
+            .unwrap();
+        node_b
+            .add_trusted_peer(&node_a.device_id(), Some("node-a".into()), Some(addr_a))
+            .await
+            .unwrap();
+
+        // 1. Node A records 1 DeviceLocal memory (private) + 1 Synced memory (shareable) + cloud spend.
+        let private_rec = mem_a
+            .add_with_policy(
+                "Private device-local note never synced",
+                crate::memory::MemoryScope::Global,
+                vec!["private".into()],
+                "node-a",
+                crate::memory::SyncPolicy::DeviceLocal,
+            )
+            .await
+            .unwrap();
+        let synced_rec = mem_a
+            .add_with_policy(
+                "Shared sovereign note synced across fleet",
+                crate::memory::MemoryScope::Project("fylgia".into()),
+                vec!["fleet".into()],
+                "node-a",
+                crate::memory::SyncPolicy::Synced,
+            )
+            .await
+            .unwrap();
+
+        let limits = crate::ai::spend::SpendLimits::default();
+        let res = spend_a
+            .reserve_spend(
+                "claude-sonnet-4",
+                crate::ai::spend::ModelTier::Frontier,
+                1000,
+                500,
+                &limits,
+            )
+            .unwrap();
+        let charged = res.reconcile(1000, 500).unwrap();
+        assert!(charged > 0.0);
+
+        // 2. Node B runs live fleet sync against Node A.
+        let summary = node_b
+            .sync_fleet_state_with_peer(&node_a.device_id())
+            .await
+            .unwrap();
+        assert!(summary.spend_merged, "G-Counter fleet spend must converge");
+        assert_eq!(summary.memory_upserts_applied, 1);
+
+        assert!(
+            mem_b.get(&synced_rec.id).await.is_some(),
+            "SyncPolicy::Synced record must replicate to Node B"
+        );
+        assert!(
+            mem_b.get(&private_rec.id).await.is_none(),
+            "SyncPolicy::DeviceLocal record must NEVER leave Node A"
+        );
+        let b_report = spend_b.report(&limits);
+        assert!(
+            b_report.fleet_spent_today_usd >= charged * 0.99,
+            "Node B fleet spend ({}) must include Node A spend ({charged})",
+            b_report.fleet_spent_today_usd
+        );
+        assert!(b_report.by_device.contains_key(&node_a.device_id()));
+
+        // 3. Dynamic PeerLocal GPU inference lease over TCP -> AiRouter resolves it automatically.
+        let mut router_cfg = MycelConfig {
+            context_path: dir_b.to_string_lossy().to_string(),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+            llama_cpp_url: "http://127.0.0.1:9".to_string(),
+            ..Default::default()
+        };
+        router_cfg.router.peer_local_url = None;
+        let router_b = crate::ai::AiRouter::cloud_only(&router_cfg).await.unwrap();
+        {
+            let lease_reg = node_b.inference_lease_registry();
+            lease_reg
+                .write()
+                .unwrap()
+                .set_allow_loopback_for_tests(true);
+            router_b.set_inference_lease_registry(lease_reg);
+        }
+        assert!(!router_b.has_peer_local());
+
+        let announced = node_a
+            .announce_inference_lease(11434, vec!["qwen3:32b".into()], 32768, 0.15, 60)
+            .await
+            .unwrap();
+        assert_eq!(announced, 1);
+
+        let mut resolved = None;
+        for _ in 0..40 {
+            if let Some(target) = router_b.resolve_peer_local_target(Some("qwen3:32b")) {
+                resolved = Some(target);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            resolved,
+            Some((
+                "http://127.0.0.1:11434/v1".to_string(),
+                "qwen3:32b".to_string()
+            )),
+            "AiRouter must dynamically resolve verified PeerLocal GPU lease from mesh"
+        );
+        assert!(router_b.has_peer_local());
+
+        node_a.shutdown();
+        node_b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
