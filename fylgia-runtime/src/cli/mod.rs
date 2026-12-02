@@ -177,12 +177,45 @@ pub enum Command {
     Service(ServiceArgs),
     /// Inspect and verify signed organization policy bundles
     Policy(PolicyArgs),
+    /// Inspect and cryptographically verify the tamper-evident audit ledger
+    Audit(AuditArgs),
     /// Export local Fylgia config/memory/spend/audit state into an encrypted archive
     Export(ExportArgs),
     /// Restore an encrypted sovereign archive produced by `fylgia export`
     Import(ImportArgs),
     /// Securely wipe and delete local keys, tokens, memory, spend, and peer state
     Nuke(NukeArgs),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct AuditArgs {
+    #[command(subcommand)]
+    pub action: AuditCommand,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum AuditCommand {
+    /// Verify the SHA-256 hash chain integrity of audit.jsonl
+    Verify {
+        /// Optional path to audit.jsonl [default: local Fylgia/Mycel data dir]
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the most recent governance audit events
+    Tail {
+        /// Number of recent entries to display [default: 20]
+        #[arg(short = 'n', long, default_value_t = 20)]
+        lines: usize,
+        /// Optional path to audit.jsonl [default: local Fylgia/Mycel data dir]
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -840,6 +873,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         Command::McpServer(args) => return cmd_mcp_server(args).await,
         Command::Service(args) => return cmd_service(args),
         Command::Policy(args) => return cmd_policy(args),
+        Command::Audit(args) => return cmd_audit(args),
         Command::Export(args) => return cmd_export(args),
         Command::Import(args) => return cmd_import(args),
         Command::Nuke(args) => return cmd_nuke(args),
@@ -856,6 +890,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         | Command::McpServer(_)
         | Command::Service(_)
         | Command::Policy(_)
+        | Command::Audit(_)
         | Command::Export(_)
         | Command::Import(_)
         | Command::Nuke(_) => {
@@ -1019,6 +1054,83 @@ fn all_default_sovereign_data_dirs() -> Vec<PathBuf> {
         dirs_out.push(default_sovereign_data_dir());
     }
     dirs_out
+}
+
+fn default_audit_log_path() -> PathBuf {
+    for dir in all_default_sovereign_data_dirs() {
+        let cand = dir.join("audit.jsonl");
+        if cand.exists() {
+            return cand;
+        }
+    }
+    default_sovereign_data_dir().join("audit.jsonl")
+}
+
+fn cmd_audit(args: &AuditArgs) -> Result<()> {
+    match &args.action {
+        AuditCommand::Verify { path, json } => {
+            let log_path = path.clone().unwrap_or_else(default_audit_log_path);
+            let report = crate::audit::verify_audit_log(&log_path)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.valid {
+                println!(
+                    "OK: {} verified ({} total, {} chained, {} legacy unchained)",
+                    report.path.display(),
+                    report.total_entries,
+                    report.chained_entries,
+                    report.legacy_unchained_entries
+                );
+                if let Some(ref head) = report.head_hash {
+                    println!("Head SHA-256: {head}");
+                }
+            } else {
+                println!(
+                    "TAMPERING DETECTED in {}: {}",
+                    report.path.display(),
+                    report.first_error.as_deref().unwrap_or("unknown error")
+                );
+            }
+            if !report.valid {
+                bail!(
+                    "Audit log integrity check failed: {}",
+                    report.first_error.unwrap_or_else(|| "invalid chain".into())
+                );
+            }
+            Ok(())
+        }
+        AuditCommand::Tail { lines, path, json } => {
+            let log_path = path.clone().unwrap_or_else(default_audit_log_path);
+            let events = crate::audit::tail_audit_log(&log_path, *lines)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+                return Ok(());
+            }
+            if events.is_empty() {
+                println!("No audit events recorded at {}", log_path.display());
+                return Ok(());
+            }
+            for ev in events {
+                let detail = ev
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" | {d}"))
+                    .unwrap_or_default();
+                println!(
+                    "[#{}] {} {:<22} {:<10} client={} model={} cost=${:.5}{}",
+                    ev.seq.unwrap_or(0),
+                    ev.timestamp_utc,
+                    ev.event_type,
+                    ev.outcome,
+                    ev.client_id,
+                    if ev.model.is_empty() { "-" } else { &ev.model },
+                    ev.cost_usd,
+                    detail,
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 fn cmd_export(args: &ExportArgs) -> Result<()> {
@@ -6510,6 +6622,29 @@ mod tests {
                 data_dir: None,
                 config_dir: None,
                 force: true,
+            }))
+        );
+
+        let audit_verify = parse(&["fylgia", "audit", "verify", "--json"]);
+        assert_eq!(
+            audit_verify.command,
+            Some(Command::Audit(AuditArgs {
+                action: AuditCommand::Verify {
+                    path: None,
+                    json: true,
+                }
+            }))
+        );
+
+        let audit_tail = parse(&["fylgia", "audit", "tail", "-n", "10"]);
+        assert_eq!(
+            audit_tail.command,
+            Some(Command::Audit(AuditArgs {
+                action: AuditCommand::Tail {
+                    lines: 10,
+                    path: None,
+                    json: false,
+                }
             }))
         );
 

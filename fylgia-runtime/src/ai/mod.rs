@@ -439,6 +439,11 @@ impl AiRouter {
         &self.config.local_model
     }
 
+    /// Configured denied commands from `[policy]` (local + signed org policy bundle).
+    pub fn denied_commands(&self) -> Vec<String> {
+        self.config.policy.denied_commands.clone()
+    }
+
     /// Current structured spend report.
     pub fn spend_report(&self) -> spend::SpendReportData {
         let limits = self.spend_limits("default", false, None);

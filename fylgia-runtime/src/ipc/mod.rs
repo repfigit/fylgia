@@ -835,13 +835,43 @@ async fn process_request_with_ownership(
                     message: "Reserved magic prefix is not allowed in ExecuteCode".to_string(),
                 };
             }
+            // Enforce `[policy] denied_commands` before running sandboxed code.
+            let code_lower = code.to_ascii_lowercase();
+            if let Some(denied) = runtime
+                .config
+                .policy
+                .denied_commands
+                .iter()
+                .find(|d| !d.trim().is_empty() && code_lower.contains(&d.trim().to_ascii_lowercase()))
+            {
+                let mut ev = crate::audit::AuditEvent::new("ipc_exec", "blocked");
+                ev.client_id = session_id.clone();
+                ev.detail = Some(format!("policy denied command '{}'", denied.trim()));
+                let _ = runtime.audit_logger.log_async(ev).await;
+                return IpcResponse::CodeResult {
+                    code: code.clone(),
+                    output: format!("denied by policy: command '{}' is prohibited", denied.trim()),
+                    success: false,
+                };
+            }
             // Gate direct execution through the policy evaluator, same as the
             // chat flow. Denied commands are rejected outright; commands
             // requiring confirmation are stored in ConfirmationStore and
             // returned as structured ConfirmationRequired responses.
             use crate::policy::ActionPolicy;
             match runtime.policy_evaluator.evaluate_code(code) {
-                ActionPolicy::Allow => execute_and_report(runtime, code).await,
+                ActionPolicy::Allow => {
+                    let resp = execute_and_report(runtime, code).await;
+                    let ok = matches!(&resp, IpcResponse::CodeResult { success: true, .. });
+                    let mut ev = crate::audit::AuditEvent::new(
+                        "ipc_exec",
+                        if ok { "allowed" } else { "error" },
+                    );
+                    ev.client_id = session_id.clone();
+                    ev.detail = Some(format!("code_len={}", code.len()));
+                    let _ = runtime.audit_logger.log_async(ev).await;
+                    resp
+                }
                 ActionPolicy::RequiresConfirmation { message, .. } => {
                     if let Err(e) = runtime.context_manager.get_context(session_id).await {
                         return IpcResponse::Error {
@@ -861,6 +891,11 @@ async fn process_request_with_ownership(
                         .confirmations
                         .insert(session_id, "execute_code", code, &message)
                         .await;
+                    let mut ev = crate::audit::AuditEvent::new("ipc_exec", "confirm_required");
+                    ev.client_id = session_id.clone();
+                    ev.approval_id = Some(pending.id.clone());
+                    ev.detail = Some(message.clone());
+                    let _ = runtime.audit_logger.log_async(ev).await;
                     let _ =
                         runtime
                             .event_bus
@@ -877,11 +912,17 @@ async fn process_request_with_ownership(
                         reason: message,
                     }
                 }
-                ActionPolicy::Deny { reason } => IpcResponse::CodeResult {
-                    code: code.clone(),
-                    output: format!("denied by policy: {}", reason),
-                    success: false,
-                },
+                ActionPolicy::Deny { reason } => {
+                    let mut ev = crate::audit::AuditEvent::new("ipc_exec", "blocked");
+                    ev.client_id = session_id.clone();
+                    ev.detail = Some(reason.clone());
+                    let _ = runtime.audit_logger.log_async(ev).await;
+                    IpcResponse::CodeResult {
+                        code: code.clone(),
+                        output: format!("denied by policy: {}", reason),
+                        success: false,
+                    }
+                }
             }
         }
         IpcRequest::ConfirmAction { id, approved } => {
@@ -1128,9 +1169,20 @@ async fn process_request_with_ownership(
         }
         IpcRequest::ApproveSpend { id, choice } => {
             match runtime.ai_router.approve_spend(id, choice.clone()).await {
-                Ok((pending, applied)) => IpcResponse::Ok {
-                    message: format!("Spend approval {} resolved ({:?})", pending.id, applied),
-                },
+                Ok((pending, applied)) => {
+                    let outcome = match applied {
+                        crate::policy::SpendApprovalChoice::Deny => "denied",
+                        _ => "approved",
+                    };
+                    let mut ev = crate::audit::AuditEvent::new("spend_approval", outcome);
+                    ev.client_id = pending.scope.clone();
+                    ev.approval_id = Some(pending.id.clone());
+                    ev.detail = Some(format!("{applied:?}"));
+                    let _ = runtime.audit_logger.log_async(ev).await;
+                    IpcResponse::Ok {
+                        message: format!("Spend approval {} resolved ({:?})", pending.id, applied),
+                    }
+                }
                 Err(crate::policy::ConfirmationLookupError::NotFound)
                 | Err(crate::policy::ConfirmationLookupError::WrongSession) => IpcResponse::Error {
                     message: "Spend approval not found".to_string(),

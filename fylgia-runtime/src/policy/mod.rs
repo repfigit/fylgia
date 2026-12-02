@@ -8,6 +8,7 @@
 
 pub mod bundle;
 pub mod dlp;
+pub mod firewall;
 #[allow(unused_imports)]
 pub use bundle::{
     apply_org_policy_floor, load_and_apply_org_policy, resolve_key_bytes, sign_bundle,
@@ -16,6 +17,12 @@ pub use bundle::{
 #[allow(unused_imports)]
 pub use dlp::{
     DlpAction, DlpConfig, DlpHit, DlpRedactionMap, DlpScanResult, DlpScanner, SecretKind,
+};
+#[allow(unused_imports)]
+pub use firewall::{
+    extract_response_tool_calls, ExtractedToolCall, SemanticLoopTracker, SemanticLoopTrip,
+    ToolFirewall, ToolFirewallAction, ToolFirewallConfig, ToolFirewallHit, ToolFirewallVerdict,
+    ToolRuleSeverity,
 };
 
 use std::collections::VecDeque;

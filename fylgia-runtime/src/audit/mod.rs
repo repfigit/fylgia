@@ -10,12 +10,17 @@ use chrono::{SecondsFormat, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const AUDIT_CHAIN_DOMAIN: &str = "fylgia-audit-v1:";
+pub const GENESIS_AUDIT_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 use crate::ai::spend::{normalize_client_id, SpendReport};
 
@@ -85,6 +90,18 @@ pub struct AuditEvent {
     pub approval_id: Option<String>,
     #[serde(default)]
     pub outcome: String,
+    /// Optional redacted governance detail (e.g. firewall rule/tool name, approval choice, `#!exec` policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Monotonic 1-based sequence number in the tamper-evident audit chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// SHA-256 hex digest of the preceding audit entry (`GENESIS_AUDIT_HASH` for entry 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<String>,
+    /// SHA-256 hex digest over canonical fields + `prev_hash` (`fylgia-audit-v1:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_hash: Option<String>,
 }
 
 fn default_client_id() -> String {
@@ -107,6 +124,10 @@ impl Default for AuditEvent {
             dlp_hits: Vec::new(),
             approval_id: None,
             outcome: "allowed".to_string(),
+            detail: None,
+            seq: None,
+            prev_hash: None,
+            entry_hash: None,
         }
     }
 }
@@ -143,11 +164,205 @@ impl AuditEvent {
             .map(|id| redact_sensitive_text(id.trim()))
             .filter(|id| !id.is_empty());
         self.outcome = redact_sensitive_text(self.outcome.trim());
+        self.detail = self
+            .detail
+            .map(|d| redact_sensitive_text(d.trim()))
+            .filter(|d| !d.is_empty());
         if !self.cost_usd.is_finite() || self.cost_usd < 0.0 {
             self.cost_usd = 0.0;
         }
         self
     }
+
+    /// Compute the deterministic SHA-256 chain hash for this event (excluding `entry_hash`).
+    pub fn compute_chain_hash(&self) -> Result<String> {
+        let mut clone = self.clone();
+        clone.entry_hash = None;
+        let canonical = serde_json::to_vec(&clone)?;
+        let mut hasher = Sha256::new();
+        hasher.update(AUDIT_CHAIN_DOMAIN.as_bytes());
+        hasher.update(&canonical);
+        let digest = hasher.finalize();
+        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+/// Structured verification report returned by [`verify_audit_log`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditVerifyReport {
+    pub path: PathBuf,
+    pub total_entries: u64,
+    pub chained_entries: u64,
+    pub legacy_unchained_entries: u64,
+    pub valid: bool,
+    pub first_error: Option<String>,
+    pub head_hash: Option<String>,
+}
+
+/// Verify the cryptographic SHA-256 hash chain of an `audit.jsonl` file.
+///
+/// Legacy unchained entries at the start of an older log are tolerated, but once the
+/// hash chain begins every subsequent line must have strictly monotonic `seq`, matching
+/// `prev_hash`, and an exact recomputed `entry_hash`. Any JSON corruption or 1-byte
+/// modification fails verification immediately.
+pub fn verify_audit_log(path: &Path) -> Result<AuditVerifyReport> {
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open audit log at {}", path.display()))?;
+    let reader = BufReader::new(file);
+
+    let mut total_entries = 0u64;
+    let mut chained_entries = 0u64;
+    let mut legacy_unchained_entries = 0u64;
+    let mut expected_prev: Option<String> = None;
+    let mut expected_seq: u64 = 0;
+    let mut head_hash: Option<String> = None;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = line_res.with_context(|| format!("Failed reading audit log line {line_no}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_entries += 1;
+
+        let ev: AuditEvent = match serde_json::from_str(trimmed) {
+            Ok(ev) => ev,
+            Err(err) => {
+                return Ok(AuditVerifyReport {
+                    path: path.to_path_buf(),
+                    total_entries,
+                    chained_entries,
+                    legacy_unchained_entries,
+                    valid: false,
+                    first_error: Some(format!("line {line_no}: malformed JSON ({err})")),
+                    head_hash,
+                });
+            }
+        };
+
+        let has_chain = ev.seq.is_some() || ev.prev_hash.is_some() || ev.entry_hash.is_some();
+        if !has_chain {
+            if chained_entries > 0 {
+                return Ok(AuditVerifyReport {
+                    path: path.to_path_buf(),
+                    total_entries,
+                    chained_entries,
+                    legacy_unchained_entries,
+                    valid: false,
+                    first_error: Some(format!(
+                        "line {line_no}: unchained entry appeared after hash chain started"
+                    )),
+                    head_hash,
+                });
+            }
+            legacy_unchained_entries += 1;
+            continue;
+        }
+
+        let (Some(seq), Some(prev_hash), Some(stored_hash)) =
+            (ev.seq, ev.prev_hash.as_deref(), ev.entry_hash.as_deref())
+        else {
+            return Ok(AuditVerifyReport {
+                path: path.to_path_buf(),
+                total_entries,
+                chained_entries,
+                legacy_unchained_entries,
+                valid: false,
+                first_error: Some(format!(
+                    "line {line_no}: incomplete hash chain metadata (seq/prev_hash/entry_hash)"
+                )),
+                head_hash,
+            });
+        };
+
+        let expected_next_seq = if chained_entries == 0 {
+            1
+        } else {
+            expected_seq + 1
+        };
+        if seq != expected_next_seq {
+            return Ok(AuditVerifyReport {
+                path: path.to_path_buf(),
+                total_entries,
+                chained_entries,
+                legacy_unchained_entries,
+                valid: false,
+                first_error: Some(format!(
+                    "line {line_no}: sequence gap/mismatch (expected seq {expected_next_seq}, got {seq})"
+                )),
+                head_hash,
+            });
+        }
+
+        let want_prev = expected_prev.as_deref().unwrap_or(GENESIS_AUDIT_HASH);
+        if prev_hash != want_prev {
+            return Ok(AuditVerifyReport {
+                path: path.to_path_buf(),
+                total_entries,
+                chained_entries,
+                legacy_unchained_entries,
+                valid: false,
+                first_error: Some(format!(
+                    "line {line_no}: prev_hash mismatch (expected {want_prev}, got {prev_hash})"
+                )),
+                head_hash,
+            });
+        }
+
+        let recomputed = ev.compute_chain_hash()?;
+        if stored_hash != recomputed {
+            return Ok(AuditVerifyReport {
+                path: path.to_path_buf(),
+                total_entries,
+                chained_entries,
+                legacy_unchained_entries,
+                valid: false,
+                first_error: Some(format!(
+                    "line {line_no}: entry_hash tampering detected (expected {recomputed}, got {stored_hash})"
+                )),
+                head_hash,
+            });
+        }
+
+        chained_entries += 1;
+        expected_seq = seq;
+        expected_prev = Some(recomputed.clone());
+        head_hash = Some(recomputed);
+    }
+
+    Ok(AuditVerifyReport {
+        path: path.to_path_buf(),
+        total_entries,
+        chained_entries,
+        legacy_unchained_entries,
+        valid: true,
+        first_error: None,
+        head_hash,
+    })
+}
+
+/// Read the last `limit` parsed [`AuditEvent`] records from `path`.
+pub fn tail_audit_log(path: &Path, limit: usize) -> Result<Vec<AuditEvent>> {
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open audit log at {}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut ring = std::collections::VecDeque::with_capacity(limit.max(1));
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+            if limit > 0 {
+                if ring.len() == limit {
+                    ring.pop_front();
+                }
+                ring.push_back(ev);
+            }
+        }
+    }
+    Ok(ring.into_iter().collect())
 }
 
 /// Aggregated counters derived from recorded `AuditEvent` entries.
@@ -201,9 +416,12 @@ impl AuditStats {
 #[derive(Debug, Default)]
 struct AuditInner {
     stats: AuditStats,
+    last_seq: u64,
+    last_hash: Option<String>,
 }
 
-/// Thread-safe, append-only JSONL governance audit logger with `0600` permissions.
+/// Thread-safe, append-only JSONL governance audit logger with `0600` permissions
+/// and tamper-evident SHA-256 hash chaining.
 #[derive(Clone)]
 pub struct AuditLogger {
     path: Option<PathBuf>,
@@ -212,7 +430,7 @@ pub struct AuditLogger {
 
 impl AuditLogger {
     /// Open or create an append-only JSONL audit log at `path`, enforcing `0600`
-    /// file permissions on Unix and seeding `AuditStats` from existing lines.
+    /// file permissions on Unix and seeding `AuditStats` and chain head from existing lines.
     pub fn new(path: PathBuf) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -226,6 +444,8 @@ impl AuditLogger {
         let _ = open_append_0600(&path)?;
 
         let mut stats = AuditStats::default();
+        let mut last_seq = 0u64;
+        let mut last_hash = None;
         if let Ok(file) = File::open(&path) {
             let reader = BufReader::new(file);
             for line in reader.lines().map_while(Result::ok) {
@@ -235,13 +455,21 @@ impl AuditLogger {
                 }
                 if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
                     stats.record(&ev);
+                    if let (Some(seq), Some(hash)) = (ev.seq, ev.entry_hash) {
+                        last_seq = seq;
+                        last_hash = Some(hash);
+                    }
                 }
             }
         }
 
         Ok(Self {
             path: Some(path),
-            inner: Arc::new(Mutex::new(AuditInner { stats })),
+            inner: Arc::new(Mutex::new(AuditInner {
+                stats,
+                last_seq,
+                last_hash,
+            })),
         })
     }
 
@@ -268,15 +496,26 @@ impl AuditLogger {
             .clone()
     }
 
-    /// Sanitize, append to JSONL (if file-backed), and record stats synchronously.
+    /// Sanitize, chain with SHA-256 (`seq`/`prev_hash`/`entry_hash`), append to JSONL
+    /// (if file-backed), and record stats synchronously.
     pub fn log(&self, event: AuditEvent) -> Result<AuditEvent> {
-        let clean = event.sanitized();
-        let line = serde_json::to_string(&clean)?;
+        let mut clean = event.sanitized();
 
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let next_seq = inner.last_seq.saturating_add(1);
+        let prev_hash = inner
+            .last_hash
+            .clone()
+            .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
+        clean.seq = Some(next_seq);
+        clean.prev_hash = Some(prev_hash);
+        let entry_hash = clean.compute_chain_hash()?;
+        clean.entry_hash = Some(entry_hash.clone());
+        let line = serde_json::to_string(&clean)?;
 
         if let Some(path) = &self.path {
             let mut file = open_append_0600(path)?;
@@ -284,6 +523,8 @@ impl AuditLogger {
             file.sync_data()?;
         }
 
+        inner.last_seq = next_seq;
+        inner.last_hash = Some(entry_hash);
         inner.stats.record(&clean);
         Ok(clean)
     }
@@ -973,5 +1214,70 @@ mod tests {
         assert!(requests[0].contains("mycel.spend.monthly.usd"));
         assert!(requests[1].starts_with("POST /v1/logs "));
         assert!(requests[1].contains("mycel.event_type"));
+    }
+
+    #[test]
+    fn test_sprint2_audit_hash_chain_verify_and_single_byte_tamper_detection() {
+        let dir = std::env::temp_dir().join(format!("fylgia-s2-audit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        let logger1 = AuditLogger::new(path.clone()).unwrap();
+        let mut e1 = AuditEvent::new("proxy_chat_completions", "allowed");
+        e1.client_id = "pi".to_string();
+        e1.cost_usd = 0.01;
+        let logged1 = logger1.log(e1).unwrap();
+        assert_eq!(logged1.seq, Some(1));
+        assert_eq!(logged1.prev_hash.as_deref(), Some(GENESIS_AUDIT_HASH));
+        assert!(logged1.entry_hash.is_some());
+
+        let mut e2 = AuditEvent::new("tool_firewall_block", "blocked");
+        e2.client_id = "claude-code".to_string();
+        e2.detail = Some("tool=bash rule=destructive_rm_rf".to_string());
+        logger1.log(e2).unwrap();
+
+        // Reload in a fresh AuditLogger (simulating daemon restart) and append entries 3 & 4.
+        let logger2 = AuditLogger::new(path.clone()).unwrap();
+        logger2
+            .log(AuditEvent::new("spend_approval", "approved"))
+            .unwrap();
+        logger2
+            .log(AuditEvent::new("semantic_loop_block", "blocked"))
+            .unwrap();
+
+        let report = verify_audit_log(&path).unwrap();
+        assert!(
+            report.valid,
+            "clean chain must verify: {:?}",
+            report.first_error
+        );
+        assert_eq!(report.total_entries, 4);
+        assert_eq!(report.chained_entries, 4);
+        assert_eq!(report.legacy_unchained_entries, 0);
+        assert!(report.head_hash.is_some());
+
+        let last2 = tail_audit_log(&path, 2).unwrap();
+        assert_eq!(last2.len(), 2);
+        assert_eq!(last2[0].seq, Some(3));
+        assert_eq!(last2[1].seq, Some(4));
+
+        // Flip 1 character in line 2 (`blocked` -> `allowed`) and verify tamper detection.
+        let original = std::fs::read_to_string(&path).unwrap();
+        let tampered = original.replacen("\"blocked\"", "\"allowed\"", 1);
+        assert_ne!(original, tampered);
+        std::fs::write(&path, tampered).unwrap();
+
+        let bad = verify_audit_log(&path).unwrap();
+        assert!(!bad.valid, "tampered audit log MUST fail verification");
+        assert!(
+            bad.first_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("line 2: entry_hash tampering detected"),
+            "unexpected error: {:?}",
+            bad.first_error
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
