@@ -1582,6 +1582,9 @@ impl OpenAiToAnthropicSseTranslator {
 
     fn close_open_block(&mut self, out: &mut Vec<Vec<u8>>) {
         if let Some(idx) = self.open_block.take() {
+            if self.text_block_index == Some(idx) {
+                self.text_block_index = None;
+            }
             let ev = json!({
                 "type": "content_block_stop",
                 "index": idx,
@@ -1741,14 +1744,25 @@ impl OpenAiToAnthropicSseTranslator {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResponsesToolCallState {
+    output_index: usize,
+    item_id: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+}
+
 /// Translates OpenAI Chat Completions SSE `data:` payloads into OpenAI Responses SSE events.
 pub struct OpenAiChatToResponsesSseTranslator {
     resp_id: String,
     msg_id: String,
     model: String,
     started: bool,
-    msg_item_added: bool,
+    next_output_index: usize,
+    msg_output_index: Option<usize>,
     accumulated_text: String,
+    tool_calls: std::collections::BTreeMap<usize, ResponsesToolCallState>,
     usage: TokenUsage,
     finished: bool,
 }
@@ -1760,8 +1774,10 @@ impl OpenAiChatToResponsesSseTranslator {
             msg_id: format!("msg_{}", Uuid::new_v4().simple()),
             model,
             started: false,
-            msg_item_added: false,
+            next_output_index: 0,
+            msg_output_index: None,
             accumulated_text: String::new(),
+            tool_calls: std::collections::BTreeMap::new(),
             usage: TokenUsage::default(),
             finished: false,
         }
@@ -1809,41 +1825,131 @@ impl OpenAiChatToResponsesSseTranslator {
         };
         self.ensure_started(&mut out);
 
-        if let Some(text) = choice
-            .get("delta")
-            .and_then(|d| d.get("content"))
-            .and_then(|v| v.as_str())
-        {
-            if !text.is_empty() {
-                if !self.msg_item_added {
-                    self.msg_item_added = true;
-                    let added = json!({
-                        "type": "response.output_item.added",
-                        "output_index": 0,
-                        "item": {
-                            "type": "message",
-                            "id": self.msg_id,
-                            "status": "in_progress",
-                            "role": "assistant",
-                            "content": []
+        if let Some(delta) = choice.get("delta") {
+            if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                if !text.is_empty() {
+                    let out_idx = match self.msg_output_index {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = self.next_output_index;
+                            self.next_output_index += 1;
+                            self.msg_output_index = Some(idx);
+                            let added = json!({
+                                "type": "response.output_item.added",
+                                "output_index": idx,
+                                "item": {
+                                    "type": "message",
+                                    "id": self.msg_id,
+                                    "status": "in_progress",
+                                    "role": "assistant",
+                                    "content": []
+                                }
+                            });
+                            out.push(
+                                format!("event: response.output_item.added\ndata: {added}\n\n")
+                                    .into_bytes(),
+                            );
+                            idx
                         }
+                    };
+                    self.accumulated_text.push_str(text);
+                    let delta_ev = json!({
+                        "type": "response.output_text.delta",
+                        "item_id": self.msg_id,
+                        "output_index": out_idx,
+                        "content_index": 0,
+                        "delta": text,
                     });
                     out.push(
-                        format!("event: response.output_item.added\ndata: {added}\n\n")
+                        format!("event: response.output_text.delta\ndata: {delta_ev}\n\n")
                             .into_bytes(),
                     );
                 }
-                self.accumulated_text.push_str(text);
-                let delta_ev = json!({
-                    "type": "response.output_text.delta",
-                    "item_id": self.msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": text,
-                });
-                out.push(
-                    format!("event: response.output_text.delta\ndata: {delta_ev}\n\n").into_bytes(),
-                );
+            }
+
+            if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let oai_idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let is_new = !self.tool_calls.contains_key(&oai_idx);
+                    if is_new {
+                        let out_idx = self.next_output_index;
+                        self.next_output_index += 1;
+                        let item_id = format!("fc_{}", Uuid::new_v4().simple());
+                        let call_id = tc
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
+                        let name = tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let added = json!({
+                            "type": "response.output_item.added",
+                            "output_index": out_idx,
+                            "item": {
+                                "type": "function_call",
+                                "id": item_id,
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": "",
+                                "status": "in_progress",
+                            }
+                        });
+                        out.push(
+                            format!("event: response.output_item.added\ndata: {added}\n\n")
+                                .into_bytes(),
+                        );
+                        self.tool_calls.insert(
+                            oai_idx,
+                            ResponsesToolCallState {
+                                output_index: out_idx,
+                                item_id,
+                                call_id,
+                                name,
+                                arguments: String::new(),
+                            },
+                        );
+                    } else if let Some(st) = self.tool_calls.get_mut(&oai_idx) {
+                        if st.name.is_empty() {
+                            if let Some(name) = tc
+                                .get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                st.name = name.to_string();
+                            }
+                        }
+                    }
+
+                    if let Some(args) = tc
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !args.is_empty() {
+                            if let Some(st) = self.tool_calls.get_mut(&oai_idx) {
+                                st.arguments.push_str(args);
+                                let delta_ev = json!({
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": st.item_id,
+                                    "output_index": st.output_index,
+                                    "delta": args,
+                                });
+                                out.push(
+                                    format!(
+                                        "event: response.function_call_arguments.delta\ndata: {delta_ev}\n\n"
+                                    )
+                                    .into_bytes(),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         out
@@ -1856,6 +1962,74 @@ impl OpenAiChatToResponsesSseTranslator {
         self.finished = true;
         let mut out = Vec::new();
         self.ensure_started(&mut out);
+
+        let mut output_items: Vec<(usize, Value)> = Vec::new();
+        if let Some(out_idx) = self.msg_output_index {
+            let text_done = json!({
+                "type": "response.output_text.done",
+                "item_id": self.msg_id,
+                "output_index": out_idx,
+                "content_index": 0,
+                "text": self.accumulated_text,
+            });
+            out.push(
+                format!("event: response.output_text.done\ndata: {text_done}\n\n").into_bytes(),
+            );
+            let msg_item = json!({
+                "type": "message",
+                "id": self.msg_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": self.accumulated_text,
+                    "annotations": []
+                }]
+            });
+            let item_done = json!({
+                "type": "response.output_item.done",
+                "output_index": out_idx,
+                "item": msg_item,
+            });
+            out.push(
+                format!("event: response.output_item.done\ndata: {item_done}\n\n").into_bytes(),
+            );
+            output_items.push((out_idx, msg_item));
+        }
+
+        for st in self.tool_calls.values() {
+            let args_done = json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": st.item_id,
+                "output_index": st.output_index,
+                "arguments": st.arguments,
+            });
+            out.push(
+                format!("event: response.function_call_arguments.done\ndata: {args_done}\n\n")
+                    .into_bytes(),
+            );
+            let fc_item = json!({
+                "type": "function_call",
+                "id": st.item_id,
+                "call_id": st.call_id,
+                "name": st.name,
+                "arguments": st.arguments,
+                "status": "completed",
+            });
+            let item_done = json!({
+                "type": "response.output_item.done",
+                "output_index": st.output_index,
+                "item": fc_item,
+            });
+            out.push(
+                format!("event: response.output_item.done\ndata: {item_done}\n\n").into_bytes(),
+            );
+            output_items.push((st.output_index, fc_item));
+        }
+
+        output_items.sort_by_key(|(idx, _)| *idx);
+        let output: Vec<Value> = output_items.into_iter().map(|(_, v)| v).collect();
+
         let total_input = self.usage.total_prompt_tokens();
         let completed = json!({
             "type": "response.completed",
@@ -1864,6 +2038,304 @@ impl OpenAiChatToResponsesSseTranslator {
                 "object": "response",
                 "status": "completed",
                 "model": self.model,
+                "output": output,
+                "output_text": self.accumulated_text,
+                "usage": {
+                    "input_tokens": total_input,
+                    "output_tokens": self.usage.output_tokens,
+                    "total_tokens": total_input.saturating_add(self.usage.output_tokens),
+                    "input_tokens_details": {
+                        "cached_tokens": self.usage.cache_read_tokens,
+                    }
+                }
+            }
+        });
+        out.push(format!("event: response.completed\ndata: {completed}\n\n").into_bytes());
+        out
+    }
+}
+
+/// Translates Anthropic Messages SSE `data:` payloads directly into OpenAI Responses SSE events.
+pub struct AnthropicToResponsesSseTranslator {
+    resp_id: String,
+    msg_id: String,
+    model: String,
+    started: bool,
+    next_output_index: usize,
+    msg_output_index: Option<usize>,
+    accumulated_text: String,
+    /// Maps Anthropic `content_block` index -> `ResponsesToolCallState`.
+    tool_calls: std::collections::BTreeMap<usize, ResponsesToolCallState>,
+    usage: TokenUsage,
+    finished: bool,
+}
+
+impl AnthropicToResponsesSseTranslator {
+    pub fn new(model: String) -> Self {
+        Self {
+            resp_id: format!("resp_{}", Uuid::new_v4().simple()),
+            msg_id: format!("msg_{}", Uuid::new_v4().simple()),
+            model,
+            started: false,
+            next_output_index: 0,
+            msg_output_index: None,
+            accumulated_text: String::new(),
+            tool_calls: std::collections::BTreeMap::new(),
+            usage: TokenUsage::default(),
+            finished: false,
+        }
+    }
+
+    pub fn usage(&self) -> TokenUsage {
+        self.usage
+    }
+
+    fn ensure_started(&mut self, out: &mut Vec<Vec<u8>>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let created = json!({
+            "type": "response.created",
+            "response": {
+                "id": self.resp_id,
+                "object": "response",
+                "status": "in_progress",
+                "model": self.model,
+            }
+        });
+        out.push(format!("event: response.created\ndata: {created}\n\n").into_bytes());
+    }
+
+    pub fn process_data_line(&mut self, data: &str) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return out;
+        }
+        let Ok(json) = serde_json::from_str::<Value>(trimmed) else {
+            return out;
+        };
+        tap_sse_usage(ProviderApi::AnthropicMessages, trimmed, &mut self.usage);
+
+        let ev_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "message_start" => {
+                self.ensure_started(&mut out);
+            }
+            "content_block_start" => {
+                self.ensure_started(&mut out);
+                let block_idx = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let cb = json.get("content_block");
+                let cb_type = cb.and_then(|b| b.get("type")).and_then(|v| v.as_str());
+                if cb_type == Some("tool_use") {
+                    let out_idx = self.next_output_index;
+                    self.next_output_index += 1;
+                    let item_id = format!("fc_{}", Uuid::new_v4().simple());
+                    let call_id = cb
+                        .and_then(|b| b.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
+                    let name = cb
+                        .and_then(|b| b.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let added = json!({
+                        "type": "response.output_item.added",
+                        "output_index": out_idx,
+                        "item": {
+                            "type": "function_call",
+                            "id": item_id,
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": "",
+                            "status": "in_progress",
+                        }
+                    });
+                    out.push(
+                        format!("event: response.output_item.added\ndata: {added}\n\n")
+                            .into_bytes(),
+                    );
+                    self.tool_calls.insert(
+                        block_idx,
+                        ResponsesToolCallState {
+                            output_index: out_idx,
+                            item_id,
+                            call_id,
+                            name,
+                            arguments: String::new(),
+                        },
+                    );
+                }
+            }
+            "content_block_delta" => {
+                self.ensure_started(&mut out);
+                let block_idx = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(delta) = json.get("delta") {
+                    let dtype = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if dtype == "text_delta" {
+                        if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
+                            if !text.is_empty() {
+                                let out_idx = match self.msg_output_index {
+                                    Some(idx) => idx,
+                                    None => {
+                                        let idx = self.next_output_index;
+                                        self.next_output_index += 1;
+                                        self.msg_output_index = Some(idx);
+                                        let added = json!({
+                                            "type": "response.output_item.added",
+                                            "output_index": idx,
+                                            "item": {
+                                                "type": "message",
+                                                "id": self.msg_id,
+                                                "status": "in_progress",
+                                                "role": "assistant",
+                                                "content": []
+                                            }
+                                        });
+                                        out.push(
+                                            format!(
+                                                "event: response.output_item.added\ndata: {added}\n\n"
+                                            )
+                                            .into_bytes(),
+                                        );
+                                        idx
+                                    }
+                                };
+                                self.accumulated_text.push_str(text);
+                                let delta_ev = json!({
+                                    "type": "response.output_text.delta",
+                                    "item_id": self.msg_id,
+                                    "output_index": out_idx,
+                                    "content_index": 0,
+                                    "delta": text,
+                                });
+                                out.push(
+                                    format!(
+                                        "event: response.output_text.delta\ndata: {delta_ev}\n\n"
+                                    )
+                                    .into_bytes(),
+                                );
+                            }
+                        }
+                    } else if dtype == "input_json_delta" {
+                        if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                            if !partial.is_empty() {
+                                if let Some(st) = self.tool_calls.get_mut(&block_idx) {
+                                    st.arguments.push_str(partial);
+                                    let delta_ev = json!({
+                                        "type": "response.function_call_arguments.delta",
+                                        "item_id": st.item_id,
+                                        "output_index": st.output_index,
+                                        "delta": partial,
+                                    });
+                                    out.push(
+                                        format!(
+                                            "event: response.function_call_arguments.delta\ndata: {delta_ev}\n\n"
+                                        )
+                                        .into_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "message_stop" => {
+                out.extend(self.finish());
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<Vec<u8>> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut out = Vec::new();
+        self.ensure_started(&mut out);
+
+        let mut output_items: Vec<(usize, Value)> = Vec::new();
+        if let Some(out_idx) = self.msg_output_index {
+            let text_done = json!({
+                "type": "response.output_text.done",
+                "item_id": self.msg_id,
+                "output_index": out_idx,
+                "content_index": 0,
+                "text": self.accumulated_text,
+            });
+            out.push(
+                format!("event: response.output_text.done\ndata: {text_done}\n\n").into_bytes(),
+            );
+            let msg_item = json!({
+                "type": "message",
+                "id": self.msg_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": self.accumulated_text,
+                    "annotations": []
+                }]
+            });
+            let item_done = json!({
+                "type": "response.output_item.done",
+                "output_index": out_idx,
+                "item": msg_item,
+            });
+            out.push(
+                format!("event: response.output_item.done\ndata: {item_done}\n\n").into_bytes(),
+            );
+            output_items.push((out_idx, msg_item));
+        }
+
+        for st in self.tool_calls.values() {
+            let args_done = json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": st.item_id,
+                "output_index": st.output_index,
+                "arguments": st.arguments,
+            });
+            out.push(
+                format!("event: response.function_call_arguments.done\ndata: {args_done}\n\n")
+                    .into_bytes(),
+            );
+            let fc_item = json!({
+                "type": "function_call",
+                "id": st.item_id,
+                "call_id": st.call_id,
+                "name": st.name,
+                "arguments": st.arguments,
+                "status": "completed",
+            });
+            let item_done = json!({
+                "type": "response.output_item.done",
+                "output_index": st.output_index,
+                "item": fc_item,
+            });
+            out.push(
+                format!("event: response.output_item.done\ndata: {item_done}\n\n").into_bytes(),
+            );
+            output_items.push((st.output_index, fc_item));
+        }
+
+        output_items.sort_by_key(|(idx, _)| *idx);
+        let output: Vec<Value> = output_items.into_iter().map(|(_, v)| v).collect();
+
+        let total_input = self.usage.total_prompt_tokens();
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": self.resp_id,
+                "object": "response",
+                "status": "completed",
+                "model": self.model,
+                "output": output,
                 "output_text": self.accumulated_text,
                 "usage": {
                     "input_tokens": total_input,
@@ -2054,5 +2526,87 @@ mod tests {
         assert!(tail.contains("\"stop_reason\":\"tool_use\""));
         assert!(tail.contains("\"cache_read_input_tokens\":30"));
         assert!(tail.contains("event: message_stop"));
+    }
+
+    #[test]
+    fn test_sprint1_sse_translators_tool_calls_and_block_indexing() {
+        // 1. OpenAI Chat -> Responses SSE preserves streaming delta.tool_calls AND response.completed.output
+        let mut o2r = OpenAiChatToResponsesSseTranslator::new("gpt-4o".to_string());
+        let c1 = o2r
+            .process_data_line(r#"{"choices":[{"index":0,"delta":{"content":"Running check."}}]}"#);
+        let c2 = o2r.process_data_line(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"cmd\":"}}]}}]}"#,
+        );
+        let c3 = o2r.process_data_line(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"cargo test\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":10}}"#,
+        );
+        let c4 = o2r.process_data_line("[DONE]");
+        let all_o2r = [c1, c2, c3, c4]
+            .concat()
+            .into_iter()
+            .map(|b| String::from_utf8(b).unwrap())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(all_o2r.contains("event: response.function_call_arguments.delta"));
+        assert!(all_o2r.contains("event: response.function_call_arguments.done"));
+        assert!(all_o2r.contains("\"type\":\"function_call\""));
+        assert!(all_o2r.contains("\"call_id\":\"call_1\""));
+        assert!(all_o2r.contains("\"name\":\"bash\""));
+        assert!(all_o2r.contains("\"output\":["));
+
+        // 2. Anthropic -> OpenAI Responses SSE translates both text and tool_use blocks
+        let mut a2r = AnthropicToResponsesSseTranslator::new("claude-sonnet-4".to_string());
+        let a1 = a2r.process_data_line(
+            r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":42}}}"#,
+        );
+        let a2 = a2r.process_data_line(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        );
+        let a3 = a2r.process_data_line(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Checking."}}"#,
+        );
+        let a4 = a2r.process_data_line(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_9","name":"read_file","input":{}}}"#,
+        );
+        let a5 = a2r.process_data_line(
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"Cargo.toml\"}"}}"#,
+        );
+        let a6 = a2r.process_data_line(
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":15}}"#,
+        );
+        let a7 = a2r.process_data_line(r#"{"type":"message_stop"}"#);
+        let all_a2r = [a1, a2, a3, a4, a5, a6, a7]
+            .concat()
+            .into_iter()
+            .map(|b| String::from_utf8(b).unwrap())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(all_a2r.contains("event: response.output_text.delta"));
+        assert!(all_a2r.contains("event: response.function_call_arguments.delta"));
+        assert!(all_a2r.contains("\"call_id\":\"toolu_9\""));
+        assert!(all_a2r.contains("\"name\":\"read_file\""));
+        assert!(all_a2r.contains("event: response.completed"));
+        assert_eq!(a2r.usage().input_tokens, 42);
+        assert_eq!(a2r.usage().output_tokens, 15);
+
+        // 3. OpenAI -> Anthropic SSE opens a fresh content block index if text resumes after tool_use
+        let mut o2a = OpenAiToAnthropicSseTranslator::new("gpt-4o".to_string());
+        let _ = o2a.process_data_line(r#"{"choices":[{"index":0,"delta":{"content":"first"}}]}"#);
+        let _ = o2a.process_data_line(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+        );
+        let after_tool =
+            o2a.process_data_line(r#"{"choices":[{"index":0,"delta":{"content":"after"}}]}"#);
+        let after_str = after_tool
+            .into_iter()
+            .map(|b| String::from_utf8(b).unwrap())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            after_str.contains("\"type\":\"content_block_start\",\"index\":2")
+                || (after_str.contains("\"type\":\"content_block_start\"")
+                    && after_str.contains("\"index\":2")),
+            "expected new text block index 2 after closed tool block, got: {after_str}"
+        );
     }
 }

@@ -1264,10 +1264,14 @@ fn authenticate_proxy_request(
             .or_else(|| headers.get("x-mycel-client-id"))
             .or_else(|| headers.get("x-mycel-client"))
             .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .unwrap_or("global");
+            .filter(|s| !s.is_empty() && s.len() <= 64);
+        let client_id = match hinted_id {
+            None | Some("global") => "global".to_string(),
+            Some(hint) if hint.starts_with("global:") => hint.to_string(),
+            Some(hint) => format!("global:{hint}"),
+        };
         return Some(AuthenticatedClient {
-            client_id: hinted_id.to_string(),
+            client_id,
             mode: ClientMode::Interactive,
             hard_ceiling_daily_usd: None,
             dlp_action: None,
@@ -1606,9 +1610,9 @@ async fn handle_proxy_endpoint(
         .or_else(|| req_headers.get("x-mycel-dlp-rehydrate"))
     {
         let v = rehydrate_hdr.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "1" | "true" | "yes") {
-            dlp_cfg.rehydrate_responses = true;
-        } else if matches!(v.as_str(), "0" | "false" | "no") {
+        // Request headers may only tighten (disable) DLP rehydration; never allow a
+        // caller to escalate rehydration above the host's configured policy.
+        if matches!(v.as_str(), "0" | "false" | "no") {
             dlp_cfg.rehydrate_responses = false;
         }
     }
@@ -1871,6 +1875,7 @@ async fn handle_proxy_endpoint(
             let mut usage_acc = TokenUsage::default();
             let mut sse_line_buf = String::new();
             let mut finish_tracker = OpenAiSseFinishTracker::default();
+            let mut rehydrator = SseDlpRehydrator::new(protocol);
             let mut stream_upstream_err = false;
             let mut stream_write_err: Option<anyhow::Error> = None;
 
@@ -1885,10 +1890,13 @@ async fn handle_proxy_endpoint(
                             &mut finish_tracker,
                         );
                         let mut out = if should_rehydrate {
-                            rehydrate_sse_chunk(&bytes, &redaction_map)
+                            rehydrator.process_chunk(&bytes, &redaction_map)
                         } else {
                             bytes
                         };
+                        if out.is_empty() {
+                            continue;
+                        }
                         // If an OpenAI-compatible upstream (e.g., Venice llama-3.3-70b)
                         // sends `data: [DONE]` without ever emitting a `finish_reason`,
                         // synthesize one right before `[DONE]` so strict clients (Pi,
@@ -1951,6 +1959,17 @@ async fn handle_proxy_endpoint(
                         let _ = stream.write_all(line.as_bytes()).await;
                         let _ = stream.flush().await;
                         break;
+                    }
+                }
+            }
+
+            if should_rehydrate && !stream_upstream_err && stream_write_err.is_none() {
+                let tail = rehydrator.flush(&redaction_map);
+                if !tail.is_empty() {
+                    if let Err(err) = stream.write_all(&tail).await {
+                        stream_write_err = Some(err.into());
+                    } else if let Err(err) = stream.flush().await {
+                        stream_write_err = Some(err.into());
                     }
                 }
             }
@@ -2094,34 +2113,501 @@ fn rehydrate_response_body(body: &[u8], map: &DlpRedactionMap) -> Vec<u8> {
     map.rehydrate(&text).into_bytes()
 }
 
-fn rehydrate_sse_chunk(bytes: &[u8], map: &DlpRedactionMap) -> Vec<u8> {
-    let text = String::from_utf8_lossy(bytes);
-    if !text.contains("<<MYCEL_SEC_") {
-        return bytes.to_vec();
+/// Return the byte length of the longest trailing substring of `s` that could still be
+/// an incomplete prefix of a `<<MYCEL_SEC_\d+>>` DLP placeholder.
+fn trailing_placeholder_prefix_len(s: &str) -> usize {
+    const PREFIX: &str = "<<MYCEL_SEC_";
+    if s.is_empty() {
+        return 0;
     }
-    let mut out = String::with_capacity(text.len());
-    for segment in text.split_inclusive('\n') {
-        let trimmed = segment.trim_end_matches(['\r', '\n']);
-        let line_ending = &segment[trimmed.len()..];
-        if let Some(rest) = trimmed.strip_prefix("data:") {
-            let leading_ws = rest.len() - rest.trim_start().len();
-            let ws = &rest[..leading_ws];
-            let payload_str = &rest[leading_ws..];
-            if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(payload_str) {
-                map.rehydrate_json(&mut json);
-                if let Ok(serialized) = serde_json::to_string(&json) {
-                    out.push_str("data:");
-                    out.push_str(ws);
-                    out.push_str(&serialized);
-                    out.push_str(line_ending);
-                    continue;
+    let window_start = s.len().saturating_sub(32).min(s.len());
+    // Walk forward to a valid UTF-8 char boundary.
+    let mut start = window_start;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail_window = &s[start..];
+    for (rel, ch) in tail_window.char_indices() {
+        if ch != '<' {
+            continue;
+        }
+        let cand = &tail_window[rel..];
+        if cand.len() <= PREFIX.len() {
+            if PREFIX.starts_with(cand) {
+                return cand.len();
+            }
+        } else if let Some(rest) = cand.strip_prefix(PREFIX) {
+            if !rest.is_empty() {
+                if rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return cand.len();
+                }
+                if let Some(digits) = rest.strip_suffix('>') {
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return cand.len();
+                    }
                 }
             }
         }
-        out.push_str(&map.rehydrate(trimmed));
-        out.push_str(line_ending);
     }
-    out.into_bytes()
+    0
+}
+
+#[derive(Debug, Clone)]
+enum RehydrateLaneKind {
+    OpenAiText,
+    OpenAiToolArgs {
+        tool_index: usize,
+    },
+    AnthropicText {
+        block_index: usize,
+    },
+    AnthropicToolArgs {
+        block_index: usize,
+    },
+    ResponsesText {
+        item_id: String,
+        output_index: u64,
+        content_index: u64,
+    },
+    ResponsesToolArgs {
+        item_id: String,
+        output_index: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RehydrateLaneState {
+    pending: String,
+    kind: RehydrateLaneKind,
+    model: String,
+}
+
+/// Stateful cross-chunk SSE DLP rehydrator.
+///
+/// Ordinary tokens stream through with zero added latency. Only a short trailing prefix
+/// that matches `<<MYCEL_SEC_...` is held across SSE token boundaries until completed or
+/// invalidated, ensuring BPE-split placeholders rehydrate cleanly across OpenAI Chat,
+/// OpenAI Responses, and Anthropic Messages SSE streams.
+struct SseDlpRehydrator {
+    protocol: ProxyProtocol,
+    line_buf: String,
+    lanes: std::collections::BTreeMap<String, RehydrateLaneState>,
+}
+
+impl SseDlpRehydrator {
+    fn new(protocol: ProxyProtocol) -> Self {
+        Self {
+            protocol,
+            line_buf: String::new(),
+            lanes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn process_chunk(&mut self, bytes: &[u8], map: &DlpRedactionMap) -> Vec<u8> {
+        let mut out = String::new();
+        self.line_buf.push_str(&String::from_utf8_lossy(bytes));
+        while let Some(pos) = self.line_buf.find('\n') {
+            let line = self.line_buf[..=pos].to_string();
+            self.line_buf.drain(..=pos);
+            self.process_line(&line, map, &mut out);
+        }
+        out.into_bytes()
+    }
+
+    fn flush(&mut self, map: &DlpRedactionMap) -> Vec<u8> {
+        let mut out = String::new();
+        if !self.line_buf.is_empty() {
+            let tail = std::mem::take(&mut self.line_buf);
+            self.process_line(&tail, map, &mut out);
+        }
+        self.flush_all_lanes(map, &mut out);
+        out.into_bytes()
+    }
+
+    fn apply_delta_lane(
+        &mut self,
+        lane_key: String,
+        kind: RehydrateLaneKind,
+        model: &str,
+        delta: &str,
+        map: &DlpRedactionMap,
+    ) -> String {
+        let mut combined = self
+            .lanes
+            .remove(&lane_key)
+            .map(|s| s.pending)
+            .unwrap_or_default();
+        combined.push_str(delta);
+        let rehydrated = map.rehydrate(&combined);
+        let hold_len = trailing_placeholder_prefix_len(&rehydrated);
+        let emit_len = rehydrated.len().saturating_sub(hold_len);
+        let emit = rehydrated[..emit_len].to_string();
+        if hold_len > 0 {
+            self.lanes.insert(
+                lane_key,
+                RehydrateLaneState {
+                    pending: rehydrated[emit_len..].to_string(),
+                    kind,
+                    model: model.to_string(),
+                },
+            );
+        }
+        emit
+    }
+
+    fn emit_flushed_lane(lane: RehydrateLaneState, map: &DlpRedactionMap, out: &mut String) {
+        if lane.pending.is_empty() {
+            return;
+        }
+        let text = map.rehydrate(&lane.pending);
+        if text.is_empty() {
+            return;
+        }
+        match lane.kind {
+            RehydrateLaneKind::OpenAiText => {
+                let chunk = serde_json::json!({
+                    "id": "chatcmpl-fylgia-dlp",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": if lane.model.is_empty() { "auto" } else { lane.model.as_str() },
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": text },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                out.push_str(&format!("data: {chunk}\n\n"));
+            }
+            RehydrateLaneKind::OpenAiToolArgs { tool_index } => {
+                let chunk = serde_json::json!({
+                    "id": "chatcmpl-fylgia-dlp",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": if lane.model.is_empty() { "auto" } else { lane.model.as_str() },
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": tool_index,
+                                "function": { "arguments": text }
+                            }]
+                        },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                out.push_str(&format!("data: {chunk}\n\n"));
+            }
+            RehydrateLaneKind::AnthropicText { block_index } => {
+                let ev = serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": { "type": "text_delta", "text": text }
+                });
+                out.push_str(&format!("event: content_block_delta\ndata: {ev}\n\n"));
+            }
+            RehydrateLaneKind::AnthropicToolArgs { block_index } => {
+                let ev = serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": { "type": "input_json_delta", "partial_json": text }
+                });
+                out.push_str(&format!("event: content_block_delta\ndata: {ev}\n\n"));
+            }
+            RehydrateLaneKind::ResponsesText {
+                item_id,
+                output_index,
+                content_index,
+            } => {
+                let ev = serde_json::json!({
+                    "type": "response.output_text.delta",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": content_index,
+                    "delta": text
+                });
+                out.push_str(&format!(
+                    "event: response.output_text.delta\ndata: {ev}\n\n"
+                ));
+            }
+            RehydrateLaneKind::ResponsesToolArgs {
+                item_id,
+                output_index,
+            } => {
+                let ev = serde_json::json!({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "delta": text
+                });
+                out.push_str(&format!(
+                    "event: response.function_call_arguments.delta\ndata: {ev}\n\n"
+                ));
+            }
+        }
+    }
+
+    fn flush_all_lanes(&mut self, map: &DlpRedactionMap, out: &mut String) {
+        let lanes = std::mem::take(&mut self.lanes);
+        for (_, lane) in lanes {
+            Self::emit_flushed_lane(lane, map, out);
+        }
+    }
+
+    fn process_line(&mut self, segment: &str, map: &DlpRedactionMap, out: &mut String) {
+        let trimmed = segment.trim_end_matches(['\r', '\n']);
+        let line_ending = &segment[trimmed.len()..];
+        let Some(rest) = trimmed.strip_prefix("data:") else {
+            out.push_str(segment);
+            return;
+        };
+        let leading_ws = rest.len() - rest.trim_start().len();
+        let ws = &rest[..leading_ws];
+        let payload_str = &rest[leading_ws..];
+        if payload_str.trim() == "[DONE]" {
+            self.flush_all_lanes(map, out);
+            out.push_str(segment);
+            return;
+        }
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(payload_str) else {
+            out.push_str(&map.rehydrate(trimmed));
+            out.push_str(line_ending);
+            return;
+        };
+
+        let mut handled_delta = false;
+        match self.protocol {
+            ProxyProtocol::OpenAiChat => {
+                let model = json
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let has_finish = json
+                    .pointer("/choices/0/finish_reason")
+                    .is_some_and(|v| !v.is_null());
+                if let Some(choice) = json
+                    .get_mut("choices")
+                    .and_then(|c| c.as_array_mut())
+                    .and_then(|arr| arr.get_mut(0))
+                {
+                    if let Some(delta) = choice.get_mut("delta") {
+                        if let Some(text) = delta
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        {
+                            handled_delta = true;
+                            let emit = self.apply_delta_lane(
+                                "oai:text".to_string(),
+                                RehydrateLaneKind::OpenAiText,
+                                &model,
+                                &text,
+                                map,
+                            );
+                            if let Some(obj) = delta.as_object_mut() {
+                                obj.insert("content".to_string(), serde_json::Value::String(emit));
+                            }
+                        }
+                        if let Some(tcs) =
+                            delta.get_mut("tool_calls").and_then(|v| v.as_array_mut())
+                        {
+                            for tc in tcs {
+                                let tool_index =
+                                    tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                if let Some(args) = tc
+                                    .get("function")
+                                    .and_then(|f| f.get("arguments"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                {
+                                    handled_delta = true;
+                                    let emit = self.apply_delta_lane(
+                                        format!("oai:tool:{tool_index}"),
+                                        RehydrateLaneKind::OpenAiToolArgs { tool_index },
+                                        &model,
+                                        &args,
+                                        map,
+                                    );
+                                    if let Some(fobj) =
+                                        tc.get_mut("function").and_then(|f| f.as_object_mut())
+                                    {
+                                        fobj.insert(
+                                            "arguments".to_string(),
+                                            serde_json::Value::String(emit),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_finish {
+                    self.flush_all_lanes(map, out);
+                }
+            }
+            ProxyProtocol::AnthropicMessages => {
+                let ev_type = json
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let block_index = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                match ev_type.as_str() {
+                    "content_block_delta" => {
+                        if let Some(delta) = json.get_mut("delta") {
+                            let dtype = delta
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if dtype == "text_delta" {
+                                if let Some(text) = delta
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                {
+                                    handled_delta = true;
+                                    let emit = self.apply_delta_lane(
+                                        format!("ant:{block_index}:text"),
+                                        RehydrateLaneKind::AnthropicText { block_index },
+                                        "",
+                                        &text,
+                                        map,
+                                    );
+                                    if let Some(obj) = delta.as_object_mut() {
+                                        obj.insert(
+                                            "text".to_string(),
+                                            serde_json::Value::String(emit),
+                                        );
+                                    }
+                                }
+                            } else if dtype == "input_json_delta" {
+                                if let Some(partial) = delta
+                                    .get("partial_json")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                {
+                                    handled_delta = true;
+                                    let emit = self.apply_delta_lane(
+                                        format!("ant:{block_index}:json"),
+                                        RehydrateLaneKind::AnthropicToolArgs { block_index },
+                                        "",
+                                        &partial,
+                                        map,
+                                    );
+                                    if let Some(obj) = delta.as_object_mut() {
+                                        obj.insert(
+                                            "partial_json".to_string(),
+                                            serde_json::Value::String(emit),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "content_block_stop" => {
+                        for key in [
+                            format!("ant:{block_index}:text"),
+                            format!("ant:{block_index}:json"),
+                        ] {
+                            if let Some(lane) = self.lanes.remove(&key) {
+                                Self::emit_flushed_lane(lane, map, out);
+                            }
+                        }
+                    }
+                    "message_delta" | "message_stop" => {
+                        self.flush_all_lanes(map, out);
+                    }
+                    _ => {}
+                }
+            }
+            ProxyProtocol::OpenAiResponses => {
+                let ev_type = json
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let item_id = json
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let output_index = json
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let content_index = json
+                    .get("content_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                match ev_type.as_str() {
+                    "response.output_text.delta" => {
+                        if let Some(text) = json
+                            .get("delta")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        {
+                            handled_delta = true;
+                            let emit = self.apply_delta_lane(
+                                format!("resp:{item_id}:text"),
+                                RehydrateLaneKind::ResponsesText {
+                                    item_id,
+                                    output_index,
+                                    content_index,
+                                },
+                                "",
+                                &text,
+                                map,
+                            );
+                            if let Some(obj) = json.as_object_mut() {
+                                obj.insert("delta".to_string(), serde_json::Value::String(emit));
+                            }
+                        }
+                    }
+                    "response.function_call_arguments.delta" => {
+                        if let Some(args) = json
+                            .get("delta")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        {
+                            handled_delta = true;
+                            let emit = self.apply_delta_lane(
+                                format!("resp:{item_id}:args"),
+                                RehydrateLaneKind::ResponsesToolArgs {
+                                    item_id,
+                                    output_index,
+                                },
+                                "",
+                                &args,
+                                map,
+                            );
+                            if let Some(obj) = json.as_object_mut() {
+                                obj.insert("delta".to_string(), serde_json::Value::String(emit));
+                            }
+                        }
+                    }
+                    t if t.ends_with(".done") || t == "response.completed" => {
+                        self.flush_all_lanes(map, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !handled_delta {
+            map.rehydrate_json(&mut json);
+        }
+
+        if let Ok(serialized) = serde_json::to_string(&json) {
+            out.push_str("data:");
+            out.push_str(ws);
+            out.push_str(&serialized);
+            out.push_str(line_ending);
+        } else {
+            out.push_str(&map.rehydrate(trimmed));
+            out.push_str(line_ending);
+        }
+    }
 }
 
 fn status_reason(status_code: u16) -> &'static str {
@@ -3439,5 +3925,73 @@ hard_ceiling_daily_usd = 1.5
         peer_handle.abort();
         cloud_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint1_global_token_namespacing_and_cross_chunk_sse_dlp_rehydration() {
+        // 1. Global token namespaces X-Fylgia-Client-Id so it cannot spoof a scoped client ID.
+        let cfg = ProxyConfig {
+            token: "global-secret".to_string(),
+            ..ProxyConfig::default()
+        };
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "authorization".to_string(),
+            "Bearer global-secret".to_string(),
+        );
+        hdrs.insert("x-fylgia-client-id".to_string(), "ci-bot".to_string());
+        let auth = authenticate_proxy_request(&hdrs, &cfg).expect("global auth should succeed");
+        assert!(auth.is_global_token);
+        assert_eq!(auth.client_id, "global:ci-bot");
+
+        // 2. Stateful cross-chunk SSE DLP rehydrator handles BPE-split <<MYCEL_SEC_1>> across chunks.
+        let mut map = DlpRedactionMap::new();
+        let placeholder = map.insert_secret("sk-real-super-secret-999");
+        assert_eq!(placeholder, "<<MYCEL_SEC_1>>");
+
+        // OpenAI Chat split across 4 token chunks + false-alarm `<<`
+        let mut rehyd = SseDlpRehydrator::new(ProxyProtocol::OpenAiChat);
+        let chunks = [
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"key=<<\"}}]}\n\n",
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"MYCEL_\"}}]}\n\n",
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SEC_1\"}}]}\n\n",
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\">> and a <<\"}}]}\n\n",
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" b\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let mut assembled = String::new();
+        for c in chunks {
+            let out = rehyd.process_chunk(c.as_bytes(), &map);
+            assembled.push_str(&String::from_utf8(out).unwrap());
+        }
+        assembled.push_str(&String::from_utf8(rehyd.flush(&map)).unwrap());
+        assert!(
+            assembled.contains("sk-real-super-secret-999"),
+            "split placeholder must be rehydrated: {assembled}"
+        );
+        assert!(
+            !assembled.contains("<<MYCEL_SEC_1>>"),
+            "raw placeholder must not leak: {assembled}"
+        );
+        assert!(
+            assembled.contains("<< b"),
+            "false-alarm partial prefix must flush verbatim: {assembled}"
+        );
+
+        // Anthropic Messages split across input_json_delta chunks
+        let mut rehyd_ant = SseDlpRehydrator::new(ProxyProtocol::AnthropicMessages);
+        let ant_chunks = [
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"k\\\":\\\"<<MYCEL_\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"SEC_1>>\\\"}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        ];
+        let mut ant_out = String::new();
+        for c in ant_chunks {
+            ant_out
+                .push_str(&String::from_utf8(rehyd_ant.process_chunk(c.as_bytes(), &map)).unwrap());
+        }
+        ant_out.push_str(&String::from_utf8(rehyd_ant.flush(&map)).unwrap());
+        assert!(ant_out.contains("sk-real-super-secret-999"), "{ant_out}");
+        assert!(!ant_out.contains("<<MYCEL_SEC_1>>"), "{ant_out}");
     }
 }

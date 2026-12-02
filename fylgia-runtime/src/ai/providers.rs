@@ -633,6 +633,7 @@ pub struct ProviderRegistry {
     configured_cloud_provider: String,
     configured_cloud_model: String,
     legacy_openrouter_key: String,
+    allowed_providers: Option<Vec<String>>,
 }
 
 impl ProviderRegistry {
@@ -647,16 +648,37 @@ impl ProviderRegistry {
         env: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let mut providers = HashMap::new();
+        let allowed_providers: Option<Vec<String>> =
+            config.policy.allowed_providers.as_ref().map(|list| {
+                list.iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+        let is_allowed = |id: &str| -> bool {
+            match &allowed_providers {
+                None => true,
+                Some(list) => list.iter().any(|a| a.eq_ignore_ascii_case(id)),
+            }
+        };
 
         for spec in BUILTIN_PROVIDERS {
             let custom = config.providers.get(spec.id);
-            let resolved = resolve_builtin(spec, custom, config, &env);
+            let mut resolved = resolve_builtin(spec, custom, config, &env);
+            if !is_allowed(spec.id) {
+                resolved.configured = false;
+                resolved.auth = AuthMethod::None;
+            }
             providers.insert(spec.id.to_string(), resolved);
         }
 
         for (id, custom) in &config.providers {
             if !providers.contains_key(id) {
-                let resolved = resolve_custom(id, custom, &env);
+                let mut resolved = resolve_custom(id, custom, &env);
+                if !is_allowed(id) {
+                    resolved.configured = false;
+                    resolved.auth = AuthMethod::None;
+                }
                 providers.insert(id.clone(), resolved);
             }
         }
@@ -666,6 +688,16 @@ impl ProviderRegistry {
             configured_cloud_provider: config.cloud_provider.trim().to_string(),
             configured_cloud_model: config.cloud_model.trim().to_string(),
             legacy_openrouter_key: config.openrouter_api_key.trim().to_string(),
+            allowed_providers,
+        }
+    }
+
+    /// Returns `true` when `provider_id` is permitted by `policy.allowed_providers`.
+    pub fn is_provider_allowed(&self, provider_id: &str) -> bool {
+        let id = provider_id.trim();
+        match &self.allowed_providers {
+            None => true,
+            Some(list) => list.iter().any(|a| a.eq_ignore_ascii_case(id)),
         }
     }
 

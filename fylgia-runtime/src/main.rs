@@ -46,6 +46,64 @@ fn print_banner() {
     // Minimal - the OS speaks for itself
 }
 
+/// Load key=value entries from `$FYLGIA_ENV_FILE` (or `~/.config/fylgia/env`, falling back
+/// to `~/.config/mycel/env`) into the process environment for any keys not already set.
+/// Runs synchronously during single-threaded startup before spawning async tasks.
+fn load_daemon_env_file_if_present() {
+    let env_path = std::env::var("FYLGIA_ENV_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            dirs::home_dir().and_then(|home| {
+                let primary = home.join(".config/fylgia/env");
+                if primary.exists() {
+                    Some(primary)
+                } else {
+                    let legacy = home.join(".config/mycel/env");
+                    legacy.exists().then_some(legacy)
+                }
+            })
+        });
+
+    let Some(path) = env_path else {
+        return;
+    };
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        if std::env::var_os(key).is_some() {
+            continue;
+        }
+        let val = v.trim();
+        let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        if !unquoted.is_empty() {
+            // Safe at process startup before spawning background worker tasks.
+            std::env::set_var(key, unquoted);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let parsed = cli::Cli::parse();
@@ -102,6 +160,13 @@ async fn main() -> Result<()> {
         args.config.clone()
     };
 
+    // Load user env file (`$FYLGIA_ENV_FILE` or `~/.config/fylgia/env`) for unset keys so
+    // `launchd`, `runit`, Windows Task Scheduler, and direct `fylgia serve` invocations pick
+    // up provider keys and `FYLGIA_PROXY_API_KEY` consistently with `systemd`.
+    if !args.dev {
+        load_daemon_env_file_if_present();
+    }
+
     let config = MycelConfig::load(&resolved_config_path, args.dev)?;
 
     // Log config status
@@ -132,8 +197,17 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| ".".to_string());
 
     let mcp_config = if config.mcp.servers.is_empty() && config.mcp.enabled {
-        // Use default void-tools configuration
-        mcp::default_void_tools_config(&runtime_path)
+        // Only register legacy Python `void-tools` when the script actually exists on disk,
+        // avoiding spurious spawn errors for standalone `fylgia` sidecar installs.
+        let void_script = std::path::PathBuf::from(&runtime_path)
+            .join("mcp-servers")
+            .join("void-tools")
+            .join("void_tools.py");
+        if void_script.exists() {
+            mcp::default_void_tools_config(&runtime_path)
+        } else {
+            config.mcp.clone()
+        }
     } else {
         config.mcp.clone()
     };

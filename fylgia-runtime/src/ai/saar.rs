@@ -14,8 +14,9 @@
 //!   5. Local Sovereign Bandit Score Tracker (`LocalBanditTracker`) — strictly in-memory
 //!      EWMA score per `(CodingPhase, model_id)` updated from observed outcomes, zero cloud telemetry.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,20 @@ impl CodingPhase {
             CodingPhase::Document => "document",
             CodingPhase::SmallEdit => "small_edit",
             CodingPhase::General => "general",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plan" => Some(CodingPhase::Plan),
+            "debug" => Some(CodingPhase::Debug),
+            "implement" => Some(CodingPhase::Implement),
+            "test" => Some(CodingPhase::Test),
+            "refactor" => Some(CodingPhase::Refactor),
+            "document" => Some(CodingPhase::Document),
+            "small_edit" => Some(CodingPhase::SmallEdit),
+            "general" => Some(CodingPhase::General),
+            _ => None,
         }
     }
 }
@@ -348,7 +363,6 @@ impl LocalBanditTracker {
 
     /// Pick the highest-scoring candidate model for `phase` if at least one candidate
     /// has at least `min_samples` observations.
-    #[allow(dead_code)]
     pub fn best_model<'a>(
         &self,
         phase: CodingPhase,
@@ -367,6 +381,53 @@ impl LocalBanditTracker {
             }
         }
         best.map(|(m, _)| m)
+    }
+
+    fn to_persisted(&self) -> PersistedBanditStore {
+        let mut arms = BTreeMap::new();
+        for ((phase, model), stats) in &self.arms {
+            arms.insert(format!("{}:{}", phase.as_str(), model), *stats);
+        }
+        PersistedBanditStore {
+            alpha: self.alpha,
+            arms,
+        }
+    }
+
+    fn from_persisted(store: PersistedBanditStore) -> Self {
+        let mut tracker = Self::new(store.alpha);
+        for (key, stats) in store.arms {
+            if let Some((phase_str, model)) = key.split_once(':') {
+                if let Some(phase) = CodingPhase::from_str_name(phase_str) {
+                    let m = model.trim();
+                    if !m.is_empty() && stats.samples > 0 {
+                        tracker.arms.insert((phase, m.to_string()), stats);
+                    }
+                }
+            }
+        }
+        tracker
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedBanditStore {
+    alpha: f64,
+    arms: BTreeMap<String, BanditArmStats>,
+}
+
+fn write_bandit_atomic_0600(path: &Path, payload: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, payload).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -394,6 +455,7 @@ struct SaarInner {
 #[derive(Debug, Clone)]
 pub struct SaarRouter {
     inner: Arc<Mutex<SaarInner>>,
+    bandit_path: Option<PathBuf>,
 }
 
 impl Default for SaarRouter {
@@ -412,6 +474,27 @@ impl SaarRouter {
                 sessions: SaarSessionStore::new(max_sessions, idle_reset),
                 bandit: LocalBanditTracker::default(),
             })),
+            bandit_path: None,
+        }
+    }
+
+    /// Load (or initialize) a `SaarRouter` with a persistent local-only bandit file (`0600`).
+    pub fn load(bandit_path: PathBuf) -> Self {
+        let bandit = match std::fs::read_to_string(&bandit_path) {
+            Ok(content) => serde_json::from_str::<PersistedBanditStore>(&content)
+                .map(LocalBanditTracker::from_persisted)
+                .unwrap_or_default(),
+            Err(_) => LocalBanditTracker::default(),
+        };
+        Self {
+            inner: Arc::new(Mutex::new(SaarInner {
+                sessions: SaarSessionStore::new(
+                    DEFAULT_MAX_SESSIONS,
+                    Duration::from_secs(DEFAULT_IDLE_RESET_SECS),
+                ),
+                bandit,
+            })),
+            bandit_path: Some(bandit_path),
         }
     }
 
@@ -677,6 +760,43 @@ impl SaarRouter {
             candidate_downshifted = false;
         }
 
+        // Layer 5: Local Sovereign Bandit refinement when unlocked, unpinned, and pacing is Normal.
+        if !dlp_restricted
+            && cloud_available
+            && pacing == BudgetPacingState::Normal
+            && matches!(candidate_tier, ModelTier::Cheap | ModelTier::Frontier)
+        {
+            let cheap_model = candidate_model_for_tier(ModelTier::Cheap).unwrap_or_default();
+            let frontier_model = candidate_model_for_tier(ModelTier::Frontier).unwrap_or_default();
+            if !cheap_model.is_empty()
+                && !frontier_model.is_empty()
+                && cheap_model != frontier_model
+            {
+                let cands = vec![cheap_model.clone(), frontier_model.clone()];
+                let current_model = if candidate_tier == ModelTier::Cheap {
+                    &cheap_model
+                } else {
+                    &frontier_model
+                };
+                if let Some(best) = guard.bandit.best_model(signals.phase, &cands, 3) {
+                    if best != current_model {
+                        let best_score = guard.bandit.score(signals.phase, best).unwrap_or(0.0);
+                        let cur_stats = guard.bandit.stats(signals.phase, current_model);
+                        if cur_stats
+                            .is_some_and(|s| s.samples >= 3 && best_score >= s.ewma_score + 0.05)
+                        {
+                            candidate_tier = if best == cheap_model {
+                                ModelTier::Cheap
+                            } else {
+                                ModelTier::Frontier
+                            };
+                            candidate_downshifted = candidate_tier == ModelTier::Cheap;
+                        }
+                    }
+                }
+            }
+        }
+
         // Layer 3: Prefix-Cache-Aware Switch Pricing.
         if let Some(ref s) = prev {
             if !dlp_restricted && s.warm_cache_tokens >= MIN_WARM_CACHE_TOKENS_FOR_SWITCH_CHECK {
@@ -812,6 +932,15 @@ impl SaarRouter {
             if let Some(rid) = response_id.map(str::trim).filter(|s| !s.is_empty()) {
                 guard.sessions.record_response_id(rid.to_string(), key);
             }
+        }
+
+        let persisted_payload = self
+            .bandit_path
+            .as_ref()
+            .and_then(|_| serde_json::to_string_pretty(&guard.bandit.to_persisted()).ok());
+        drop(guard);
+        if let (Some(path), Some(payload)) = (&self.bandit_path, persisted_payload) {
+            write_bandit_atomic_0600(path, &payload);
         }
     }
 }
@@ -2373,5 +2502,94 @@ mod tests {
             Some("qwen3:8b")
         );
         assert_eq!(tracker.best_model(CodingPhase::Plan, &candidates, 1), None);
+    }
+
+    #[test]
+    fn test_sprint1_saar_bandit_persistence_and_live_routing_preference() {
+        let dir = std::env::temp_dir().join(format!("fylgia-s1-saar-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bandit_path = dir.join("saar_bandit.json");
+
+        let router1 = SaarRouter::load(bandit_path.clone());
+        let dummy_dec = SaarDecision {
+            session_key: "s1".to_string(),
+            phase: CodingPhase::Implement,
+            lock_reason: ContinuityLockReason::None,
+            escalated: false,
+            tier: ModelTier::Cheap,
+            downshifted: false,
+            sensitive_blocked: false,
+            pinned_provider_model: None,
+            signals: RequestSignals::default(),
+        };
+        // Record 4 clean successes for frontier-m and 4 errors for cheap-m on Implement phase.
+        for _ in 0..4 {
+            router1.record_outcome(
+                "cli",
+                &dummy_dec,
+                ModelTier::Frontier,
+                "openai",
+                "frontier-m",
+                100,
+                None,
+                false,
+                0.02,
+            );
+            router1.record_outcome(
+                "cli",
+                &dummy_dec,
+                ModelTier::Cheap,
+                "openai",
+                "cheap-m",
+                100,
+                None,
+                true,
+                0.0,
+            );
+        }
+        assert!(bandit_path.exists());
+
+        // Reload in a brand new SaarRouter -> bandit stats survive restart and steer Implement -> Frontier!
+        let router2 = SaarRouter::load(bandit_path.clone());
+        let st_f = router2
+            .bandit_stats(CodingPhase::Implement, "frontier-m")
+            .expect("frontier stats persisted");
+        assert_eq!(st_f.samples, 4);
+        let auto = AutoRouter::new(crate::config::MycelConfig::default().router, false, true);
+        let payload = serde_json::json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "implement a small helper function"}]
+        });
+        let decision = router2.decide(
+            &auto,
+            "fresh-client",
+            ProxyProtocol::OpenAiChat,
+            &payload,
+            Some("fresh-session"),
+            "implement a small helper function",
+            "",
+            None,
+            false,
+            BudgetPacingState::Normal,
+            false,
+            100,
+            200,
+            false,
+            true,
+            DlpAction::Redact,
+            |t| match t {
+                ModelTier::Cheap => Some("cheap-m".to_string()),
+                ModelTier::Frontier => Some("frontier-m".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(decision.phase, CodingPhase::Implement);
+        assert_eq!(
+            decision.tier,
+            ModelTier::Frontier,
+            "persisted bandit should steer Implement away from failing cheap-m to frontier-m"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

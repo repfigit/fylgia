@@ -479,10 +479,9 @@ impl DlpScanner {
                 }
             }
             Value::Object(obj) => {
-                let is_binary_block = obj
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| matches!(t, "image" | "image_url" | "input_image"));
+                let is_binary_block = obj.get("type").and_then(|v| v.as_str()).is_some_and(|t| {
+                    matches!(t, "image" | "image_url" | "input_image" | "document")
+                });
                 for (k, v) in obj.iter_mut() {
                     let skip_child = is_binary_block && (k == "data" || k == "source");
                     self.walk_json(v, hits, map, skip_binary_field || skip_child);

@@ -179,6 +179,8 @@ pub enum Command {
     Policy(PolicyArgs),
     /// Export local Fylgia config/memory/spend/audit state into an encrypted archive
     Export(ExportArgs),
+    /// Restore an encrypted sovereign archive produced by `fylgia export`
+    Import(ImportArgs),
     /// Securely wipe and delete local keys, tokens, memory, spend, and peer state
     Nuke(NukeArgs),
 }
@@ -192,9 +194,35 @@ pub struct ExportArgs {
     #[arg(long, value_name = "VAR")]
     pub passphrase_env: Option<String>,
 
-    /// Optional data directory override to export [default: local Fylgia/Mycel data dir]
+    /// Optional data directory override to export [default: local Fylgia/Mycel data dirs]
     #[arg(long, value_name = "PATH")]
     pub data_dir: Option<PathBuf>,
+
+    /// Optional config directory override to export [default: ~/.config/fylgia]
+    #[arg(long, value_name = "PATH")]
+    pub config_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct ImportArgs {
+    /// Source path of the encrypted sovereign archive
+    pub archive_path: PathBuf,
+
+    /// Environment variable containing the archive decryption passphrase
+    #[arg(long, value_name = "VAR")]
+    pub passphrase_env: Option<String>,
+
+    /// Destination data directory [default: ~/.local/share/fylgia]
+    #[arg(long, value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Destination config directory for `config/*` archive entries [default: ~/.config/fylgia]
+    #[arg(long, value_name = "PATH")]
+    pub config_dir: Option<PathBuf>,
+
+    /// Overwrite existing files at the destination
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -813,6 +841,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         Command::Service(args) => return cmd_service(args),
         Command::Policy(args) => return cmd_policy(args),
         Command::Export(args) => return cmd_export(args),
+        Command::Import(args) => return cmd_import(args),
         Command::Nuke(args) => return cmd_nuke(args),
         _ => {}
     }
@@ -828,6 +857,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         | Command::Service(_)
         | Command::Policy(_)
         | Command::Export(_)
+        | Command::Import(_)
         | Command::Nuke(_) => {
             unreachable!()
         }
@@ -969,11 +999,37 @@ where
     Ok(first)
 }
 
+fn all_default_sovereign_data_dirs() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    let dev_dir = PathBuf::from("./mycel-data");
+    if dev_dir.exists() {
+        dirs_out.push(dev_dir);
+    }
+    if let Some(base) = dirs::data_dir() {
+        let primary = base.join("fylgia");
+        let legacy = base.join("mycel");
+        if primary.exists() {
+            dirs_out.push(primary);
+        }
+        if legacy.exists() {
+            dirs_out.push(legacy);
+        }
+    }
+    if dirs_out.is_empty() {
+        dirs_out.push(default_sovereign_data_dir());
+    }
+    dirs_out
+}
+
 fn cmd_export(args: &ExportArgs) -> Result<()> {
-    let data_dir = args
-        .data_dir
-        .clone()
-        .unwrap_or_else(default_sovereign_data_dir);
+    let data_dirs: Vec<PathBuf> = match &args.data_dir {
+        Some(d) => vec![d.clone()],
+        None => all_default_sovereign_data_dirs(),
+    };
+    let config_dir = args.config_dir.clone().or_else(|| {
+        let d = default_sovereign_config_dir();
+        d.exists().then_some(d)
+    });
     let is_tty = std::io::stdin().is_terminal();
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -987,8 +1043,10 @@ fn cmd_export(args: &ExportArgs) -> Result<()> {
         &mut stdout,
     )?;
 
-    let report = crate::sync::sovereignty::export_sovereign_archive(
-        &data_dir,
+    let data_dir_refs: Vec<&Path> = data_dirs.iter().map(PathBuf::as_path).collect();
+    let report = crate::sync::sovereignty::export_sovereign_archive_with_config(
+        &data_dir_refs,
+        config_dir.as_deref(),
         &args.output_path,
         &passphrase,
     )?;
@@ -999,6 +1057,52 @@ fn cmd_export(args: &ExportArgs) -> Result<()> {
     println!("Files exported: {}", report.files_exported);
     println!("Plaintext bytes: {}", report.total_plaintext_bytes);
     println!("Archive bytes: {} (0600)", report.archive_bytes);
+    Ok(())
+}
+
+fn cmd_import(args: &ImportArgs) -> Result<()> {
+    let data_dir = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(default_sovereign_data_dir);
+    let config_dir = args
+        .config_dir
+        .clone()
+        .unwrap_or_else(default_sovereign_config_dir);
+    let is_tty = std::io::stdin().is_terminal();
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = std::io::stdout();
+
+    let passphrase = resolve_export_passphrase(
+        args.passphrase_env.as_deref(),
+        is_tty,
+        &|k| std::env::var(k).ok(),
+        &mut reader,
+        &mut stdout,
+    )?;
+
+    let report = crate::sync::sovereignty::import_sovereign_archive(
+        &args.archive_path,
+        &data_dir,
+        Some(&config_dir),
+        &passphrase,
+        args.force,
+    )?;
+    println!(
+        "Imported sovereign archive: {}",
+        report.archive_path.display()
+    );
+    println!(
+        "Files restored: {} ({} bytes)",
+        report.files_restored, report.total_bytes_restored
+    );
+    if report.files_skipped > 0 {
+        println!(
+            "Files skipped (already exist; pass --force to overwrite): {}",
+            report.files_skipped
+        );
+    }
     Ok(())
 }
 
@@ -1019,6 +1123,36 @@ fn execute_nuke(args: &NukeArgs) -> Result<crate::sync::sovereignty::NukeReport>
         let mem_store = MemoryService::default_store_path();
         if Some(&mem_store) != paths.memory_journal.as_ref() {
             paths.extra_files.push(mem_store);
+        }
+        // Cover both canonical `~/.local/share/fylgia` and legacy `~/.local/share/mycel`
+        // so split-directory upgrades never leave residual ledgers or keys behind.
+        for other_dir in all_default_sovereign_data_dirs() {
+            if other_dir != data_dir {
+                for fname in [
+                    "device_key",
+                    "memory.jsonl",
+                    "cloud_spend.json",
+                    "spend.json",
+                    "audit.jsonl",
+                    "saar_bandit.json",
+                    "trusted_peers.json",
+                    "revoked_peers.json",
+                    "sync_log.jsonl",
+                ] {
+                    paths.extra_files.push(other_dir.join(fname));
+                }
+            }
+        }
+    }
+    if args.config_dir.is_none() {
+        if let Some(home) = dirs::home_dir() {
+            for other_cfg in [home.join(".config/fylgia"), home.join(".config/mycel")] {
+                if other_cfg != config_dir {
+                    for fname in ["proxy.token", "env", "config.toml"] {
+                        paths.extra_files.push(other_cfg.join(fname));
+                    }
+                }
+            }
         }
     }
     crate::sync::sovereignty::nuke_local_state(&paths, args.dry_run)
@@ -2697,6 +2831,15 @@ where
         HashMap::new()
     };
     let mut env_file_written = false;
+    if !args.dry_run
+        && !proxy_token.is_empty()
+        && env_file_map.get("FYLGIA_PROXY_API_KEY").map(String::as_str)
+            != Some(proxy_token.as_str())
+    {
+        save_env_key_0600(&paths.env_file_path, "FYLGIA_PROXY_API_KEY", &proxy_token)?;
+        env_file_map.insert("FYLGIA_PROXY_API_KEY".to_string(), proxy_token.clone());
+        env_file_written = true;
+    }
     let mut imported_pi_providers: Vec<(String, String)> = Vec::new();
 
     if let Some(auth_path) = pi_auth_path {
@@ -6238,9 +6381,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!report2.env_file_written);
         assert!(report2.imported_pi_providers.is_empty());
-        assert!(!paths2.env_file_path.exists());
+        let env2_contents = std::fs::read_to_string(&paths2.env_file_path).unwrap();
+        assert!(
+            env2_contents.contains("FYLGIA_PROXY_API_KEY="),
+            "fylgia up should persist FYLGIA_PROXY_API_KEY for wired harnesses"
+        );
+        assert!(
+            !env2_contents.contains("OPENROUTER_API_KEY="),
+            "declined Pi provider keys must not be imported into env"
+        );
 
         // 3. `--yes` imports automatically without prompting
         let paths3 = UpPaths {
@@ -6323,6 +6473,7 @@ mod tests {
                 output_path: PathBuf::from("/tmp/sovereign.enc"),
                 passphrase_env: None,
                 data_dir: None,
+                config_dir: None,
             }))
         );
 
@@ -6339,6 +6490,26 @@ mod tests {
                 output_path: PathBuf::from("/tmp/sovereign.enc"),
                 passphrase_env: Some("MY_BACKUP_PASS".to_string()),
                 data_dir: None,
+                config_dir: None,
+            }))
+        );
+
+        let import_cmd = parse(&[
+            "fylgia",
+            "import",
+            "/tmp/sovereign.enc",
+            "--passphrase-env",
+            "MY_BACKUP_PASS",
+            "--force",
+        ]);
+        assert_eq!(
+            import_cmd.command,
+            Some(Command::Import(ImportArgs {
+                archive_path: PathBuf::from("/tmp/sovereign.enc"),
+                passphrase_env: Some("MY_BACKUP_PASS".to_string()),
+                data_dir: None,
+                config_dir: None,
+                force: true,
             }))
         );
 

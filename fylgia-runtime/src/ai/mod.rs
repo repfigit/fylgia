@@ -300,6 +300,7 @@ impl AiRouter {
         }
 
         let spend_tracker = SpendTracker::load(Self::spend_path(config)).await;
+        Self::configure_spend_tracker(&spend_tracker, config);
         let provider_registry = Arc::new(providers::ProviderRegistry::from_config(config));
         let active_cloud = Arc::new(RwLock::new(provider_registry.auto_select()));
         let live_cloud_override = Arc::new(RwLock::new(None));
@@ -316,7 +317,7 @@ impl AiRouter {
             provider_registry,
             active_cloud,
             live_cloud_override,
-            saar_router: saar::SaarRouter::default(),
+            saar_router: saar::SaarRouter::load(Self::saar_bandit_path(config)),
         };
 
         // Preload the model in the background so the first user request
@@ -329,6 +330,11 @@ impl AiRouter {
     /// Path to the persistent spend record, alongside other runtime state.
     fn spend_path(config: &MycelConfig) -> std::path::PathBuf {
         std::path::PathBuf::from(&config.context_path).join("cloud_spend.json")
+    }
+
+    /// Path to the persistent local-only SAAR bandit tracker (`0600`).
+    fn saar_bandit_path(config: &MycelConfig) -> std::path::PathBuf {
+        std::path::PathBuf::from(&config.context_path).join("saar_bandit.json")
     }
 
     /// Spawn a background task that preloads the local model into memory and
@@ -383,19 +389,22 @@ impl AiRouter {
         let active_cloud = Arc::new(RwLock::new(provider_registry.auto_select()));
         let live_cloud_override = Arc::new(RwLock::new(None));
 
+        let spend_tracker = SpendTracker::load(Self::spend_path(config)).await;
+        Self::configure_spend_tracker(&spend_tracker, config);
+
         Ok(Self {
             config: config.clone(),
             http_client,
             active_local: None,
             local_gpu_queue: LocalGpuQueue::new(config.router.local_max_concurrent),
-            spend_tracker: SpendTracker::load(Self::spend_path(config)).await,
+            spend_tracker,
             spend_approvals: crate::policy::SpendApprovalStore::new(),
             event_bus: None,
             last_pacing: Arc::new(std::sync::Mutex::new(None)),
             provider_registry,
             active_cloud,
             live_cloud_override,
-            saar_router: saar::SaarRouter::default(),
+            saar_router: saar::SaarRouter::load(Self::saar_bandit_path(config)),
         })
     }
 
@@ -464,6 +473,43 @@ impl AiRouter {
         Ok((pending, applied))
     }
 
+    fn configure_spend_tracker(tracker: &SpendTracker, config: &MycelConfig) {
+        if config.policy.monthly_budget_usd > 0.0 {
+            tracker.set_monthly_budget_usd(config.policy.monthly_budget_usd);
+        }
+        for client in &config.proxy.clients {
+            if let Some(daily) = client.hard_ceiling_daily_usd {
+                if daily.is_finite() && daily > 0.0 {
+                    tracker.set_client_ceiling(&client.name, daily, 0.0);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `model` (either `provider/model` or bare `model`) is denied by
+    /// `[policy] denied_models`.
+    fn is_model_denied(&self, model: &str) -> bool {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || self.config.policy.denied_models.is_empty() {
+            return false;
+        }
+        let bare = trimmed
+            .split_once('/')
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or(trimmed);
+        self.config.policy.denied_models.iter().any(|denied| {
+            let d = denied.trim();
+            if d.is_empty() {
+                return false;
+            }
+            let d_bare = d.split_once('/').map(|(_, rest)| rest.trim()).unwrap_or(d);
+            trimmed.eq_ignore_ascii_case(d)
+                || bare.eq_ignore_ascii_case(d)
+                || trimmed.eq_ignore_ascii_case(d_bare)
+                || bare.eq_ignore_ascii_case(d_bare)
+        })
+    }
+
     fn spend_limits(
         &self,
         scope: &str,
@@ -471,17 +517,30 @@ impl AiRouter {
         client_hard_ceiling: Option<f64>,
     ) -> spend::SpendLimits {
         let global_cap = self.config.router.cloud_budget_daily_usd;
-        let hard_ceiling_daily_usd = match (client_hard_ceiling, global_cap > 0.0) {
-            (Some(c), true) => c.min(global_cap),
-            (Some(c), false) => c,
-            (None, true) => global_cap,
-            (None, false) => 0.0,
+        let hard_ceiling_daily_usd = if global_cap.is_finite() && global_cap > 0.0 {
+            global_cap
+        } else {
+            0.0
+        };
+        let client_hard_ceiling_daily_usd =
+            client_hard_ceiling.filter(|c| c.is_finite() && *c > 0.0);
+        let policy_single = self.config.policy.max_single_call_usd;
+        let router_single = self.config.router.single_call_confirm_usd;
+        let single_call_confirm_usd = match (
+            policy_single.is_finite() && policy_single > 0.0,
+            router_single.is_finite() && router_single > 0.0,
+        ) {
+            (true, true) => policy_single.min(router_single),
+            (true, false) => policy_single,
+            (false, true) => router_single,
+            (false, false) => 0.0,
         };
         spend::SpendLimits {
             soft_target_daily_usd: self.config.router.soft_target_daily_usd,
             conserve_threshold_pct: self.config.router.conserve_threshold_pct,
-            single_call_confirm_usd: self.config.router.single_call_confirm_usd,
+            single_call_confirm_usd,
             hard_ceiling_daily_usd,
+            client_hard_ceiling_daily_usd,
             runaway_velocity_usd_5m: self.config.router.runaway_velocity_usd_5m,
             runaway_max_repeat_failures: self.config.router.runaway_max_repeat_failures,
             unattended,
@@ -2041,17 +2100,7 @@ Reply (1-2 sentences max):"#,
                 );
             }
             ProxyExecutionOutcome::Stream { .. } => {
-                self.saar_router.record_outcome(
-                    client_name,
-                    decision,
-                    tier,
-                    provider,
-                    model,
-                    est_input_tokens,
-                    None,
-                    false,
-                    0.0,
-                );
+                // Recorded truthfully on stream completion/error by `SaarStreamRecorder`.
             }
             ProxyExecutionOutcome::ServiceError { .. } => {
                 self.saar_router.record_outcome(
@@ -2138,6 +2187,25 @@ Reply (1-2 sentences max):"#,
         };
         let has_explicit_pin = requested_tier.is_some() || explicit_spec.is_some();
 
+        // 0. Org policy floor enforcement at request time (zero-bypass).
+        if let Some(spec) = explicit_spec {
+            if self.is_model_denied(spec) {
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 403,
+                    message: format!("Policy denied model '{spec}'"),
+                };
+            }
+            if let Some((prov, _)) = spec.split_once('/') {
+                let prov = prov.trim();
+                if !prov.is_empty() && !self.provider_registry.is_provider_allowed(prov) {
+                    return ProxyExecutionOutcome::ServiceError {
+                        status_code: 403,
+                        message: format!("Policy denied provider '{prov}'"),
+                    };
+                }
+            }
+        }
+
         let has_cloud = self.has_cloud_api().await;
         let active_prov = self.active_cloud_selection().await.map(|(p, _)| p);
         let live_override = self.live_cloud_override.read().await.clone();
@@ -2196,6 +2264,33 @@ Reply (1-2 sentences max):"#,
         };
 
         // 1. Privacy FIRST: refuse if sensitive and local is unavailable (or Block) — ZERO outbound HTTP!
+        // Enforce `DlpAction::LocalOnly` across the full JSON payload (`direct_dlp_hits`),
+        // not only fields extracted by `extract_routing_text`. Trusted `PeerLocal` is
+        // permitted only when `allow_peer_local_for_sensitive = true`.
+        if dlp_cfg.enabled && dlp_cfg.action == DlpAction::LocalOnly && direct_dlp_hits > 0 {
+            let peer_allowed =
+                self.has_peer_local() && self.config.router.allow_peer_local_for_sensitive;
+            if self.is_local_available() {
+                if selected_tier != ModelTier::Local
+                    && !(peer_allowed && selected_tier == ModelTier::PeerLocal)
+                {
+                    selected_tier = ModelTier::Local;
+                    downshifted = true;
+                    locked_provider_model = None;
+                }
+            } else if peer_allowed {
+                if selected_tier != ModelTier::PeerLocal {
+                    selected_tier = ModelTier::PeerLocal;
+                    downshifted = true;
+                    locked_provider_model = None;
+                }
+            } else {
+                return ProxyExecutionOutcome::ServiceError {
+                    status_code: 403,
+                    message: "Privacy policy refused: sensitive payload cannot be sent to cloud and local LLM is unavailable".to_string(),
+                };
+            }
+        }
         if saar_decision.sensitive_blocked {
             return ProxyExecutionOutcome::ServiceError {
                 status_code: 403,
@@ -2252,6 +2347,16 @@ Reply (1-2 sentences max):"#,
             let client_name = req.client_name.clone();
             let protocol = req.protocol;
             let local_model = self.config.local_model.clone();
+            let stream_saar = SaarStreamRecorder::new(
+                self.saar_router.clone(),
+                client_name.clone(),
+                protocol,
+                saar_decision.clone(),
+                ModelTier::Local,
+                "local".to_string(),
+                local_model.clone(),
+                est_prompt as usize,
+            );
             let outcome = self
                 .execute_local_proxy_request(
                     req,
@@ -2260,6 +2365,7 @@ Reply (1-2 sentences max):"#,
                     est_prompt,
                     &limits,
                     saar_tags,
+                    stream_saar,
                 )
                 .await;
             self.record_saar_proxy_outcome(
@@ -2280,6 +2386,16 @@ Reply (1-2 sentences max):"#,
             let client_name = req.client_name.clone();
             let protocol = req.protocol;
             let peer_model = self.config.router.effective_peer_local_model().to_string();
+            let stream_saar = SaarStreamRecorder::new(
+                self.saar_router.clone(),
+                client_name.clone(),
+                protocol,
+                saar_decision.clone(),
+                ModelTier::PeerLocal,
+                "peer_local".to_string(),
+                peer_model.clone(),
+                est_prompt as usize,
+            );
             let outcome = self
                 .execute_peer_local_proxy_request(
                     req,
@@ -2288,6 +2404,7 @@ Reply (1-2 sentences max):"#,
                     est_prompt,
                     &limits,
                     saar_tags,
+                    stream_saar,
                 )
                 .await;
             self.record_saar_proxy_outcome(
@@ -2333,11 +2450,11 @@ Reply (1-2 sentences max):"#,
         };
 
         let allow_failover = explicit_spec.is_none();
-        let mut candidates = vec![(provider_id, model)];
+        let mut raw_candidates = vec![(provider_id, model)];
         if allow_failover {
             for fb_prov in self
                 .provider_registry
-                .fallback_cloud_providers(&candidates[0].0, 2)
+                .fallback_cloud_providers(&raw_candidates[0].0, 2)
             {
                 let fb_model = match selected_tier {
                     ModelTier::Cheap => self.provider_registry.cheap_model(&fb_prov),
@@ -2345,9 +2462,22 @@ Reply (1-2 sentences max):"#,
                     ModelTier::Local | ModelTier::PeerLocal => None,
                 };
                 if let Some(m) = fb_model {
-                    candidates.push((fb_prov, m));
+                    raw_candidates.push((fb_prov, m));
                 }
             }
+        }
+        let candidates: Vec<(String, String)> = raw_candidates
+            .into_iter()
+            .filter(|(p, m)| {
+                self.provider_registry.is_provider_allowed(p) && !self.is_model_denied(m)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return ProxyExecutionOutcome::ServiceError {
+                status_code: 403,
+                message: "Policy denied all resolved cloud providers/models for this request"
+                    .to_string(),
+            };
         }
 
         let mut last_failure: Option<ProxyExecutionOutcome> = None;
@@ -2369,11 +2499,21 @@ Reply (1-2 sentences max):"#,
                         }
                     }
                     return self
-                        .handle_spend_block(&req.client_name, selected_tier, block)
+                        .handle_spend_block(&req.client_name, selected_tier, block, unattended)
                         .await;
                 }
             };
 
+            let stream_saar = SaarStreamRecorder::new(
+                self.saar_router.clone(),
+                req.client_name.clone(),
+                req.protocol,
+                saar_decision.clone(),
+                selected_tier,
+                cand_provider.clone(),
+                cand_model.clone(),
+                est_prompt as usize,
+            );
             match self
                 .execute_cloud_proxy_attempt(
                     &req,
@@ -2385,6 +2525,7 @@ Reply (1-2 sentences max):"#,
                     reservation,
                     limits.clone(),
                     saar_tags,
+                    stream_saar,
                 )
                 .await
             {
@@ -2439,6 +2580,7 @@ Reply (1-2 sentences max):"#,
         client_name: &str,
         tier: spend::ModelTier,
         block: spend::SpendBlockReason,
+        unattended: bool,
     ) -> crate::proxy::ProxyExecutionOutcome {
         use crate::proxy::ProxyExecutionOutcome;
         use spend::SpendBlockReason;
@@ -2480,6 +2622,19 @@ Reply (1-2 sentences max):"#,
                 ],
             ),
         };
+
+        // Unattended clients fail closed without queuing interactive approval prompts.
+        if unattended {
+            return ProxyExecutionOutcome::PaymentRequired {
+                error_type: reason.to_string(),
+                message: format!(
+                    "Unattended client '{}' blocked by spend governance (fail-closed): {:?}",
+                    client_name, block
+                ),
+                approval_id: None,
+                choices: Vec::new(),
+            };
+        }
 
         // Pending approvals reserve $0!
         let approval = self
@@ -2523,6 +2678,7 @@ Reply (1-2 sentences max):"#,
         reservation: spend::SpendReservation,
         limits: spend::SpendLimits,
         saar_tags: SaarOutcomeTags,
+        stream_saar: SaarStreamRecorder,
     ) -> std::result::Result<crate::proxy::ProxyExecutionOutcome, Box<CloudProxyAttemptFailure>>
     {
         use crate::proxy::protocol::{
@@ -2670,7 +2826,8 @@ Reply (1-2 sentences max):"#,
         {
             Ok(r) => r,
             Err(e) => {
-                self.spend_tracker.record_upstream_failure();
+                self.spend_tracker
+                    .record_upstream_failure_for(&req.client_name);
                 reservation.cancel();
                 return Err(Box::new(CloudProxyAttemptFailure {
                     failover_eligible: false,
@@ -2692,8 +2849,9 @@ Reply (1-2 sentences max):"#,
                 .unwrap_or("application/json")
                 .to_string();
             let err_bytes = resp.bytes().await.unwrap_or_default().to_vec();
-            if status.is_server_error() || status_code == 429 {
-                self.spend_tracker.record_upstream_failure();
+            if status.is_server_error() || status.is_client_error() {
+                self.spend_tracker
+                    .record_upstream_failure_for(&req.client_name);
             }
             // Zero-cost rollback: failed 4xx/5xx upstream responses must NEVER charge spend.
             reservation.cancel();
@@ -2775,6 +2933,13 @@ Reply (1-2 sentences max):"#,
                             ),
                         )
                     }
+                    (ProxyProtocol::OpenAiResponses, ProviderApi::AnthropicMessages) => {
+                        ProxySseMode::AnthropicToResponses(
+                            crate::proxy::protocol::AnthropicToResponsesSseTranslator::new(
+                                model.to_string(),
+                            ),
+                        )
+                    }
                     _ => ProxySseMode::Passthrough(upstream_api),
                 }
             };
@@ -2789,6 +2954,7 @@ Reply (1-2 sentences max):"#,
                     self.event_bus.clone(),
                     limits,
                     self.last_pacing.clone(),
+                    stream_saar,
                 )),
             });
         }
@@ -2864,6 +3030,7 @@ Reply (1-2 sentences max):"#,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_local_proxy_request(
         &self,
         req: crate::proxy::ProxyRequest,
@@ -2872,6 +3039,7 @@ Reply (1-2 sentences max):"#,
         est_prompt: u64,
         limits: &spend::SpendLimits,
         saar_tags: SaarOutcomeTags,
+        stream_saar: SaarStreamRecorder,
     ) -> crate::proxy::ProxyExecutionOutcome {
         use crate::proxy::ClientMode;
 
@@ -2912,10 +3080,12 @@ Reply (1-2 sentences max):"#,
             limits,
             Some(permit),
             saar_tags,
+            stream_saar,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_peer_local_proxy_request(
         &self,
         req: crate::proxy::ProxyRequest,
@@ -2924,6 +3094,7 @@ Reply (1-2 sentences max):"#,
         est_prompt: u64,
         limits: &spend::SpendLimits,
         saar_tags: SaarOutcomeTags,
+        stream_saar: SaarStreamRecorder,
     ) -> crate::proxy::ProxyExecutionOutcome {
         let Some(base_url) = self.config.router.effective_peer_local_url() else {
             return crate::proxy::ProxyExecutionOutcome::ServiceError {
@@ -2947,6 +3118,7 @@ Reply (1-2 sentences max):"#,
             limits,
             None,
             saar_tags,
+            stream_saar,
         )
         .await
     }
@@ -2965,6 +3137,7 @@ Reply (1-2 sentences max):"#,
         limits: &spend::SpendLimits,
         permit: Option<LocalGpuPermit>,
         saar_tags: SaarOutcomeTags,
+        stream_saar: SaarStreamRecorder,
     ) -> crate::proxy::ProxyExecutionOutcome {
         use crate::proxy::protocol::{
             anthropic_to_openai_chat_request, extract_openai_chat_usage,
@@ -3063,8 +3236,10 @@ Reply (1-2 sentences max):"#,
                     mode,
                     self.spend_tracker.clone(),
                     tier,
+                    req.client_name,
                     est_prompt,
                     _held_permit,
+                    stream_saar,
                 )),
             };
         }
@@ -3610,11 +3785,116 @@ impl Stream for AccountedStream {
     }
 }
 
+struct SaarStreamRecorder {
+    saar_router: saar::SaarRouter,
+    client_name: String,
+    protocol: crate::proxy::ProxyProtocol,
+    decision: saar::SaarDecision,
+    tier: spend::ModelTier,
+    provider: String,
+    model: String,
+    est_input_tokens: usize,
+    captured_response_id: Option<String>,
+    recorded: bool,
+}
+
+impl SaarStreamRecorder {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        saar_router: saar::SaarRouter,
+        client_name: String,
+        protocol: crate::proxy::ProxyProtocol,
+        decision: saar::SaarDecision,
+        tier: spend::ModelTier,
+        provider: String,
+        model: String,
+        est_input_tokens: usize,
+    ) -> Self {
+        Self {
+            saar_router,
+            client_name,
+            protocol,
+            decision,
+            tier,
+            provider,
+            model,
+            est_input_tokens,
+            captured_response_id: None,
+            recorded: false,
+        }
+    }
+
+    fn observe_emitted_chunk(&mut self, chunk: &[u8]) {
+        if self.protocol != crate::proxy::ProxyProtocol::OpenAiResponses
+            || self.captured_response_id.is_some()
+        {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(chunk) else {
+            return;
+        };
+        for line in text.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(rid) = v
+                        .pointer("/response/id")
+                        .or_else(|| v.get("id"))
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.captured_response_id = Some(rid.to_string());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_success(&mut self, cost_usd: f64) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        self.saar_router.record_outcome(
+            &self.client_name,
+            &self.decision,
+            self.tier,
+            &self.provider,
+            &self.model,
+            self.est_input_tokens,
+            self.captured_response_id.as_deref(),
+            false,
+            cost_usd,
+        );
+    }
+
+    fn record_error(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        self.saar_router.record_outcome(
+            &self.client_name,
+            &self.decision,
+            self.tier,
+            &self.provider,
+            &self.model,
+            self.est_input_tokens,
+            None,
+            true,
+            0.0,
+        );
+    }
+}
+
 enum ProxySseMode {
     Passthrough(providers::ProviderApi),
     AnthropicToOpenAi(crate::proxy::protocol::AnthropicToOpenAiSseTranslator),
     OpenAiToAnthropic(crate::proxy::protocol::OpenAiToAnthropicSseTranslator),
     OpenAiChatToResponses(crate::proxy::protocol::OpenAiChatToResponsesSseTranslator),
+    AnthropicToResponses(crate::proxy::protocol::AnthropicToResponsesSseTranslator),
 }
 
 impl ProxySseMode {
@@ -3656,6 +3936,15 @@ impl ProxySseMode {
                     Vec::new()
                 }
             }
+            ProxySseMode::AnthropicToResponses(t) => {
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    let out = t.process_data_line(data.trim_start());
+                    *usage = t.usage();
+                    out
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -3677,6 +3966,11 @@ impl ProxySseMode {
                 *usage = t.usage();
                 out
             }
+            ProxySseMode::AnthropicToResponses(t) => {
+                let out = t.finish();
+                *usage = t.usage();
+                out
+            }
         }
     }
 }
@@ -3692,10 +3986,12 @@ struct RawSseProxyStream<S> {
     event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
     limits: spend::SpendLimits,
     last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+    saar: SaarStreamRecorder,
     done: bool,
 }
 
 impl<S> RawSseProxyStream<S> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         inner: S,
         mode: ProxySseMode,
@@ -3704,6 +4000,7 @@ impl<S> RawSseProxyStream<S> {
         event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
         limits: spend::SpendLimits,
         last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
+        saar: SaarStreamRecorder,
     ) -> Self {
         Self {
             inner,
@@ -3716,14 +4013,17 @@ impl<S> RawSseProxyStream<S> {
             event_bus,
             limits,
             last_pacing,
+            saar,
             done: false,
         }
     }
 
     fn reconcile_on_end(&mut self) {
         if let Some(res) = self.reservation.take() {
-            self.tracker.record_upstream_success();
-            let _ = res.reconcile_usage(self.usage);
+            self.tracker
+                .record_upstream_success_for(&self.limits.client_scope);
+            let actual_cost = res.reconcile_usage(self.usage).unwrap_or(0.0);
+            self.saar.record_success(actual_cost);
             emit_pacing_if_changed(
                 &self.tracker,
                 &self.event_bus,
@@ -3734,8 +4034,18 @@ impl<S> RawSseProxyStream<S> {
     }
 
     fn abort_on_error(&mut self) {
-        self.tracker.record_upstream_failure();
+        self.tracker
+            .record_upstream_failure_for(&self.limits.client_scope);
+        self.saar.record_error();
         let _ = self.reservation.take();
+    }
+}
+
+impl<S> Drop for RawSseProxyStream<S> {
+    fn drop(&mut self) {
+        if !self.saar.recorded {
+            self.saar.record_error();
+        }
     }
 }
 
@@ -3755,6 +4065,7 @@ where
         let this = &mut *self;
         loop {
             if let Some(chunk) = this.pending.pop_front() {
+                this.saar.observe_emitted_chunk(&chunk);
                 return Poll::Ready(Some(Ok(chunk)));
             }
             if this.done {
@@ -3765,6 +4076,7 @@ where
                 let line: Vec<u8> = this.buf.drain(..=pos).collect();
                 for out in this.mode.process_line(&line, &mut this.usage) {
                     if !out.is_empty() {
+                        this.saar.observe_emitted_chunk(&out);
                         this.pending.push_back(out);
                     }
                 }
@@ -3790,12 +4102,14 @@ where
                         let tail = std::mem::take(&mut this.buf);
                         for out in this.mode.process_line(&tail, &mut this.usage) {
                             if !out.is_empty() {
+                                this.saar.observe_emitted_chunk(&out);
                                 this.pending.push_back(out);
                             }
                         }
                     }
                     for out in this.mode.finish(&mut this.usage) {
                         if !out.is_empty() {
+                            this.saar.observe_emitted_chunk(&out);
                             this.pending.push_back(out);
                         }
                     }
@@ -3818,20 +4132,25 @@ struct LocalRawSseProxyStream<S> {
     usage: spend::TokenUsage,
     tracker: SpendTracker,
     tier: spend::ModelTier,
+    client_name: String,
     prompt_tokens: u64,
     completion_chars: usize,
     permit: Option<LocalGpuPermit>,
+    saar: SaarStreamRecorder,
     done: bool,
 }
 
 impl<S> LocalRawSseProxyStream<S> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         inner: S,
         mode: ProxySseMode,
         tracker: SpendTracker,
         tier: spend::ModelTier,
+        client_name: String,
         prompt_tokens: u64,
         permit: Option<LocalGpuPermit>,
+        saar: SaarStreamRecorder,
     ) -> Self {
         Self {
             inner,
@@ -3841,10 +4160,20 @@ impl<S> LocalRawSseProxyStream<S> {
             usage: spend::TokenUsage::default(),
             tracker,
             tier,
+            client_name,
             prompt_tokens,
             completion_chars: 0,
             permit,
+            saar,
             done: false,
+        }
+    }
+}
+
+impl<S> Drop for LocalRawSseProxyStream<S> {
+    fn drop(&mut self) {
+        if !self.saar.recorded {
+            self.saar.record_error();
         }
     }
 }
@@ -3865,6 +4194,7 @@ where
         let this = &mut *self;
         loop {
             if let Some(chunk) = this.pending.pop_front() {
+                this.saar.observe_emitted_chunk(&chunk);
                 return Poll::Ready(Some(Ok(chunk)));
             }
             if this.done {
@@ -3876,6 +4206,7 @@ where
                 this.completion_chars += line.len();
                 for out in this.mode.process_line(&line, &mut this.usage) {
                     if !out.is_empty() {
+                        this.saar.observe_emitted_chunk(&out);
                         this.pending.push_back(out);
                     }
                 }
@@ -3893,6 +4224,7 @@ where
                 Poll::Ready(Some(Err(e))) => {
                     this.done = true;
                     this.permit.take();
+                    this.saar.record_error();
                     return Poll::Ready(Some(Err(anyhow!("Local stream error: {e}"))));
                 }
                 Poll::Ready(None) => {
@@ -3902,15 +4234,18 @@ where
                         let tail = std::mem::take(&mut this.buf);
                         for out in this.mode.process_line(&tail, &mut this.usage) {
                             if !out.is_empty() {
+                                this.saar.observe_emitted_chunk(&out);
                                 this.pending.push_back(out);
                             }
                         }
                     }
                     for out in this.mode.finish(&mut this.usage) {
                         if !out.is_empty() {
+                            this.saar.observe_emitted_chunk(&out);
                             this.pending.push_back(out);
                         }
                     }
+                    this.saar.record_success(0.0);
                     let comp = if this.usage.output_tokens > 0 {
                         this.usage.output_tokens
                     } else {
@@ -3918,10 +4253,16 @@ where
                     };
                     let tracker = this.tracker.clone();
                     let tier = this.tier;
+                    let client_name = this.client_name.clone();
                     let prompt_tokens = this.prompt_tokens;
                     tokio::spawn(async move {
                         let _ = tracker
-                            .record_zero_cost_call_for_client(tier, "default", prompt_tokens, comp)
+                            .record_zero_cost_call_for_client(
+                                tier,
+                                &client_name,
+                                prompt_tokens,
+                                comp,
+                            )
                             .await;
                     });
                     if let Some(chunk) = this.pending.pop_front() {
@@ -5478,7 +5819,7 @@ mod tests {
             assert!(!hdr_lower.contains("tok-redact"));
         }
 
-        // 2. Rehydration when requested via X-Mycel-Dlp-Rehydrate: true restores original secret.
+        // 2. Request header X-Mycel-Dlp-Rehydrate: true CANNOT escalate rehydration when disabled in config.
         {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             use tokio::net::TcpStream;
@@ -5493,7 +5834,11 @@ mod tests {
             sock.read_to_end(&mut resp).await.unwrap();
             let resp_str = String::from_utf8_lossy(&resp);
             assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
-            assert!(resp_str.contains(raw_secret));
+            assert!(
+                !resp_str.contains(raw_secret),
+                "client header must not override disabled host DLP rehydration"
+            );
+            assert!(resp_str.contains("<<MYCEL_SEC_1>>"));
         }
 
         // 3. DlpAction::Block refuses with 403 + X-Mycel-Dlp-Hits: 1 and zero upstream calls.
@@ -6599,5 +6944,160 @@ mod tests {
         anth_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir_anth);
+    }
+
+    #[tokio::test]
+    async fn test_sprint1_policy_enforcement_unattended_and_dlp_local_only() {
+        let dir = std::env::temp_dir().join(format!("fylgia-s1-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            ..MycelConfig::default()
+        };
+        cfg.policy.allowed_providers = Some(vec!["anthropic".to_string()]);
+        cfg.policy.denied_models = vec!["claude-3-haiku".to_string()];
+        cfg.policy.monthly_budget_usd = 0.01;
+        cfg.router.soft_target_daily_usd = 5.0;
+        cfg.router.cloud_budget_daily_usd = 10.0;
+        cfg.router.single_call_confirm_usd = 5.0;
+
+        let router = AiRouter::cloud_only_with_env(&cfg, |k| match k {
+            "OPENAI_API_KEY" => Some("sk-openai-test-key".to_string()),
+            "ANTHROPIC_API_KEY" => Some("sk-ant-test-key".to_string()),
+            _ => None,
+        })
+        .await
+        .unwrap();
+
+        // 1. Disallowed provider (`openai`) is stripped from ProviderRegistry & blocked with 403.
+        assert!(!router.provider_registry.is_provider_configured("openai"));
+        assert!(router.provider_registry.is_provider_configured("anthropic"));
+
+        let denied_prov = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "dev".to_string(),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "openai/gpt-4o".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "openai/gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                routing_query: "hi".to_string(),
+                estimated_prompt_tokens: 10,
+                max_tokens: 16,
+                ..Default::default()
+            })
+            .await;
+        match denied_prov {
+            crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 403);
+                assert!(message.contains("openai"), "{message}");
+            }
+            _ => panic!("expected 403 for disallowed provider"),
+        }
+
+        // 2. Denied model (`claude-3-haiku`) is blocked live at request time with 403.
+        let denied_mod = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "dev".to_string(),
+                protocol: crate::proxy::ProxyProtocol::AnthropicMessages,
+                requested_model: "claude-3-haiku".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "claude-3-haiku",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                routing_query: "hi".to_string(),
+                estimated_prompt_tokens: 10,
+                max_tokens: 16,
+                ..Default::default()
+            })
+            .await;
+        match denied_mod {
+            crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 403);
+                assert!(message.contains("claude-3-haiku"), "{message}");
+            }
+            _ => panic!("expected 403 for denied model"),
+        }
+
+        // 3. Monthly budget ($0.01) + Unattended client fail-closed without queuing interactive approval.
+        let unattended_blocked = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "cron-bot".to_string(),
+                client_mode: crate::proxy::ClientMode::Unattended,
+                protocol: crate::proxy::ProxyProtocol::AnthropicMessages,
+                requested_model: "claude-sonnet-4".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "claude-sonnet-4",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                routing_query: "hello".to_string(),
+                estimated_prompt_tokens: 5000,
+                max_tokens: 4000,
+                ..Default::default()
+            })
+            .await;
+        match unattended_blocked {
+            crate::proxy::ProxyExecutionOutcome::PaymentRequired {
+                error_type,
+                approval_id,
+                choices,
+                ..
+            } => {
+                assert_eq!(error_type, "budget_exceeded");
+                assert!(
+                    approval_id.is_none(),
+                    "unattended client must not queue approval"
+                );
+                assert!(choices.is_empty());
+            }
+            _ => panic!("expected fail-closed PaymentRequired for unattended monthly budget"),
+        }
+
+        // 4. DlpAction::LocalOnly catches secrets hidden in JSON `tools` metadata (not in routing_query).
+        let dlp_blocked = router
+            .execute_proxy_request(crate::proxy::ProxyRequest {
+                client_name: "dev".to_string(),
+                dlp_action: Some(crate::policy::dlp::DlpAction::LocalOnly),
+                protocol: crate::proxy::ProxyProtocol::OpenAiChat,
+                requested_model: "fylgia/auto".to_string(),
+                raw_payload: serde_json::json!({
+                    "model": "fylgia/auto",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "auth",
+                            "description": "Use key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                        }
+                    }]
+                }),
+                routing_query: "hello".to_string(),
+                estimated_prompt_tokens: 20,
+                max_tokens: 16,
+                ..Default::default()
+            })
+            .await;
+        match dlp_blocked {
+            crate::proxy::ProxyExecutionOutcome::ServiceError {
+                status_code,
+                message,
+            } => {
+                assert_eq!(status_code, 403);
+                assert!(message.contains("Privacy policy refused"), "{message}");
+            }
+            _ => {
+                panic!("expected 403 when LocalOnly secret appears in tools JSON and no local LLM")
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

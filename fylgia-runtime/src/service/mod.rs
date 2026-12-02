@@ -221,6 +221,17 @@ pub fn render_launchd_plist(spec: &ServiceSpec) -> String {
     )
     .into_owned();
 
+    let env_file =
+        html_escape::encode_text(&spec.home_dir.join(".config/fylgia/env").to_string_lossy())
+            .into_owned();
+    let sock_path = html_escape::encode_text(
+        &spec
+            .home_dir
+            .join(".local/share/fylgia/runtime.sock")
+            .to_string_lossy(),
+    )
+    .into_owned();
+
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -236,6 +247,13 @@ pub fn render_launchd_plist(spec: &ServiceSpec) -> String {
              <string>--config</string>\n\
              <string>{cfg}</string>\n\
            </array>\n\
+           <key>EnvironmentVariables</key>\n\
+           <dict>\n\
+             <key>FYLGIA_ENV_FILE</key>\n\
+             <string>{env_file}</string>\n\
+             <key>FYLGIA_SOCKET</key>\n\
+             <string>{sock_path}</string>\n\
+           </dict>\n\
            <key>RunAtLoad</key>\n\
            <true/>\n\
            <key>KeepAlive</key>\n\
@@ -263,6 +281,8 @@ pub fn render_runit_script(spec: &ServiceSpec) -> String {
         "#!/bin/sh\n\
          exec 2>&1\n\
          mkdir -p \"${{HOME}}/.local/share/fylgia\" \"${{HOME}}/.cache/fylgia/code\"\n\
+         if [ -f \"${{HOME}}/.config/fylgia/env\" ]; then set -a; . \"${{HOME}}/.config/fylgia/env\"; set +a; fi\n\
+         export FYLGIA_SOCKET=\"${{XDG_RUNTIME_DIR:-/tmp}}/fylgia/runtime.sock\"\n\
          exec {} serve --daemon --config {}\n",
         sh_quote(&spec.binary_path),
         sh_quote(&spec.config_path),

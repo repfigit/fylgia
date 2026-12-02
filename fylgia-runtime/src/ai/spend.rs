@@ -107,6 +107,8 @@ pub struct SpendLimits {
     pub conserve_threshold_pct: u8,
     pub single_call_confirm_usd: f64,
     pub hard_ceiling_daily_usd: f64,
+    #[serde(default)]
+    pub client_hard_ceiling_daily_usd: Option<f64>,
     pub runaway_velocity_usd_5m: f64,
     pub runaway_max_repeat_failures: u32,
     pub unattended: bool,
@@ -120,6 +122,7 @@ impl Default for SpendLimits {
             conserve_threshold_pct: 75,
             single_call_confirm_usd: 0.75,
             hard_ceiling_daily_usd: 0.0,
+            client_hard_ceiling_daily_usd: None,
             runaway_velocity_usd_5m: 2.50,
             runaway_max_repeat_failures: 4,
             unattended: false,
@@ -468,6 +471,19 @@ struct MonthSpend {
     local_seq: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedVelocitySample {
+    at_unix_ms: i64,
+    cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSpendGrant {
+    scope: String,
+    extra_usd: f64,
+    expires_at_unix_ms: i64,
+}
+
 /// On-disk record. Keyed by ISO date (YYYY-MM-DD, UTC) and UTC month (YYYY-MM).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SpendRecord {
@@ -487,6 +503,18 @@ struct SpendRecord {
     /// Per-device peer G-Counter slots for the current UTC month.
     #[serde(default)]
     peer_month_spend: BTreeMap<String, DeviceSpendSlot>,
+    /// Crash-durable 5-minute rolling burn velocity samples.
+    #[serde(default)]
+    recent_settled: Vec<PersistedVelocitySample>,
+    /// Crash-durable global consecutive failure streak.
+    #[serde(default)]
+    consecutive_failures: u32,
+    /// Crash-durable per-client consecutive failure streaks.
+    #[serde(default)]
+    consecutive_failures_by_scope: BTreeMap<String, u32>,
+    /// Crash-durable active spend bump grants.
+    #[serde(default)]
+    active_grants: Vec<PersistedSpendGrant>,
 }
 
 impl SpendRecord {
@@ -534,6 +562,7 @@ struct InFlightReservation {
 #[derive(Debug, Clone)]
 struct VelocitySample {
     at: Instant,
+    at_unix_ms: i64,
     cost_usd: f64,
 }
 
@@ -542,6 +571,7 @@ struct SpendGrant {
     scope: String,
     extra_usd: f64,
     expires_at: Instant,
+    expires_at_unix_ms: i64,
 }
 
 #[derive(Debug, Default)]
@@ -553,6 +583,7 @@ struct SpendInner {
     recent_settled: VecDeque<VelocitySample>,
     grants: Vec<SpendGrant>,
     consecutive_failures: u32,
+    consecutive_failures_by_scope: BTreeMap<String, u32>,
     monthly_budget_usd: f64,
     client_ceilings: HashMap<String, ClientSpendCeiling>,
     #[cfg(test)]
@@ -566,6 +597,107 @@ impl SpendInner {
             return dt;
         }
         Utc::now()
+    }
+
+    fn hydrate_runtime_from_record(&mut self, now: Instant) {
+        let now_ms = self.now_utc().timestamp_millis();
+        let window_ms = VELOCITY_WINDOW.as_millis() as i64;
+
+        self.recent_settled.clear();
+        for sample in &self.record.recent_settled {
+            let age_ms = now_ms.saturating_sub(sample.at_unix_ms);
+            if age_ms >= 0
+                && age_ms < window_ms
+                && sample.cost_usd.is_finite()
+                && sample.cost_usd > 0.0
+            {
+                if let Some(at) = now.checked_sub(Duration::from_millis(age_ms as u64)) {
+                    self.recent_settled.push_back(VelocitySample {
+                        at,
+                        at_unix_ms: sample.at_unix_ms,
+                        cost_usd: sample.cost_usd,
+                    });
+                } else {
+                    self.recent_settled.push_back(VelocitySample {
+                        at: now,
+                        at_unix_ms: sample.at_unix_ms,
+                        cost_usd: sample.cost_usd,
+                    });
+                }
+            }
+        }
+
+        self.grants.clear();
+        for grant in &self.record.active_grants {
+            let rem_ms = grant.expires_at_unix_ms.saturating_sub(now_ms);
+            if rem_ms > 0 && grant.extra_usd.is_finite() && grant.extra_usd > 0.0 {
+                self.grants.push(SpendGrant {
+                    scope: grant.scope.clone(),
+                    extra_usd: grant.extra_usd,
+                    expires_at: now + Duration::from_millis(rem_ms as u64),
+                    expires_at_unix_ms: grant.expires_at_unix_ms,
+                });
+            }
+        }
+
+        self.consecutive_failures = self.record.consecutive_failures;
+        self.consecutive_failures_by_scope = self.record.consecutive_failures_by_scope.clone();
+    }
+
+    fn sync_runtime_to_record(&mut self) {
+        self.record.recent_settled = self
+            .recent_settled
+            .iter()
+            .map(|s| PersistedVelocitySample {
+                at_unix_ms: s.at_unix_ms,
+                cost_usd: s.cost_usd,
+            })
+            .collect();
+        self.record.active_grants = self
+            .grants
+            .iter()
+            .map(|g| PersistedSpendGrant {
+                scope: g.scope.clone(),
+                extra_usd: g.extra_usd,
+                expires_at_unix_ms: g.expires_at_unix_ms,
+            })
+            .collect();
+        self.record.consecutive_failures = self.consecutive_failures;
+        self.record.consecutive_failures_by_scope = self.consecutive_failures_by_scope.clone();
+    }
+
+    fn failure_count_for(&self, client_id: &str) -> u32 {
+        let scoped = self
+            .consecutive_failures_by_scope
+            .get(client_id)
+            .copied()
+            .unwrap_or(0);
+        self.consecutive_failures.max(scoped)
+    }
+
+    fn effective_client_ceiling(
+        &self,
+        client_id: &str,
+        override_daily: Option<f64>,
+    ) -> Option<ClientSpendCeiling> {
+        let registered = self.client_ceilings.get(client_id).copied();
+        let override_daily = override_daily.filter(|v| v.is_finite() && *v > 0.0);
+        match (registered, override_daily) {
+            (Some(mut c), Some(d)) => {
+                c.daily_usd = if c.daily_usd > 0.0 {
+                    c.daily_usd.min(d)
+                } else {
+                    d
+                };
+                Some(c)
+            }
+            (Some(c), None) => Some(c),
+            (None, Some(d)) => Some(ClientSpendCeiling {
+                daily_usd: d,
+                monthly_usd: 0.0,
+            }),
+            (None, None) => None,
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -839,11 +971,13 @@ impl SpendTracker {
             Err(_) => SpendRecord::default(),
         };
         record.backfill_missing_months();
+        let mut inner = SpendInner {
+            record,
+            ..Default::default()
+        };
+        inner.hydrate_runtime_from_record(Instant::now());
         Self {
-            inner: Arc::new(Mutex::new(SpendInner {
-                record,
-                ..Default::default()
-            })),
+            inner: Arc::new(Mutex::new(inner)),
             path: Some(path),
         }
     }
@@ -1078,22 +1212,24 @@ impl SpendTracker {
         inner.prune(now);
         inner.rollover_peer_periods(&today, &month);
 
-        if limits.runaway_max_repeat_failures > 0
-            && inner.consecutive_failures >= limits.runaway_max_repeat_failures
+        let grants = inner.active_grants_usd(&limits.client_scope, now);
+        let failures = inner.failure_count_for(&client_id);
+        if limits.runaway_max_repeat_failures > 0 && failures >= limits.runaway_max_repeat_failures
         {
             return Err(SpendBlockReason::RunawayLoop {
-                consecutive_failures: inner.consecutive_failures,
+                consecutive_failures: failures,
                 max_failures: limits.runaway_max_repeat_failures,
             });
         }
 
         let velocity_5m_usd = inner.velocity_5m_usd(now);
+        let effective_velocity_limit = limits.runaway_velocity_usd_5m + grants;
         if limits.runaway_velocity_usd_5m > 0.0
-            && velocity_5m_usd + worst_case_usd > limits.runaway_velocity_usd_5m
+            && velocity_5m_usd + worst_case_usd > effective_velocity_limit
         {
             return Err(SpendBlockReason::RunawayVelocity {
                 velocity_5m_usd,
-                limit_5m_usd: limits.runaway_velocity_usd_5m,
+                limit_5m_usd: effective_velocity_limit,
                 worst_case_usd,
             });
         }
@@ -1102,32 +1238,37 @@ impl SpendTracker {
         let in_flight = inner.in_flight_total_usd();
         let projected_usd = spent_today + in_flight + worst_case_usd;
 
-        if limits.hard_ceiling_daily_usd > 0.0 && projected_usd > limits.hard_ceiling_daily_usd {
+        if limits.hard_ceiling_daily_usd > 0.0
+            && projected_usd > limits.hard_ceiling_daily_usd + grants
+        {
             return Err(SpendBlockReason::HardCeilingExceeded {
                 projected_usd,
-                hard_ceiling_usd: limits.hard_ceiling_daily_usd,
+                hard_ceiling_usd: limits.hard_ceiling_daily_usd + grants,
             });
         }
 
         let spent_month = inner.fleet_spent_month_usd(&month);
         let projected_month_usd = spent_month + in_flight + worst_case_usd;
-        if inner.monthly_budget_usd > 0.0 && projected_month_usd > inner.monthly_budget_usd {
+        if inner.monthly_budget_usd > 0.0 && projected_month_usd > inner.monthly_budget_usd + grants
+        {
             return Err(SpendBlockReason::HardCeilingExceeded {
                 projected_usd: projected_month_usd,
-                hard_ceiling_usd: inner.monthly_budget_usd,
+                hard_ceiling_usd: inner.monthly_budget_usd + grants,
             });
         }
 
-        if let Some(client_limit) = inner.client_ceilings.get(&client_id).copied() {
+        if let Some(client_limit) =
+            inner.effective_client_ceiling(&client_id, limits.client_hard_ceiling_daily_usd)
+        {
             let client_in_flight = inner.in_flight_for_client_usd(&client_id);
             if client_limit.daily_usd > 0.0 {
                 let projected_client_day = inner.client_spent_today_usd(&today, &client_id)
                     + client_in_flight
                     + worst_case_usd;
-                if projected_client_day > client_limit.daily_usd {
+                if projected_client_day > client_limit.daily_usd + grants {
                     return Err(SpendBlockReason::HardCeilingExceeded {
                         projected_usd: projected_client_day,
-                        hard_ceiling_usd: client_limit.daily_usd,
+                        hard_ceiling_usd: client_limit.daily_usd + grants,
                     });
                 }
             }
@@ -1135,24 +1276,25 @@ impl SpendTracker {
                 let projected_client_month = inner.client_spent_month_usd(&month, &client_id)
                     + client_in_flight
                     + worst_case_usd;
-                if projected_client_month > client_limit.monthly_usd {
+                if projected_client_month > client_limit.monthly_usd + grants {
                     return Err(SpendBlockReason::HardCeilingExceeded {
                         projected_usd: projected_client_month,
-                        hard_ceiling_usd: client_limit.monthly_usd,
+                        hard_ceiling_usd: client_limit.monthly_usd + grants,
                     });
                 }
             }
         }
 
-        if limits.single_call_confirm_usd > 0.0 && worst_case_usd > limits.single_call_confirm_usd {
+        if limits.single_call_confirm_usd > 0.0
+            && worst_case_usd > limits.single_call_confirm_usd + grants
+        {
             return Err(SpendBlockReason::SingleCallThreshold {
                 worst_case_usd,
-                threshold_usd: limits.single_call_confirm_usd,
+                threshold_usd: limits.single_call_confirm_usd + grants,
             });
         }
 
         if limits.soft_target_daily_usd > 0.0 {
-            let grants = inner.active_grants_usd(&limits.client_scope, now);
             let effective_target_usd = limits.soft_target_daily_usd + grants;
             if projected_usd > effective_target_usd {
                 return Err(SpendBlockReason::SoftTargetExceeded {
@@ -1255,18 +1397,22 @@ impl SpendTracker {
                 .saturating_add(1);
             month_entry
                 .by_client
-                .entry(client_key)
+                .entry(client_key.clone())
                 .or_default()
                 .record_usage(usage, actual_cost);
         }
 
+        let at_unix_ms = inner.now_utc().timestamp_millis();
         inner.recent_settled.push_back(VelocitySample {
             at: now,
+            at_unix_ms,
             cost_usd: actual_cost,
         });
         if reset_failures {
             inner.consecutive_failures = 0;
+            inner.consecutive_failures_by_scope.remove(&client_key);
         }
+        inner.sync_runtime_to_record();
 
         if self.path.is_some() {
             Ok(Some(serde_json::to_string_pretty(&inner.record)?))
@@ -1386,38 +1532,117 @@ impl SpendTracker {
         Ok(())
     }
 
-    /// Record an upstream failure for the runaway loop circuit breaker.
-    pub fn record_upstream_failure(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+    fn persist_record_sync(&self, payload: Option<String>) {
+        if let (Some(path), Some(json)) = (&self.path, payload) {
+            if let Err(e) = write_atomic_0600(path, &json) {
+                warn!(
+                    "Failed to persist spend governance state to {:?}: {}",
+                    path, e
+                );
+            }
+        }
     }
 
-    /// Reset the runaway loop circuit breaker on upstream success.
+    /// Record a global upstream failure for the runaway loop circuit breaker.
+    pub fn record_upstream_failure(&self) {
+        let payload = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+            inner.sync_runtime_to_record();
+            self.path
+                .as_ref()
+                .and_then(|_| serde_json::to_string_pretty(&inner.record).ok())
+        };
+        self.persist_record_sync(payload);
+    }
+
+    /// Record a client-scoped upstream failure (including repeated 4xx loops) so one
+    /// broken client does not trip the runaway circuit breaker for unrelated clients.
+    pub fn record_upstream_failure_for(&self, client_scope: &str) {
+        let key = normalize_client_id(client_scope);
+        let payload = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = inner.consecutive_failures_by_scope.entry(key).or_insert(0);
+            *entry = entry.saturating_add(1);
+            inner.sync_runtime_to_record();
+            self.path
+                .as_ref()
+                .and_then(|_| serde_json::to_string_pretty(&inner.record).ok())
+        };
+        self.persist_record_sync(payload);
+    }
+
+    /// Reset the global runaway loop circuit breaker on upstream success.
     pub fn record_upstream_success(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.consecutive_failures = 0;
+        let payload = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.consecutive_failures = 0;
+            inner.sync_runtime_to_record();
+            self.path
+                .as_ref()
+                .and_then(|_| serde_json::to_string_pretty(&inner.record).ok())
+        };
+        self.persist_record_sync(payload);
+    }
+
+    /// Reset a client-scoped failure streak on upstream success.
+    pub fn record_upstream_success_for(&self, client_scope: &str) {
+        let key = normalize_client_id(client_scope);
+        let payload = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.consecutive_failures = 0;
+            inner.consecutive_failures_by_scope.remove(&key);
+            inner.sync_runtime_to_record();
+            self.path
+                .as_ref()
+                .and_then(|_| serde_json::to_string_pretty(&inner.record).ok())
+        };
+        self.persist_record_sync(payload);
     }
 
     /// Grant a session-scoped temporary spend bump and clear any runaway failure streak.
     pub fn grant_bump(&self, scope: &str, extra_usd: f64, ttl: Duration) {
         let now = Instant::now();
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.prune(now);
-        inner.grants.push(SpendGrant {
-            scope: scope.to_string(),
-            extra_usd: extra_usd.max(0.0),
-            expires_at: now + ttl,
-        });
-        inner.consecutive_failures = 0;
+        let key = normalize_client_id(scope);
+        let payload = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.prune(now);
+            let expires_at_unix_ms = inner
+                .now_utc()
+                .timestamp_millis()
+                .saturating_add(ttl.as_millis() as i64);
+            inner.grants.push(SpendGrant {
+                scope: scope.to_string(),
+                extra_usd: extra_usd.max(0.0),
+                expires_at: now + ttl,
+                expires_at_unix_ms,
+            });
+            inner.consecutive_failures = 0;
+            inner.consecutive_failures_by_scope.remove(&key);
+            if scope == "*" {
+                inner.consecutive_failures_by_scope.clear();
+            }
+            inner.sync_runtime_to_record();
+            self.path
+                .as_ref()
+                .and_then(|_| serde_json::to_string_pretty(&inner.record).ok())
+        };
+        self.persist_record_sync(payload);
     }
 
     /// Compute current budget pacing state under `limits`.
@@ -1440,48 +1665,54 @@ impl SpendTracker {
         now: Instant,
         limits: &SpendLimits,
     ) -> BudgetPacingState {
-        if limits.runaway_max_repeat_failures > 0
-            && inner.consecutive_failures >= limits.runaway_max_repeat_failures
+        let client_id = normalize_client_id(&limits.client_scope);
+        let grants = inner.active_grants_usd(&limits.client_scope, now);
+        let failures = inner.failure_count_for(&client_id);
+        if limits.runaway_max_repeat_failures > 0 && failures >= limits.runaway_max_repeat_failures
         {
             return BudgetPacingState::RunawayPaused;
         }
 
         let velocity_5m = inner.velocity_5m_usd(now);
-        if limits.runaway_velocity_usd_5m > 0.0 && velocity_5m >= limits.runaway_velocity_usd_5m {
+        if limits.runaway_velocity_usd_5m > 0.0
+            && velocity_5m >= limits.runaway_velocity_usd_5m + grants
+        {
             return BudgetPacingState::RunawayPaused;
         }
 
         let in_flight = inner.in_flight_total_usd();
         let projected = inner.fleet_spent_today_usd(today) + in_flight;
-        if limits.hard_ceiling_daily_usd > 0.0 && projected >= limits.hard_ceiling_daily_usd {
-            return BudgetPacingState::HardCeiling;
-        }
-
-        if inner.monthly_budget_usd > 0.0
-            && inner.fleet_spent_month_usd(month) + in_flight >= inner.monthly_budget_usd
+        if limits.hard_ceiling_daily_usd > 0.0
+            && projected >= limits.hard_ceiling_daily_usd + grants
         {
             return BudgetPacingState::HardCeiling;
         }
 
-        let client_id = normalize_client_id(&limits.client_scope);
-        if let Some(client_limit) = inner.client_ceilings.get(&client_id) {
+        if inner.monthly_budget_usd > 0.0
+            && inner.fleet_spent_month_usd(month) + in_flight >= inner.monthly_budget_usd + grants
+        {
+            return BudgetPacingState::HardCeiling;
+        }
+
+        if let Some(client_limit) =
+            inner.effective_client_ceiling(&client_id, limits.client_hard_ceiling_daily_usd)
+        {
             let client_in_flight = inner.in_flight_for_client_usd(&client_id);
             if client_limit.daily_usd > 0.0
                 && inner.client_spent_today_usd(today, &client_id) + client_in_flight
-                    >= client_limit.daily_usd
+                    >= client_limit.daily_usd + grants
             {
                 return BudgetPacingState::HardCeiling;
             }
             if client_limit.monthly_usd > 0.0
                 && inner.client_spent_month_usd(month, &client_id) + client_in_flight
-                    >= client_limit.monthly_usd
+                    >= client_limit.monthly_usd + grants
             {
                 return BudgetPacingState::HardCeiling;
             }
         }
 
         if limits.soft_target_daily_usd > 0.0 {
-            let grants = inner.active_grants_usd(&limits.client_scope, now);
             let effective_target = limits.soft_target_daily_usd + grants;
             if projected >= effective_target {
                 return BudgetPacingState::OverTarget;
@@ -1638,11 +1869,14 @@ impl SpendTracker {
                     .record_usage(usage, cost);
             }
             inner.rollover_peer_periods(&today, &month);
+            let at_unix_ms = inner.now_utc().timestamp_millis();
             inner.recent_settled.push_back(VelocitySample {
                 at: now,
+                at_unix_ms,
                 cost_usd: cost,
             });
             inner.consecutive_failures = 0;
+            inner.sync_runtime_to_record();
 
             if self.path.is_some() {
                 Some(serde_json::to_string_pretty(&inner.record)?)
@@ -1760,6 +1994,7 @@ mod tests {
             conserve_threshold_pct: 75,
             single_call_confirm_usd: 5.0,
             hard_ceiling_daily_usd: 20.0,
+            client_hard_ceiling_daily_usd: None,
             runaway_velocity_usd_5m: 10.0,
             runaway_max_repeat_failures: 4,
             unattended: false,
@@ -2467,6 +2702,107 @@ mod tests {
         reloaded.set_test_utc(Some(apr14));
         assert!((reloaded.fleet_spent_today_usd().await - 0.75).abs() < 1e-6);
         assert!((reloaded.fleet_spent_month_usd().await - 1.00).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sprint1_bump_unblocks_all_reasons_and_crash_durability() {
+        let dir = std::env::temp_dir().join(format!("fylgia-s1-spend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cloud_spend.json");
+
+        let tracker = SpendTracker::load(path.clone()).await;
+        tracker.set_monthly_budget_usd(1.0);
+        tracker.set_client_ceiling("client-a", 0.50, 0.0);
+        tracker.set_client_ceiling("client-b", 5.00, 0.0);
+
+        // 1. Client B spends $0.60 -> Client A (having spent $0.00) must NOT be blocked by its own $0.50 ceiling.
+        let limits_b = SpendLimits {
+            soft_target_daily_usd: 10.0,
+            single_call_confirm_usd: 10.0,
+            hard_ceiling_daily_usd: 10.0,
+            runaway_velocity_usd_5m: 10.0,
+            client_scope: "client-b".to_string(),
+            ..Default::default()
+        };
+        let res_b = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 1_000_000, &limits_b)
+            .unwrap();
+        let cost_b = res_b.reconcile(0, 1_000_000).unwrap();
+        assert!((cost_b - 0.60).abs() < 1e-6);
+
+        let limits_a = SpendLimits {
+            soft_target_daily_usd: 10.0,
+            single_call_confirm_usd: 10.0,
+            hard_ceiling_daily_usd: 10.0,
+            runaway_velocity_usd_5m: 10.0,
+            client_scope: "client-a".to_string(),
+            ..Default::default()
+        };
+        // Client A's $0.30 call fits under its $0.50 daily ceiling AND under the $1.00 monthly ceiling ($0.60+$0.30=$0.90).
+        let res_a = tracker
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 500_000, &limits_a)
+            .expect("client-a must not be locked out by client-b spend");
+        res_a.cancel();
+
+        // 2. Scoped failure isolation + crash durability across reload.
+        tracker.record_upstream_failure_for("client-a");
+        tracker.record_upstream_failure_for("client-a");
+        tracker.record_upstream_failure_for("client-a");
+        let strict_loop = SpendLimits {
+            runaway_max_repeat_failures: 3,
+            soft_target_daily_usd: 10.0,
+            single_call_confirm_usd: 10.0,
+            hard_ceiling_daily_usd: 10.0,
+            runaway_velocity_usd_5m: 0.70,
+            client_scope: "client-a".to_string(),
+            ..Default::default()
+        };
+
+        // Reload from disk to simulate daemon restart.
+        let reloaded = SpendTracker::load(path.clone()).await;
+        reloaded.set_monthly_budget_usd(1.0);
+        reloaded.set_client_ceiling("client-a", 0.50, 0.0);
+
+        // Failure streak survived restart for client-a, but NOT for client-b!
+        assert!(matches!(
+            reloaded.reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 100_000, &strict_loop),
+            Err(SpendBlockReason::RunawayLoop {
+                consecutive_failures: 3,
+                ..
+            })
+        ));
+        let b_loop = SpendLimits {
+            client_scope: "client-b".to_string(),
+            runaway_velocity_usd_5m: 0.70,
+            ..strict_loop.clone()
+        };
+        // Velocity ($0.60 from before restart) also survived restart -> $0.60 + $0.30 > $0.70 -> RunawayVelocity!
+        assert!(matches!(
+            reloaded.reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 500_000, &b_loop),
+            Err(SpendBlockReason::RunawayVelocity { .. })
+        ));
+
+        // 3. `grant_bump` unblocks RunawayLoop, RunawayVelocity, SingleCallThreshold, AND HardCeilingExceeded,
+        // and survives restart too!
+        reloaded.grant_bump("client-a", 5.0, Duration::from_secs(600));
+        let reloaded2 = SpendTracker::load(path.clone()).await;
+        reloaded2.set_monthly_budget_usd(1.0);
+        reloaded2.set_client_ceiling("client-a", 0.50, 0.0);
+        let strict_all = SpendLimits {
+            soft_target_daily_usd: 0.10,
+            single_call_confirm_usd: 0.10,
+            hard_ceiling_daily_usd: 0.10,
+            runaway_velocity_usd_5m: 0.10,
+            runaway_max_repeat_failures: 3,
+            client_scope: "client-a".to_string(),
+            ..Default::default()
+        };
+        let bumped_res = reloaded2
+            .reserve_spend("gpt-4o-mini", ModelTier::Cheap, 0, 1_000_000, &strict_all)
+            .expect("grant_bump must unblock loop, velocity, hard ceiling, single-call, and monthly cap");
+        bumped_res.cancel();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

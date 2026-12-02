@@ -932,16 +932,43 @@ fn default_cloud_model() -> String {
     "anthropic/claude-sonnet-4".to_string() // OpenRouter model format
 }
 
+fn has_legacy_runtime_state(dir: &std::path::Path) -> bool {
+    const MARKERS: &[&str] = &[
+        "cloud_spend.json",
+        "audit.jsonl",
+        "device_key",
+        "trusted_peers.json",
+        "sync_log.jsonl",
+        "memory.jsonl",
+    ];
+    MARKERS.iter().any(|m| dir.join(m).exists())
+}
+
 fn default_context_path() -> String {
-    dirs::data_dir()
-        .map(|p| p.join("mycel").to_string_lossy().to_string())
-        .unwrap_or_else(|| "/var/lib/mycel".to_string())
+    if let Some(base) = dirs::data_dir() {
+        let primary = base.join("fylgia");
+        let legacy = base.join("mycel");
+        // Canonicalize on `~/.local/share/fylgia` for fresh installs, while preserving
+        // existing `~/.local/share/mycel` runtime state on upgrade when `fylgia/` has
+        // no runtime ledger files yet.
+        if !has_legacy_runtime_state(&primary) && has_legacy_runtime_state(&legacy) {
+            return legacy.to_string_lossy().to_string();
+        }
+        return primary.to_string_lossy().to_string();
+    }
+    "/var/lib/fylgia".to_string()
 }
 
 fn default_code_path() -> String {
-    dirs::cache_dir()
-        .map(|p| p.join("mycel/code").to_string_lossy().to_string())
-        .unwrap_or_else(|| "/tmp/mycel/code".to_string())
+    if let Some(base) = dirs::cache_dir() {
+        let primary = base.join("fylgia/code");
+        let legacy = base.join("mycel/code");
+        if !primary.exists() && legacy.exists() {
+            return legacy.to_string_lossy().to_string();
+        }
+        return primary.to_string_lossy().to_string();
+    }
+    "/tmp/fylgia/code".to_string()
 }
 
 pub fn default_ipc_path() -> String {

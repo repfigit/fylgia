@@ -107,10 +107,16 @@ impl NukePaths {
             proxy_token: Some(config_dir.join("proxy.token")),
             env_file: Some(config_dir.join("env")),
             memory_journal: Some(data_dir.join("memory.jsonl")),
-            spend_ledger: Some(data_dir.join("spend.json")),
+            spend_ledger: Some(data_dir.join("cloud_spend.json")),
             trusted_peers: Some(data_dir.join("trusted_peers.json")),
             revoked_peers: Some(data_dir.join("revoked_peers.json")),
-            extra_files: Vec::new(),
+            extra_files: vec![
+                data_dir.join("spend.json"),
+                data_dir.join("audit.jsonl"),
+                data_dir.join("saar_bandit.json"),
+                data_dir.join("sync_log.jsonl"),
+                config_dir.join("config.toml"),
+            ],
         }
     }
 
@@ -453,22 +459,24 @@ fn collect_archive_files(
     Ok(())
 }
 
-/// Export local Fylgia state under `data_dir` (config, memory, spend, audit,
-/// device keys, peer lists) into a single ChaCha20-Poly1305 encrypted archive
-/// (`0600` permissions) keyed from `passphrase`.
-pub fn export_sovereign_archive(
-    data_dir: &Path,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    pub archive_path: PathBuf,
+    pub files_restored: usize,
+    pub files_skipped: usize,
+    pub total_bytes_restored: u64,
+}
+
+/// Export local Fylgia state across one or more data directories plus an optional config
+/// directory (`config.toml`, `proxy.token`, `env`) into a single encrypted archive (`0600`).
+pub fn export_sovereign_archive_with_config(
+    data_dirs: &[&Path],
+    config_dir: Option<&Path>,
     output_path: &Path,
     passphrase: &str,
 ) -> Result<ExportReport> {
     if passphrase.is_empty() {
         bail!("Export passphrase cannot be empty");
-    }
-    if !data_dir.exists() || !data_dir.is_dir() {
-        bail!(
-            "Export source directory does not exist or is not a directory: {}",
-            data_dir.display()
-        );
     }
 
     let excluded_output = output_path
@@ -476,16 +484,122 @@ pub fn export_sovereign_archive(
         .ok()
         .or_else(|| Some(output_path.to_path_buf()));
 
-    let mut raw_files = Vec::new();
+    let mut seen_rel: BTreeSet<String> = BTreeSet::new();
+    let mut raw_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total_plaintext_bytes = 0u64;
-    collect_archive_files(
-        data_dir,
-        data_dir,
-        excluded_output.as_deref(),
-        &mut raw_files,
-        &mut total_plaintext_bytes,
-    )?;
+    let mut any_dir_exists = false;
 
+    for dir in data_dirs {
+        if dir.exists() && dir.is_dir() {
+            any_dir_exists = true;
+            let mut dir_files = Vec::new();
+            let mut dir_bytes = 0u64;
+            collect_archive_files(
+                dir,
+                dir,
+                excluded_output.as_deref(),
+                &mut dir_files,
+                &mut dir_bytes,
+            )?;
+            for (rel, data) in dir_files {
+                if seen_rel.insert(rel.clone()) {
+                    total_plaintext_bytes += data.len() as u64;
+                    raw_files.push((rel, data));
+                }
+            }
+        }
+    }
+
+    if let Some(cfg_dir) = config_dir {
+        if cfg_dir.exists() && cfg_dir.is_dir() {
+            any_dir_exists = true;
+            let mut cfg_files = Vec::new();
+            let mut cfg_bytes = 0u64;
+            collect_archive_files(
+                cfg_dir,
+                cfg_dir,
+                excluded_output.as_deref(),
+                &mut cfg_files,
+                &mut cfg_bytes,
+            )?;
+            for (rel, data) in cfg_files {
+                let prefixed = format!("config/{rel}");
+                if seen_rel.insert(prefixed.clone()) {
+                    total_plaintext_bytes += data.len() as u64;
+                    raw_files.push((prefixed, data));
+                }
+            }
+        }
+    }
+
+    if !any_dir_exists {
+        bail!("No existing Fylgia data or config directory found to export");
+    }
+
+    write_encrypted_archive(raw_files, total_plaintext_bytes, output_path, passphrase)
+}
+
+/// Restore a sovereign archive produced by `export_sovereign_archive` or
+/// `export_sovereign_archive_with_config` into `data_dir` (and `config_dir` for `config/*`
+/// entries) with `0600` file permissions.
+pub fn import_sovereign_archive(
+    archive_path: &Path,
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+    passphrase: &str,
+    force: bool,
+) -> Result<ImportReport> {
+    let payload = decrypt_sovereign_archive(archive_path, passphrase)?;
+    let mut files_restored = 0usize;
+    let mut files_skipped = 0usize;
+    let mut total_bytes_restored = 0u64;
+
+    for entry in &payload.entries {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(entry.contents_b64.trim())
+            .with_context(|| {
+                format!(
+                    "Invalid base64 payload for archive entry '{}'",
+                    entry.relative_path
+                )
+            })?;
+
+        let dest = if let Some(cfg_rel) = entry.relative_path.strip_prefix("config/") {
+            let rel_path = Path::new(cfg_rel);
+            if !is_safe_relative_path(rel_path) || cfg_rel.is_empty() {
+                bail!("Unsafe config path '{}' in archive", entry.relative_path);
+            }
+            match config_dir {
+                Some(cdir) => cdir.join(rel_path),
+                None => data_dir.join(&entry.relative_path),
+            }
+        } else {
+            data_dir.join(&entry.relative_path)
+        };
+
+        if dest.exists() && !force {
+            files_skipped += 1;
+            continue;
+        }
+        write_bytes_atomically_0600(&dest, &bytes)?;
+        files_restored += 1;
+        total_bytes_restored += bytes.len() as u64;
+    }
+
+    Ok(ImportReport {
+        archive_path: archive_path.to_path_buf(),
+        files_restored,
+        files_skipped,
+        total_bytes_restored,
+    })
+}
+
+fn write_encrypted_archive(
+    raw_files: Vec<(String, Vec<u8>)>,
+    total_plaintext_bytes: u64,
+    output_path: &Path,
+    passphrase: &str,
+) -> Result<ExportReport> {
     let entries = raw_files
         .into_iter()
         .map(|(relative_path, data)| ArchiveEntry {
@@ -546,6 +660,42 @@ pub fn export_sovereign_archive(
         total_plaintext_bytes,
         archive_bytes: encoded.len() as u64,
     })
+}
+
+/// Export local Fylgia state under `data_dir` (config, memory, spend, audit,
+/// device keys, peer lists) into a single ChaCha20-Poly1305 encrypted archive
+/// (`0600` permissions) keyed from `passphrase`.
+pub fn export_sovereign_archive(
+    data_dir: &Path,
+    output_path: &Path,
+    passphrase: &str,
+) -> Result<ExportReport> {
+    if passphrase.is_empty() {
+        bail!("Export passphrase cannot be empty");
+    }
+    if !data_dir.exists() || !data_dir.is_dir() {
+        bail!(
+            "Export source directory does not exist or is not a directory: {}",
+            data_dir.display()
+        );
+    }
+
+    let excluded_output = output_path
+        .canonicalize()
+        .ok()
+        .or_else(|| Some(output_path.to_path_buf()));
+
+    let mut raw_files = Vec::new();
+    let mut total_plaintext_bytes = 0u64;
+    collect_archive_files(
+        data_dir,
+        data_dir,
+        excluded_output.as_deref(),
+        &mut raw_files,
+        &mut total_plaintext_bytes,
+    )?;
+
+    write_encrypted_archive(raw_files, total_plaintext_bytes, output_path, passphrase)
 }
 
 /// Decrypt and authenticate a sovereign archive produced by [`export_sovereign_archive`].
@@ -933,6 +1083,77 @@ mod tests {
         assert!(!paths.memory_journal.as_ref().unwrap().exists());
         assert!(!paths.spend_ledger.as_ref().unwrap().exists());
         assert!(!paths.trusted_peers.as_ref().unwrap().exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint1_export_nuke_import_roundtrip_with_config_and_cloud_spend() {
+        let dir = std::env::temp_dir().join(format!("fylgia-s1-sov-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let cfg_dir = dir.join("config");
+        let restore_data = dir.join("restored_data");
+        let restore_cfg = dir.join("restored_config");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        std::fs::write(data_dir.join("cloud_spend.json"), "{\"days\":{}}\n").unwrap();
+        std::fs::write(data_dir.join("audit.jsonl"), "{\"event\":\"ok\"}\n").unwrap();
+        std::fs::write(data_dir.join("memory.jsonl"), "{\"id\":\"m1\"}\n").unwrap();
+        std::fs::write(data_dir.join("device_key"), b"secret-key-bytes").unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "[proxy]\nenabled = true\n").unwrap();
+        std::fs::write(cfg_dir.join("proxy.token"), "tok-123").unwrap();
+        std::fs::write(cfg_dir.join("env"), "FYLGIA_PROXY_API_KEY=tok-123\n").unwrap();
+
+        let archive = dir.join("backup.fylgia.enc");
+        let exp = export_sovereign_archive_with_config(
+            &[data_dir.as_path()],
+            Some(cfg_dir.as_path()),
+            &archive,
+            "correct-horse-battery",
+        )
+        .unwrap();
+        assert_eq!(exp.files_exported, 7);
+
+        // Nuke wipes cloud_spend.json, audit.jsonl, config.toml, proxy.token, env, memory.jsonl, device_key!
+        let paths = NukePaths::from_dirs(&data_dir, &cfg_dir);
+        let nuked = nuke_local_state(&paths, false).unwrap();
+        assert_eq!(nuked.wiped_count, 7);
+        assert!(!data_dir.join("cloud_spend.json").exists());
+        assert!(!data_dir.join("audit.jsonl").exists());
+        assert!(!cfg_dir.join("config.toml").exists());
+
+        // Import restores all 7 files cleanly into separate dirs with 0600 permissions.
+        let imp = import_sovereign_archive(
+            &archive,
+            &restore_data,
+            Some(&restore_cfg),
+            "correct-horse-battery",
+            false,
+        )
+        .unwrap();
+        assert_eq!(imp.files_restored, 7);
+        assert_eq!(imp.files_skipped, 0);
+        assert_eq!(
+            std::fs::read_to_string(restore_data.join("cloud_spend.json")).unwrap(),
+            "{\"days\":{}}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(restore_cfg.join("proxy.token")).unwrap(),
+            "tok-123"
+        );
+
+        // Re-importing without --force skips existing files safely.
+        let imp2 = import_sovereign_archive(
+            &archive,
+            &restore_data,
+            Some(&restore_cfg),
+            "correct-horse-battery",
+            false,
+        )
+        .unwrap();
+        assert_eq!(imp2.files_restored, 0);
+        assert_eq!(imp2.files_skipped, 7);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
