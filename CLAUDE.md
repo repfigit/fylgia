@@ -91,15 +91,19 @@ cargo run --bin fylgia -- --dev --verbose
 | Command | Purpose |
 | --- | --- |
 | `fylgia up` | Bootstrap config, proxy token, local/cloud providers, harness wiring, and daemon |
-| `fylgia wire` | Survey and wire installed AI coding harnesses to Fylgia's loopback proxy |
+| `fylgia wire [--diff] [--unwire] [--verify] [--use-env-token]` | Survey, preview diff, verify, reversibly wire, or unwire installed AI coding harnesses |
+| `fylgia ui` | Print/open tokenized loopback Flight Recorder Cockpit (`http://127.0.0.1:<port>/ui`) |
+| `fylgia reload` | Zero-downtime hot-reload of `config.toml` (DLP, ToolFirewall, pricing, org policy bundle) |
 | `fylgia watch [--once] [--json]` | Live flight recorder (daemon status, spend, Agent Bus, locks, audit stream) |
 | `fylgia doctor [--json]` | Comprehensive health & drift check (config, IPC, token perms, bwrap, audit chain, harnesses) |
-| `fylgia status` / `fylgia report` | Live daemon status (with uptime) and daily/monthly spend pacing report |
-| `fylgia approve-spend <id> bump\|cheap\|local\|deny` | Resolve an HTTP 402 spend ceiling or approval pause |
-| `fylgia audit verify\|tail` | Cryptographically verify SHA-256 hash chain or inspect recent audit events |
-| `fylgia memory search\|add\|get\|list\|update\|sync-policy\|forget\|stats` | Manage local-first DLP-redacted memory records |
-| `fylgia bus agents\|register\|send\|inbox\|lock\|unlock\|locks` | Cross-harness agent coordination & advisory workspace locks |
-| `fylgia mcp-server` | Run stdio MCP JSON-RPC 2.0 gateway (delegates to live daemon IPC, falls back to flock store) |
+| `fylgia status` / `fylgia report` | Live daemon status (with uptime) and daily/monthly/model/repo spend pacing report |
+| `fylgia approve-spend <id> bump\|once\|cheap\|local\|deny` | Resolve an HTTP 402 spend ceiling or tool-firewall confirmation pause |
+| `fylgia policy keygen\|sign\|verify\|test` | Manage Ed25519 org policy bundles and dry-run DLP/ToolFirewall rules |
+| `fylgia audit verify\|tail\|replay` | Cryptographically verify SHA-256 hash chain, tail events, or replay against candidate policy |
+| `fylgia memory search\|add\|get\|list\|update\|sync-policy\|forget\|compact\|stats` | Manage local-first DLP-redacted hybrid BM25 + trigram memory records |
+| `fylgia bus agents\|register\|send\|inbox\|lock\|unlock\|locks\|blackboard\|delegate\|delegations\|compact` | Cross-harness agent coordination, Blackboard, ACP delegation & advisory workspace locks |
+| `fylgia mcp-server [--federate] [--enable-exec]` | Run stdio MCP JSON-RPC 2.0 gateway (memory, bus, optional upstream federation & opt-in `fylgia_exec`) |
+| `fylgia mcp-proxy --name <id> -- <cmd>` | Wrap any external stdio MCP server behind DLP, ToolFirewall, Workspace Locks, and audit ledger |
 | `fylgia export` / `fylgia import` / `fylgia nuke` | Encrypted sovereign backup/restore and secure local state wipe |
 
 ---

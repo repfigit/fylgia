@@ -588,10 +588,7 @@ pub fn path_matches_lock(target: &str, lock_resource: &str) -> bool {
         }
     }
     // Also match relative suffix when agent provides absolute path `/repo/src/auth.rs` vs lock `src/auth.rs`.
-    if t.ends_with(&format!("/{l}")) || t.contains(&format!("/{l}/")) {
-        return true;
-    }
-    false
+    t.ends_with(&format!("/{l}")) || t.contains(&format!("/{l}/"))
 }
 
 /// Compute a deterministic SHA-256 fingerprint for a tool invocation (name + normalized arguments),
