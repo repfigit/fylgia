@@ -16,22 +16,46 @@ use crate::protocol::{
 /// Maximum NDJSON frame size in bytes (1 MiB), matching `mycel-runtime`.
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
 
+const FYLGIA_SYSTEM_SOCKET_PATH: &str = "/run/fylgia/runtime.sock";
+const FYLGIA_DEV_SOCKET_PATH: &str = "/tmp/fylgia-dev.sock";
 const SYSTEM_SOCKET_PATH: &str = "/run/mycel/runtime.sock";
 const DEV_SOCKET_PATH: &str = "/tmp/mycel-dev.sock";
 
-/// Resolve the default Unix socket path for `mycel-runtime`.
+/// Resolve the default Unix socket path for `fylgia` (falling back to legacy `mycel-runtime`).
 pub fn default_socket_path() -> String {
-    if let Ok(val) = std::env::var("MYCEL_SOCKET") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    for env_key in ["FYLGIA_SOCKET", "MYCEL_SOCKET"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
     }
 
-    if Path::new(SYSTEM_SOCKET_PATH).exists() {
-        SYSTEM_SOCKET_PATH.to_string()
-    } else {
+    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg_runtime.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed).join("fylgia/runtime.sock");
+            if candidate.exists() {
+                return candidate.to_string_lossy().to_string();
+            }
+        }
+    }
+
+    for candidate in [
+        FYLGIA_SYSTEM_SOCKET_PATH,
+        FYLGIA_DEV_SOCKET_PATH,
+        SYSTEM_SOCKET_PATH,
+    ] {
+        if Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
+    }
+
+    if Path::new(DEV_SOCKET_PATH).exists() {
         DEV_SOCKET_PATH.to_string()
+    } else {
+        FYLGIA_DEV_SOCKET_PATH.to_string()
     }
 }
 
@@ -43,21 +67,25 @@ pub fn token_path_for_socket(socket_path: &str) -> PathBuf {
 /// Dynamically load the auth token for `socket_path` from environment or disk.
 ///
 /// Precedence:
-/// 1. `MYCEL_AUTH_TOKEN` (if non-empty)
-/// 2. `MYCEL_TOKEN_FILE` (if non-empty)
+/// 1. `FYLGIA_AUTH_TOKEN` / `MYCEL_AUTH_TOKEN` (if non-empty)
+/// 2. `FYLGIA_TOKEN_FILE` / `MYCEL_TOKEN_FILE` (if non-empty)
 /// 3. `token_path_for_socket(socket_path)`
 pub fn load_auth_token(socket_path: &str) -> Option<String> {
-    if let Ok(token) = std::env::var("MYCEL_AUTH_TOKEN") {
-        let trimmed = token.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    for env_key in ["FYLGIA_AUTH_TOKEN", "MYCEL_AUTH_TOKEN"] {
+        if let Ok(token) = std::env::var(env_key) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
 
-    if let Ok(token_file) = std::env::var("MYCEL_TOKEN_FILE") {
-        let trimmed = token_file.trim();
-        if !trimmed.is_empty() {
-            return read_trimmed_token(Path::new(trimmed));
+    for env_key in ["FYLGIA_TOKEN_FILE", "MYCEL_TOKEN_FILE"] {
+        if let Ok(token_file) = std::env::var(env_key) {
+            let trimmed = token_file.trim();
+            if !trimmed.is_empty() {
+                return read_trimmed_token(Path::new(trimmed));
+            }
         }
     }
 
@@ -76,9 +104,11 @@ fn read_trimmed_token(path: &Path) -> Option<String> {
 }
 
 fn has_env_auth_token() -> bool {
-    std::env::var("MYCEL_AUTH_TOKEN")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
+    ["FYLGIA_AUTH_TOKEN", "MYCEL_AUTH_TOKEN"].iter().any(|k| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
 }
 
 /// Configuration for `IpcRequestClient`.

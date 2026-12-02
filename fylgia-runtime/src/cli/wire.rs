@@ -57,6 +57,37 @@ pub struct WireArgs {
     /// Limit wiring to specific harness(es) (comma-separated or repeated)
     #[arg(long, value_enum, value_delimiter = ',', num_args = 1..)]
     pub only: Vec<Harness>,
+
+    /// Restore `.fylgia.bak` backups and undo Fylgia wiring for detected/selected harnesses
+    #[arg(long)]
+    pub unwire: bool,
+
+    /// Show a unified before/after diff of planned changes without modifying any files
+    #[arg(long)]
+    pub diff: bool,
+
+    /// Probe http://127.0.0.1:<port>/v1/models after wiring to verify live proxy auth & reachability
+    #[arg(long)]
+    pub verify: bool,
+
+    /// Emit `${FYLGIA_PROXY_API_KEY}` references instead of literal proxy tokens in harness configs
+    #[arg(long)]
+    pub use_env_token: bool,
+}
+
+impl Default for WireArgs {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            yes: false,
+            port: 11435,
+            only: Vec::new(),
+            unwire: false,
+            diff: false,
+            verify: false,
+            use_env_token: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +111,8 @@ pub enum WireOutcome {
     AlreadyWired,
     DryRunCreate,
     DryRunUpdate { backup_path: PathBuf },
+    Restored { backup_path: PathBuf },
+    NoBackup,
     ManualSnippet { snippet: String },
     Failed { error: String },
 }
@@ -92,12 +125,28 @@ pub struct WireEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireDiff {
+    pub path: PathBuf,
+    pub unified_diff: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireReport {
     pub port: u16,
     pub dry_run: bool,
     pub aborted: bool,
     pub entries: Vec<WireEntry>,
     pub mcp_entries: Vec<WireEntry>,
+    pub diffs: Vec<WireDiff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyVerifyReport {
+    pub addr: String,
+    pub models_status: Option<u16>,
+    pub discovery_status: Option<u16>,
+    pub ok: bool,
+    pub detail: String,
 }
 
 struct HarnessSpec {
@@ -1151,12 +1200,172 @@ fn plan_harness(
     }
 }
 
+fn render_simple_unified_diff(path: &Path, before: &str, after: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let p = path.display();
+    let _ = writeln!(out, "--- a/{p}");
+    let _ = writeln!(out, "+++ b/{p}");
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let max_len = old_lines.len().max(new_lines.len());
+    let mut i = 0;
+    while i < max_len {
+        let old_l = old_lines.get(i).copied();
+        let new_l = new_lines.get(i).copied();
+        if old_l == new_l {
+            if let Some(l) = old_l {
+                let _ = writeln!(out, " {l}");
+            }
+        } else {
+            if let Some(l) = old_l {
+                let _ = writeln!(out, "-{l}");
+            }
+            if let Some(l) = new_l {
+                let _ = writeln!(out, "+{l}");
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn probe_http_get_status(
+    addr: std::net::SocketAddr,
+    path: &str,
+    bearer_token: Option<&str>,
+) -> Result<u16> {
+    use std::io::{Read, Write};
+    let timeout = std::time::Duration::from_secs(3);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .with_context(|| format!("failed to connect to {addr}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let auth_header = bearer_token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_header}Connection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf)?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| anyhow!("invalid HTTP response from {addr}{path}"))?;
+    Ok(status)
+}
+
+/// Probe `http://127.0.0.1:<port>/v1/models` and `/.well-known/fylgia.json` to verify that
+/// the Fylgia loopback proxy is running and accepts the resolved proxy token.
+pub fn verify_loopback_proxy(port: u16, token: &str) -> ProxyVerifyReport {
+    let addr_str = format!("127.0.0.1:{port}");
+    let addr: std::net::SocketAddr = match addr_str.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            return ProxyVerifyReport {
+                addr: addr_str,
+                models_status: None,
+                discovery_status: None,
+                ok: false,
+                detail: format!("invalid loopback address: {e}"),
+            }
+        }
+    };
+    let discovery_status = probe_http_get_status(addr, "/.well-known/fylgia.json", None).ok();
+    match probe_http_get_status(addr, "/v1/models", Some(token)) {
+        Ok(200) => ProxyVerifyReport {
+            addr: addr_str,
+            models_status: Some(200),
+            discovery_status,
+            ok: true,
+            detail: "Fylgia loopback proxy is reachable and accepted the proxy token".to_string(),
+        },
+        Ok(401) => ProxyVerifyReport {
+            addr: addr_str,
+            models_status: Some(401),
+            discovery_status,
+            ok: false,
+            detail: "Proxy reachable but rejected proxy token (HTTP 401). Check ~/.config/fylgia/proxy.token or FYLGIA_PROXY_API_KEY.".to_string(),
+        },
+        Ok(code) => ProxyVerifyReport {
+            addr: addr_str,
+            models_status: Some(code),
+            discovery_status,
+            ok: false,
+            detail: format!("Proxy returned unexpected HTTP {code} for /v1/models"),
+        },
+        Err(e) => ProxyVerifyReport {
+            addr: addr_str,
+            models_status: None,
+            discovery_status,
+            ok: false,
+            detail: format!("Could not reach Fylgia proxy ({e}). Is `fylgia serve` running?"),
+        },
+    }
+}
+
+fn restore_from_backup(
+    target_path: &Path,
+    dry_run: bool,
+    collect_diff: bool,
+    diffs: &mut Vec<WireDiff>,
+) -> WireOutcome {
+    let backup_path = backup_path_for(target_path);
+    if !backup_path.exists() {
+        return WireOutcome::NoBackup;
+    }
+    let backup_content = match std::fs::read_to_string(&backup_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return WireOutcome::Failed {
+                error: format!("failed to read backup '{}': {e}", backup_path.display()),
+            };
+        }
+    };
+    if collect_diff {
+        let current = std::fs::read_to_string(target_path).unwrap_or_default();
+        diffs.push(WireDiff {
+            path: target_path.to_path_buf(),
+            unified_diff: render_simple_unified_diff(target_path, &current, &backup_content),
+        });
+    }
+    if dry_run {
+        return WireOutcome::DryRunUpdate { backup_path };
+    }
+    let backup_is_secret = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&backup_path)
+                .map(|m| (m.permissions().mode() & 0o077) == 0)
+                .unwrap_or(true)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if let Err(e) = write_config_file(target_path, &backup_content, backup_is_secret) {
+        return WireOutcome::Failed {
+            error: format!("failed to restore '{}': {e}", target_path.display()),
+        };
+    }
+    let _ = std::fs::remove_file(&backup_path);
+    WireOutcome::Restored { backup_path }
+}
+
 fn apply_planned_write(
     target_path: &Path,
     existing_content: Option<&str>,
     exists: bool,
     planned: PlannedWrite,
     dry_run: bool,
+    collect_diff: bool,
+    diffs: &mut Vec<WireDiff>,
 ) -> WireOutcome {
     match planned {
         PlannedWrite::Unchanged => WireOutcome::AlreadyWired,
@@ -1165,6 +1374,13 @@ fn apply_planned_write(
             content,
             contains_secret,
         } => {
+            if collect_diff {
+                let before = existing_content.unwrap_or("");
+                diffs.push(WireDiff {
+                    path: target_path.to_path_buf(),
+                    unified_diff: render_simple_unified_diff(target_path, before, &content),
+                });
+            }
             if dry_run {
                 if exists {
                     WireOutcome::DryRunUpdate {
@@ -1217,6 +1433,8 @@ where
         bail!("--port must be between 1 and 65535");
     }
 
+    let effective_dry_run = args.dry_run || args.diff;
+
     let targets: Vec<DetectedHarness> = if args.only.is_empty() {
         detect_installed_harnesses(home_dir, path_env)
     } else {
@@ -1245,20 +1463,85 @@ where
     if targets.is_empty() {
         return Ok(WireReport {
             port: args.port,
-            dry_run: args.dry_run,
+            dry_run: effective_dry_run,
             aborted: false,
             entries: Vec::new(),
             mcp_entries: Vec::new(),
+            diffs: Vec::new(),
         });
     }
 
-    let proxy_token = if targets.iter().any(|t| !is_mcp_only_harness(t.harness)) {
+    if args.unwire {
+        let mut entries = Vec::with_capacity(targets.len());
+        let mut mcp_entries = Vec::new();
+        let mut diffs = Vec::new();
+        let mut restored_paths = HashSet::new();
+
+        for target in targets {
+            if is_mcp_only_harness(target.harness) {
+                let mcp_path = mcp_target_path(target.harness, home_dir)
+                    .unwrap_or_else(|| target.target_path.clone());
+                let outcome = if restored_paths.insert(mcp_path.clone()) {
+                    restore_from_backup(&mcp_path, effective_dry_run, args.diff, &mut diffs)
+                } else {
+                    WireOutcome::NoBackup
+                };
+                mcp_entries.push(WireEntry {
+                    harness: target.harness,
+                    target_path: mcp_path,
+                    outcome,
+                });
+                continue;
+            }
+            let outcome = if target.harness == Harness::Cline {
+                WireOutcome::NoBackup
+            } else if restored_paths.insert(target.target_path.clone()) {
+                restore_from_backup(
+                    &target.target_path,
+                    effective_dry_run,
+                    args.diff,
+                    &mut diffs,
+                )
+            } else {
+                WireOutcome::NoBackup
+            };
+            entries.push(WireEntry {
+                harness: target.harness,
+                target_path: target.target_path.clone(),
+                outcome,
+            });
+            if let Some(mcp_path) = mcp_target_path(target.harness, home_dir) {
+                if mcp_path != target.target_path && restored_paths.insert(mcp_path.clone()) {
+                    let mcp_outcome =
+                        restore_from_backup(&mcp_path, effective_dry_run, args.diff, &mut diffs);
+                    mcp_entries.push(WireEntry {
+                        harness: target.harness,
+                        target_path: mcp_path,
+                        outcome: mcp_outcome,
+                    });
+                }
+            }
+        }
+
+        return Ok(WireReport {
+            port: args.port,
+            dry_run: effective_dry_run,
+            aborted: false,
+            entries,
+            mcp_entries,
+            diffs,
+        });
+    }
+
+    let proxy_token = if args.use_env_token {
+        "${FYLGIA_PROXY_API_KEY}".to_string()
+    } else if targets.iter().any(|t| !is_mcp_only_harness(t.harness)) {
         resolve_proxy_token_for_wire(home_dir, &env)?.0
     } else {
         String::new()
     };
 
-    let interactive = is_tty && !args.yes && !args.dry_run;
+    let interactive = is_tty && !args.yes && !effective_dry_run;
     if interactive {
         let names: Vec<&str> = targets.iter().map(|t| t.harness.as_str()).collect();
         writeln!(prompt_out, "Detected harnesses:")?;
@@ -1279,16 +1562,18 @@ where
         if !confirmed {
             return Ok(WireReport {
                 port: args.port,
-                dry_run: args.dry_run,
+                dry_run: effective_dry_run,
                 aborted: true,
                 entries: Vec::new(),
                 mcp_entries: Vec::new(),
+                diffs: Vec::new(),
             });
         }
     }
 
     let mut entries = Vec::with_capacity(targets.len());
     let mut mcp_entries = Vec::new();
+    let mut diffs = Vec::new();
 
     for target in targets {
         if is_mcp_only_harness(target.harness) {
@@ -1328,7 +1613,9 @@ where
                     mcp_existing.as_deref(),
                     mcp_exists,
                     planned,
-                    args.dry_run,
+                    effective_dry_run,
+                    args.diff,
+                    &mut diffs,
                 ),
                 Err(e) => WireOutcome::Failed {
                     error: e.to_string(),
@@ -1368,13 +1655,26 @@ where
             args.port,
             &proxy_token,
         ) {
-            Ok(planned) => apply_planned_write(
-                &target.target_path,
-                existing_content.as_deref(),
-                exists,
-                planned,
-                args.dry_run,
-            ),
+            Ok(mut planned) => {
+                if args.use_env_token {
+                    if let PlannedWrite::Write {
+                        ref mut contains_secret,
+                        ..
+                    } = planned
+                    {
+                        *contains_secret = false;
+                    }
+                }
+                apply_planned_write(
+                    &target.target_path,
+                    existing_content.as_deref(),
+                    exists,
+                    planned,
+                    effective_dry_run,
+                    args.diff,
+                    &mut diffs,
+                )
+            }
             Err(e) => WireOutcome::Failed {
                 error: e.to_string(),
             },
@@ -1420,7 +1720,9 @@ where
                     mcp_existing.as_deref(),
                     mcp_exists,
                     planned,
-                    args.dry_run,
+                    effective_dry_run,
+                    args.diff,
+                    &mut diffs,
                 ),
                 Err(e) => WireOutcome::Failed {
                     error: e.to_string(),
@@ -1442,10 +1744,11 @@ where
 
     Ok(WireReport {
         port: args.port,
-        dry_run: args.dry_run,
+        dry_run: effective_dry_run,
         aborted: false,
         entries,
         mcp_entries,
+        diffs,
     })
 }
 
@@ -1505,6 +1808,19 @@ pub fn format_wire_report(report: &WireReport) -> String {
                     backup_path.display()
                 );
             }
+            WireOutcome::Restored { backup_path } => {
+                let _ = writeln!(
+                    out,
+                    "[unwired] {name} -> {target} (restored from {})",
+                    backup_path.display()
+                );
+            }
+            WireOutcome::NoBackup => {
+                let _ = writeln!(
+                    out,
+                    "[skip] {name} -> {target} (no .fylgia.bak backup found)"
+                );
+            }
             WireOutcome::ManualSnippet { snippet } => {
                 let _ = writeln!(
                     out,
@@ -1557,6 +1873,19 @@ pub fn format_wire_report(report: &WireReport) -> String {
                     backup_path.display()
                 );
             }
+            WireOutcome::Restored { backup_path } => {
+                let _ = writeln!(
+                    out,
+                    "[unwired] {name} (mcp) -> {target} (restored from {})",
+                    backup_path.display()
+                );
+            }
+            WireOutcome::NoBackup => {
+                let _ = writeln!(
+                    out,
+                    "[skip] {name} (mcp) -> {target} (no .fylgia.bak backup found)"
+                );
+            }
             WireOutcome::ManualSnippet { .. } => {}
             WireOutcome::Failed { error } => {
                 let _ = writeln!(out, "[mcp-error] {name} -> {target} ({error})");
@@ -1591,6 +1920,10 @@ pub fn format_wire_report(report: &WireReport) -> String {
         let _ = writeln!(out, "\n{snippet}");
     }
 
+    for d in &report.diffs {
+        let _ = writeln!(out, "\n{}", d.unified_diff.trim_end());
+    }
+
     out
 }
 
@@ -1623,6 +1956,23 @@ pub fn cmd_wire(args: &WireArgs) -> Result<()> {
         .count();
     if failed_count > 0 {
         bail!("{failed_count} harness(es) failed to wire");
+    }
+
+    if args.verify {
+        let (tok, _) = resolve_proxy_token_for_wire(&home_dir, &|k| std::env::var(k).ok())?;
+        let probe = verify_loopback_proxy(args.port, &tok);
+        if probe.ok {
+            println!(
+                "[verify] OK http://{} (/v1/models=200, discovery={})",
+                probe.addr,
+                probe
+                    .discovery_status
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+        } else {
+            bail!("[verify] FAILED http://{}: {}", probe.addr, probe.detail);
+        }
     }
     Ok(())
 }
@@ -1678,6 +2028,7 @@ mod tests {
                 yes: false,
                 port: 11435,
                 only: Vec::new(),
+                ..WireArgs::default()
             }))
         );
 
@@ -1700,6 +2051,7 @@ mod tests {
                 yes: true,
                 port: 12435,
                 only: vec![Harness::Pi, Harness::ClaudeCode, Harness::Opencode],
+                ..WireArgs::default()
             }))
         );
     }
@@ -1762,6 +2114,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut out = Vec::new();
@@ -1855,6 +2208,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut out = Vec::new();
@@ -1964,6 +2318,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let env = |k: &str| (k == "FYLGIA_PROXY_API_KEY").then(|| token.to_string());
         let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
@@ -2030,6 +2385,7 @@ mod tests {
             yes: false,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         // Even with is_tty=true and stdin containing "n\n", --dry-run must not prompt or write anything
         let mut input = std::io::Cursor::new(b"n\n".to_vec());
@@ -2087,6 +2443,7 @@ mod tests {
             yes: false,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut no_in = std::io::Cursor::new(b"n\n".to_vec());
         let mut no_out = Vec::new();
@@ -2112,6 +2469,7 @@ mod tests {
             yes: false,
             port: 12435,
             only: vec![Harness::Pi],
+            ..WireArgs::default()
         };
         let mut yes_in = std::io::Cursor::new(b"\n".to_vec());
         let mut yes_out = Vec::new();
@@ -2167,6 +2525,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut out = Vec::new();
@@ -2272,6 +2631,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut dry_in = std::io::Cursor::new(Vec::<u8>::new());
         let mut dry_out = Vec::new();
@@ -2309,6 +2669,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
         let mut out1 = Vec::new();
@@ -2448,6 +2809,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
         let mut out1 = Vec::new();
@@ -2582,6 +2944,7 @@ mod tests {
                     Harness::Agy,
                     Harness::Kiro,
                 ],
+                ..WireArgs::default()
             }))
         );
 
@@ -2762,6 +3125,7 @@ mod tests {
             yes: true,
             port: 11435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
         let mut out1 = Vec::new();
@@ -2901,6 +3265,7 @@ mod tests {
             yes: true,
             port: 12435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut dry_in = std::io::Cursor::new(Vec::<u8>::new());
         let mut dry_out = Vec::new();
@@ -2930,6 +3295,7 @@ mod tests {
             yes: true,
             port: 12435,
             only: Vec::new(),
+            ..WireArgs::default()
         };
         let mut in1 = std::io::Cursor::new(Vec::<u8>::new());
         let mut out1 = Vec::new();
@@ -3077,6 +3443,136 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&kimi_alt).unwrap()).unwrap();
         assert_eq!(kimi_v["mcpServers"]["other"]["command"], "x");
         assert_eq!(kimi_v["mcpServers"]["fylgia"]["command"], "fylgia");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sprint4_wire_diff_use_env_token_unwire_and_live_verify() {
+        let root = make_temp_dir("sprint4-reversible");
+        let home = root.join("home");
+        let token = "fylgia_local_sprint4_tok_1234567890";
+        seed_proxy_token(&home, token);
+
+        // Seed existing Claude settings & MCP files
+        let claude_settings = home.join(".claude/settings.json");
+        std::fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
+        let orig_settings = "{\"theme\":\"dark\"}\n";
+        std::fs::write(&claude_settings, orig_settings).unwrap();
+
+        let claude_mcp = home.join(".claude.json");
+        let orig_mcp = "{\"mcpServers\":{\"existing\":{\"command\":\"x\"}}}\n";
+        std::fs::write(&claude_mcp, orig_mcp).unwrap();
+
+        // 1. --diff + --use-env-token previews unified diff without modifying files
+        let diff_args = WireArgs {
+            diff: true,
+            use_env_token: true,
+            yes: true,
+            port: 11435,
+            only: vec![Harness::ClaudeCode],
+            ..WireArgs::default()
+        };
+        let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let diff_rep =
+            execute_wire_with(&diff_args, &home, None, false, |_| None, &mut inp, &mut out)
+                .unwrap();
+        assert!(diff_rep.dry_run);
+        assert!(!diff_rep.diffs.is_empty());
+        let diff_text = format_wire_report(&diff_rep);
+        assert!(diff_text.contains("--- a/"));
+        assert!(diff_text.contains("+++ b/"));
+        assert!(diff_text.contains("${FYLGIA_PROXY_API_KEY}"));
+        assert!(!diff_text.contains(token));
+        // Original files untouched
+        assert_eq!(
+            std::fs::read_to_string(&claude_settings).unwrap(),
+            orig_settings
+        );
+
+        // 2. Wire with --use-env-token writes env var reference instead of literal token + creates backups
+        let wire_args = WireArgs {
+            use_env_token: true,
+            yes: true,
+            port: 11435,
+            only: vec![Harness::ClaudeCode],
+            ..WireArgs::default()
+        };
+        let wired = execute_wire_with(&wire_args, &home, None, false, |_| None, &mut inp, &mut out)
+            .unwrap();
+        assert!(matches!(
+            wired.entries[0].outcome,
+            WireOutcome::Updated { .. }
+        ));
+        let wired_content = std::fs::read_to_string(&claude_settings).unwrap();
+        assert!(wired_content.contains("${FYLGIA_PROXY_API_KEY}"));
+        assert!(!wired_content.contains(token));
+        assert!(backup_path_for(&claude_settings).exists());
+        assert!(backup_path_for(&claude_mcp).exists());
+
+        // 3. --unwire restores exact original files and removes .fylgia.bak
+        let unwire_args = WireArgs {
+            unwire: true,
+            yes: true,
+            port: 11435,
+            only: vec![Harness::ClaudeCode],
+            ..WireArgs::default()
+        };
+        let unwired = execute_wire_with(
+            &unwire_args,
+            &home,
+            None,
+            false,
+            |_| None,
+            &mut inp,
+            &mut out,
+        )
+        .unwrap();
+        assert!(matches!(
+            unwired.entries[0].outcome,
+            WireOutcome::Restored { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&claude_settings).unwrap(),
+            orig_settings
+        );
+        assert_eq!(std::fs::read_to_string(&claude_mcp).unwrap(), orig_mcp);
+        assert!(!backup_path_for(&claude_settings).exists());
+        assert!(!backup_path_for(&claude_mcp).exists());
+
+        // 4. verify_loopback_proxy against mock TCP listener validates auth + discovery
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_tok = token.to_string();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /.well-known/fylgia.json")
+                    || req.contains(&format!("Bearer {expected_tok}"))
+                {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let ok_rep = verify_loopback_proxy(port, token);
+        assert!(ok_rep.ok, "expected ok probe: {ok_rep:?}");
+        assert_eq!(ok_rep.models_status, Some(200));
+        assert_eq!(ok_rep.discovery_status, Some(200));
+
+        let bad_rep = verify_loopback_proxy(port, "wrong-token");
+        assert!(!bad_rep.ok);
+        assert_eq!(bad_rep.models_status, Some(401));
+        let _ = srv.join();
 
         let _ = std::fs::remove_dir_all(&root);
     }

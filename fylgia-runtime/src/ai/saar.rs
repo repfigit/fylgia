@@ -267,6 +267,14 @@ pub struct BanditOutcome {
     pub cost_usd: f64,
 }
 
+/// Observed latency / throughput telemetry for a completed request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BanditTelemetry {
+    pub ttft_ms: Option<u64>,
+    pub latency_ms: Option<u64>,
+    pub tokens_per_sec: Option<f64>,
+}
+
 /// Per-`(CodingPhase, model_id)` EWMA stats stored locally in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BanditArmStats {
@@ -275,9 +283,15 @@ pub struct BanditArmStats {
     pub samples: u64,
     pub successes: u64,
     pub failures_or_escalations: u64,
+    #[serde(default)]
+    pub ewma_ttft_ms: f64,
+    #[serde(default)]
+    pub ewma_latency_ms: f64,
+    #[serde(default)]
+    pub ewma_tokens_per_sec: f64,
 }
 
-/// Layer 5: strictly local, in-memory EWMA bandit tracker per `(CodingPhase, model_id)`.
+/// Layer 5: strictly local, in-memory EWMA + UCB1 bandit tracker per `(CodingPhase, model_id)`.
 #[derive(Debug, Clone)]
 pub struct LocalBanditTracker {
     alpha: f64,
@@ -299,6 +313,16 @@ impl LocalBanditTracker {
     }
 
     pub fn update(&mut self, phase: CodingPhase, model_id: &str, outcome: BanditOutcome) {
+        self.update_with_telemetry(phase, model_id, outcome, None);
+    }
+
+    pub fn update_with_telemetry(
+        &mut self,
+        phase: CodingPhase,
+        model_id: &str,
+        outcome: BanditOutcome,
+        telemetry: Option<BanditTelemetry>,
+    ) {
         let model = model_id.trim();
         if model.is_empty() {
             return;
@@ -323,10 +347,37 @@ impl LocalBanditTracker {
         let key = (phase, model.to_string());
         let is_clean_success = outcome.first_try_success && !outcome.escalated && !outcome.errored;
 
+        let ttft_val = telemetry.and_then(|t| t.ttft_ms).map(|v| v as f64);
+        let lat_val = telemetry.and_then(|t| t.latency_ms).map(|v| v as f64);
+        let tps_val = telemetry
+            .and_then(|t| t.tokens_per_sec)
+            .filter(|v| v.is_finite() && *v > 0.0);
+
         match self.arms.get_mut(&key) {
             Some(entry) => {
                 entry.ewma_score = self.alpha * reward + (1.0 - self.alpha) * entry.ewma_score;
                 entry.ewma_cost_usd = self.alpha * cost + (1.0 - self.alpha) * entry.ewma_cost_usd;
+                if let Some(ttft) = ttft_val {
+                    entry.ewma_ttft_ms = if entry.ewma_ttft_ms <= 0.0 {
+                        ttft
+                    } else {
+                        self.alpha * ttft + (1.0 - self.alpha) * entry.ewma_ttft_ms
+                    };
+                }
+                if let Some(lat) = lat_val {
+                    entry.ewma_latency_ms = if entry.ewma_latency_ms <= 0.0 {
+                        lat
+                    } else {
+                        self.alpha * lat + (1.0 - self.alpha) * entry.ewma_latency_ms
+                    };
+                }
+                if let Some(tps) = tps_val {
+                    entry.ewma_tokens_per_sec = if entry.ewma_tokens_per_sec <= 0.0 {
+                        tps
+                    } else {
+                        self.alpha * tps + (1.0 - self.alpha) * entry.ewma_tokens_per_sec
+                    };
+                }
                 entry.samples += 1;
                 if is_clean_success {
                     entry.successes += 1;
@@ -343,6 +394,9 @@ impl LocalBanditTracker {
                         samples: 1,
                         successes: u64::from(is_clean_success),
                         failures_or_escalations: u64::from(!is_clean_success),
+                        ewma_ttft_ms: ttft_val.unwrap_or(0.0),
+                        ewma_latency_ms: lat_val.unwrap_or(0.0),
+                        ewma_tokens_per_sec: tps_val.unwrap_or(0.0),
                     },
                 );
             }
@@ -361,8 +415,14 @@ impl LocalBanditTracker {
             .copied()
     }
 
+    /// Snapshot all tracked `(phase, model)` arms for observability endpoints.
+    pub fn snapshot(&self) -> BTreeMap<String, BanditArmStats> {
+        self.to_persisted().arms
+    }
+
     /// Pick the highest-scoring candidate model for `phase` if at least one candidate
     /// has at least `min_samples` observations.
+    #[allow(dead_code)]
     pub fn best_model<'a>(
         &self,
         phase: CodingPhase,
@@ -381,6 +441,48 @@ impl LocalBanditTracker {
             }
         }
         best.map(|(m, _)| m)
+    }
+
+    /// Select the best candidate model for `phase` using Upper Confidence Bound (UCB1)
+    /// exploration (`ewma_score + c * sqrt(ln(total_samples + 1) / arm_samples)`),
+    /// preventing permanent greedy lock-in once `min_samples` are observed on all arms.
+    pub fn ucb1_select_model<'a>(
+        &self,
+        phase: CodingPhase,
+        candidates: &'a [String],
+        min_samples: u64,
+        exploration_c: f64,
+    ) -> Option<(&'a str, f64)> {
+        let mut total_samples: u64 = 0;
+        let mut observed: Vec<(&'a str, BanditArmStats)> = Vec::new();
+        for cand in candidates {
+            if let Some(st) = self.stats(phase, cand) {
+                total_samples = total_samples.saturating_add(st.samples);
+                if st.samples >= min_samples {
+                    observed.push((cand.as_str(), st));
+                }
+            }
+        }
+        if observed.is_empty() {
+            return None;
+        }
+        let log_total = ((total_samples.max(1) as f64) + 1.0).ln();
+        let mut best: Option<(&'a str, f64)> = None;
+        for (cand, st) in observed {
+            let bonus = exploration_c * (log_total / (st.samples.max(1) as f64)).sqrt();
+            // Mild latency tie-breaker (up to -0.03 for very slow arms > 10s TTFT).
+            let latency_penalty = if st.ewma_ttft_ms > 0.0 {
+                ((st.ewma_ttft_ms / 10_000.0) * 0.03).min(0.03)
+            } else {
+                0.0
+            };
+            let ucb = st.ewma_score + bonus - latency_penalty;
+            match best {
+                Some((_, best_ucb)) if ucb <= best_ucb => {}
+                _ => best = Some((cand, ucb)),
+            }
+        }
+        best
     }
 
     fn to_persisted(&self) -> PersistedBanditStore {
@@ -442,6 +544,10 @@ pub struct SaarDecision {
     pub downshifted: bool,
     pub sensitive_blocked: bool,
     pub pinned_provider_model: Option<(String, String)>,
+    /// Delayed credit assignment: when Layer 4 escalates due to a verification failure
+    /// or repeated tool-call loop, records the *preceding* turn's `(CodingPhase, model)`
+    /// so the failing model is penalized instead of the stronger model escalated to.
+    pub penalize_prev_arm: Option<(CodingPhase, String)>,
     pub signals: RequestSignals,
 }
 
@@ -637,6 +743,7 @@ impl SaarRouter {
                 downshifted: base.downshifted,
                 sensitive_blocked: true,
                 pinned_provider_model: None,
+                penalize_prev_arm: None,
                 signals,
             };
         }
@@ -654,6 +761,7 @@ impl SaarRouter {
                 downshifted: base.downshifted,
                 sensitive_blocked: false,
                 pinned_provider_model: None,
+                penalize_prev_arm: None,
                 signals,
             };
         }
@@ -679,6 +787,7 @@ impl SaarRouter {
                 downshifted: base.downshifted,
                 sensitive_blocked: false,
                 pinned_provider_model: None,
+                penalize_prev_arm: None,
                 signals,
             };
         }
@@ -698,6 +807,10 @@ impl SaarRouter {
             if let Some(esc_tier) =
                 escalate_available_tier(start_tier, peer_local_available, cloud_available)
             {
+                let penalize_prev_arm = prev
+                    .as_ref()
+                    .filter(|s| !s.model.trim().is_empty())
+                    .map(|s| (s.last_phase, s.model.clone()));
                 return SaarDecision {
                     session_key,
                     phase: signals.phase,
@@ -707,6 +820,7 @@ impl SaarRouter {
                     downshifted: false,
                     sensitive_blocked: false,
                     pinned_provider_model: None,
+                    penalize_prev_arm,
                     signals,
                 };
             }
@@ -726,6 +840,7 @@ impl SaarRouter {
                         sensitive_blocked: false,
                         pinned_provider_model: (!s.provider.is_empty() && !s.model.is_empty())
                             .then(|| (s.provider.clone(), s.model.clone())),
+                        penalize_prev_arm: None,
                         signals,
                     };
                 }
@@ -740,6 +855,7 @@ impl SaarRouter {
                         sensitive_blocked: false,
                         pinned_provider_model: (!s.provider.is_empty() && !s.model.is_empty())
                             .then(|| (s.provider.clone(), s.model.clone())),
+                        penalize_prev_arm: None,
                         signals,
                     };
                 }
@@ -760,7 +876,8 @@ impl SaarRouter {
             candidate_downshifted = false;
         }
 
-        // Layer 5: Local Sovereign Bandit refinement when unlocked, unpinned, and pacing is Normal.
+        // Layer 5: Local Sovereign Bandit refinement (UCB1 exploration) when unlocked, unpinned,
+        // and pacing is Normal.
         if !dlp_restricted
             && cloud_available
             && pacing == BudgetPacingState::Normal
@@ -778,19 +895,32 @@ impl SaarRouter {
                 } else {
                     &frontier_model
                 };
-                if let Some(best) = guard.bandit.best_model(signals.phase, &cands, 3) {
+                if let Some((best, best_ucb)) =
+                    guard
+                        .bandit
+                        .ucb1_select_model(signals.phase, &cands, 3, 0.25)
+                {
                     if best != current_model {
-                        let best_score = guard.bandit.score(signals.phase, best).unwrap_or(0.0);
                         let cur_stats = guard.bandit.stats(signals.phase, current_model);
-                        if cur_stats
-                            .is_some_and(|s| s.samples >= 3 && best_score >= s.ewma_score + 0.05)
-                        {
-                            candidate_tier = if best == cheap_model {
-                                ModelTier::Cheap
-                            } else {
-                                ModelTier::Frontier
-                            };
-                            candidate_downshifted = candidate_tier == ModelTier::Cheap;
+                        if let Some(cs) = cur_stats {
+                            let total_s = cands
+                                .iter()
+                                .filter_map(|c| guard.bandit.stats(signals.phase, c))
+                                .map(|s| s.samples)
+                                .sum::<u64>()
+                                .max(1);
+                            let cur_ucb = cs.ewma_score
+                                + 0.25
+                                    * (((total_s as f64) + 1.0).ln() / (cs.samples.max(1) as f64))
+                                        .sqrt();
+                            if cs.samples >= 3 && best_ucb >= cur_ucb + 0.05 {
+                                candidate_tier = if best == cheap_model {
+                                    ModelTier::Cheap
+                                } else {
+                                    ModelTier::Frontier
+                                };
+                                candidate_downshifted = candidate_tier == ModelTier::Cheap;
+                            }
                         }
                     }
                 }
@@ -822,6 +952,7 @@ impl SaarRouter {
                         sensitive_blocked: false,
                         pinned_provider_model: (!s.provider.is_empty() && !s.model.is_empty())
                             .then(|| (s.provider.clone(), s.model.clone())),
+                        penalize_prev_arm: None,
                         signals,
                     };
                 }
@@ -837,8 +968,18 @@ impl SaarRouter {
             downshifted: candidate_downshifted,
             sensitive_blocked: false,
             pinned_provider_model: None,
+            penalize_prev_arm: None,
             signals,
         }
+    }
+
+    /// Snapshot all tracked bandit arms for observability / Cockpit API.
+    pub fn bandit_snapshot(&self) -> BTreeMap<String, BanditArmStats> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.bandit.snapshot()
     }
 
     /// Record the outcome of an executed request into both Layer 1 (`SaarSessionStore`)
@@ -856,7 +997,7 @@ impl SaarRouter {
         errored: bool,
         cost_usd: f64,
     ) {
-        self.record_outcome_at(
+        self.record_outcome_with_telemetry(
             client_id,
             decision,
             tier,
@@ -866,6 +1007,36 @@ impl SaarRouter {
             response_id,
             errored,
             cost_usd,
+            None,
+        );
+    }
+
+    /// Record outcome with observed latency/throughput telemetry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_outcome_with_telemetry(
+        &self,
+        client_id: &str,
+        decision: &SaarDecision,
+        tier: ModelTier,
+        provider: &str,
+        model: &str,
+        est_input_tokens: usize,
+        response_id: Option<&str>,
+        errored: bool,
+        cost_usd: f64,
+        telemetry: Option<BanditTelemetry>,
+    ) {
+        self.record_outcome_at_with_telemetry(
+            client_id,
+            decision,
+            tier,
+            provider,
+            model,
+            est_input_tokens,
+            response_id,
+            errored,
+            cost_usd,
+            telemetry,
             Instant::now(),
         );
     }
@@ -884,6 +1055,36 @@ impl SaarRouter {
         cost_usd: f64,
         now: Instant,
     ) {
+        self.record_outcome_at_with_telemetry(
+            client_id,
+            decision,
+            tier,
+            provider,
+            model,
+            est_input_tokens,
+            response_id,
+            errored,
+            cost_usd,
+            None,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_outcome_at_with_telemetry(
+        &self,
+        client_id: &str,
+        decision: &SaarDecision,
+        tier: ModelTier,
+        provider: &str,
+        model: &str,
+        est_input_tokens: usize,
+        response_id: Option<&str>,
+        errored: bool,
+        cost_usd: f64,
+        telemetry: Option<BanditTelemetry>,
+        now: Instant,
+    ) {
         let norm_client = spend::normalize_client_id(client_id);
         let key = (norm_client, decision.session_key.clone());
 
@@ -892,15 +1093,32 @@ impl SaarRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        guard.bandit.update(
+        // Delayed Turn-N+1 credit assignment: if this turn escalated due to a verification
+        // failure or repeated tool-call loop from the preceding turn, penalize the *previous*
+        // model that failed — NOT the stronger model escalated to!
+        if let Some((prev_phase, ref prev_model)) = decision.penalize_prev_arm {
+            guard.bandit.update(
+                prev_phase,
+                prev_model,
+                BanditOutcome {
+                    first_try_success: false,
+                    escalated: true,
+                    errored: false,
+                    cost_usd: 0.0,
+                },
+            );
+        }
+
+        guard.bandit.update_with_telemetry(
             decision.phase,
             model,
             BanditOutcome {
-                first_try_success: !errored && !decision.escalated,
-                escalated: decision.escalated,
+                first_try_success: !errored,
+                escalated: false,
                 errored,
                 cost_usd,
             },
+            telemetry,
         );
 
         if !errored {
@@ -2520,6 +2738,7 @@ mod tests {
             downshifted: false,
             sensitive_blocked: false,
             pinned_provider_model: None,
+            penalize_prev_arm: None,
             signals: RequestSignals::default(),
         };
         // Record 4 clean successes for frontier-m and 4 errors for cheap-m on Implement phase.
@@ -2591,5 +2810,166 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint1_v2_delayed_credit_assignment_and_ucb1_telemetry() {
+        let router = SaarRouter::default();
+        let auto = AutoRouter::new(crate::config::MycelConfig::default().router, false, true);
+        let t0 = Instant::now();
+
+        // Turn 1: cheap model runs and returns HTTP 200
+        let p1 = serde_json::json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "implement a parser helper"}]
+        });
+        let d1 = router.decide_at(
+            &auto,
+            "dev-client",
+            ProxyProtocol::OpenAiChat,
+            &p1,
+            Some("sess-credit"),
+            "implement a parser helper",
+            "",
+            None,
+            false,
+            BudgetPacingState::Normal,
+            true,
+            100,
+            200,
+            false,
+            true,
+            DlpAction::Redact,
+            |_| None,
+            t0,
+        );
+        router.record_outcome_at_with_telemetry(
+            "dev-client",
+            &d1,
+            ModelTier::Cheap,
+            "openai",
+            "weak-cheap-model",
+            100,
+            None,
+            false,
+            0.001,
+            Some(BanditTelemetry {
+                ttft_ms: Some(180),
+                latency_ms: Some(500),
+                tokens_per_sec: Some(80.0),
+            }),
+            t0,
+        );
+        let cheap_before = router
+            .bandit_stats(d1.phase, "weak-cheap-model")
+            .expect("cheap stats after turn 1");
+        assert_eq!(cheap_before.successes, 1);
+        assert_eq!(cheap_before.failures_or_escalations, 0);
+        assert!((cheap_before.ewma_ttft_ms - 180.0).abs() < 1e-6);
+
+        // Turn 2: failing tool output triggers Layer 4 escalation to Frontier!
+        let p2 = serde_json::json!({
+            "model": "auto",
+            "messages": [
+                {"role": "user", "content": "implement a parser helper"},
+                {"role": "tool", "content": "error[E0308]: mismatched types\nexit code 1"}
+            ]
+        });
+        let d2 = router.decide_at(
+            &auto,
+            "dev-client",
+            ProxyProtocol::OpenAiChat,
+            &p2,
+            Some("sess-credit"),
+            "fix it",
+            "",
+            None,
+            false,
+            BudgetPacingState::Normal,
+            true,
+            200,
+            200,
+            false,
+            true,
+            DlpAction::Redact,
+            |_| None,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(d2.escalated);
+        assert_eq!(d2.tier, ModelTier::Frontier);
+        assert_eq!(
+            d2.penalize_prev_arm,
+            Some((d1.phase, "weak-cheap-model".to_string()))
+        );
+
+        // Frontier succeeds on Turn 2: weak-cheap-model must be penalized, frontier rewarded!
+        router.record_outcome_at_with_telemetry(
+            "dev-client",
+            &d2,
+            ModelTier::Frontier,
+            "anthropic",
+            "strong-frontier-model",
+            200,
+            None,
+            false,
+            0.02,
+            Some(BanditTelemetry {
+                ttft_ms: Some(420),
+                latency_ms: Some(1200),
+                tokens_per_sec: Some(45.0),
+            }),
+            t0 + Duration::from_secs(3),
+        );
+
+        let cheap_after = router
+            .bandit_stats(d1.phase, "weak-cheap-model")
+            .expect("cheap stats after escalation");
+        let frontier_after = router
+            .bandit_stats(d2.phase, "strong-frontier-model")
+            .expect("frontier stats after escalation");
+        assert_eq!(cheap_after.failures_or_escalations, 1);
+        assert!(
+            cheap_after.ewma_score < cheap_before.ewma_score,
+            "previous failing model must be retroactively penalized"
+        );
+        assert_eq!(frontier_after.successes, 1);
+        assert_eq!(frontier_after.failures_or_escalations, 0);
+        assert!(
+            frontier_after.ewma_score > 0.90,
+            "escalated frontier model must be rewarded on success, got {}",
+            frontier_after.ewma_score
+        );
+
+        // Verify UCB1 explores under-sampled arm over an over-sampled slightly higher arm
+        let mut ucb_tracker = LocalBanditTracker::new(0.25);
+        for _ in 0..40 {
+            ucb_tracker.update(
+                CodingPhase::Debug,
+                "over-sampled",
+                BanditOutcome {
+                    first_try_success: false,
+                    escalated: false,
+                    errored: false,
+                    cost_usd: 0.0,
+                },
+            );
+        }
+        for _ in 0..3 {
+            ucb_tracker.update(
+                CodingPhase::Debug,
+                "under-sampled",
+                BanditOutcome {
+                    first_try_success: false,
+                    escalated: false,
+                    errored: false,
+                    cost_usd: 0.01,
+                },
+            );
+        }
+        let cands = vec!["over-sampled".to_string(), "under-sampled".to_string()];
+        let (picked, _) = ucb_tracker
+            .ucb1_select_model(CodingPhase::Debug, &cands, 3, 0.25)
+            .expect("ucb1 should pick a model");
+        assert_eq!(picked, "under-sampled");
     }
 }

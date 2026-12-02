@@ -321,14 +321,79 @@ pub struct SpendReportData {
     /// Per-device accumulated spend for the current UTC month (local + merged peers).
     #[serde(default)]
     pub by_device: BTreeMap<String, DeviceSpendSlot>,
+    /// Per-model spend attribution for the current UTC day.
+    #[serde(default)]
+    pub by_model: BTreeMap<String, ClientSpendSummary>,
+    /// Per-repository spend attribution for the current UTC day (from `X-Fylgia-Repo`).
+    #[serde(default)]
+    pub by_repo: BTreeMap<String, ClientSpendSummary>,
 }
 
 /// Alias for structured spend report used by audit/telemetry modules.
 #[allow(dead_code)]
 pub type SpendReport = SpendReportData;
 
+/// Per-model pricing override entry configurable under `[pricing.models.<name>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPricingOverride {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    #[serde(default)]
+    pub cache_read_per_million: Option<f64>,
+    #[serde(default)]
+    pub cache_write_per_million: Option<f64>,
+}
+
+impl ModelPricingOverride {
+    pub fn to_model_pricing(self) -> ModelPricing {
+        let input = self.input_per_million.max(0.0);
+        let output = self.output_per_million.max(0.0);
+        ModelPricing {
+            input_per_million: input,
+            output_per_million: output,
+            cache_read_per_million: self
+                .cache_read_per_million
+                .map(|v| v.max(0.0))
+                .unwrap_or(input * 0.25),
+            cache_write_per_million: self
+                .cache_write_per_million
+                .map(|v| v.max(0.0))
+                .unwrap_or(input),
+        }
+    }
+}
+
+/// Optional `[pricing]` section in `config.toml` allowing user overrides for any model ID.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PricingConfig {
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelPricingOverride>,
+}
+
+static RUNTIME_PRICING_OVERRIDES: once_cell::sync::Lazy<
+    std::sync::RwLock<HashMap<String, ModelPricing>>,
+> = once_cell::sync::Lazy::new(|| std::sync::RwLock::new(HashMap::new()));
+
+/// Register runtime `[pricing.models]` overrides (hot-reloadable without restart).
+pub fn set_pricing_overrides(cfg: &PricingConfig) {
+    if let Ok(mut map) = RUNTIME_PRICING_OVERRIDES.write() {
+        map.clear();
+        for (k, v) in &cfg.models {
+            let norm = k.trim().to_ascii_lowercase();
+            if !norm.is_empty()
+                && v.input_per_million.is_finite()
+                && v.output_per_million.is_finite()
+            {
+                map.insert(norm, v.to_model_pricing());
+            }
+        }
+    }
+}
+
 /// Per-model pricing in USD per 1M tokens.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
@@ -350,19 +415,55 @@ impl ModelPricing {
     }
 }
 
-/// Look up pricing for a cloud model id (across OpenRouter, Venice, Anthropic,
-/// OpenAI, Google, DeepSeek, xAI, MiniMax, Kimi, Bedrock, Llama, etc.). Falls
-/// back to a conservative mid-tier estimate for unknown models so budgets still bind.
-pub fn pricing_for(model: &str) -> ModelPricing {
-    let m = model.to_ascii_lowercase();
-    let (input, output, cache_read_mult, cache_write_mult) = match m.as_str() {
+/// Look up pricing for a cloud model id, honoring explicit `[pricing.models]` overrides first,
+/// followed by longest/most-specific built-in model matching across providers.
+pub fn pricing_for_with_overrides(
+    model: &str,
+    overrides: &HashMap<String, ModelPricing>,
+) -> ModelPricing {
+    let m = model.trim().to_ascii_lowercase();
+    let bare = m
+        .split_once('/')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(m.as_str());
+
+    if !overrides.is_empty() {
+        if let Some(p) = overrides.get(&m).or_else(|| overrides.get(bare)) {
+            return *p;
+        }
+        // Longest prefix match against configured overrides (e.g. "claude-sonnet-4" matches dated variants)
+        let mut best_prefix: Option<(usize, ModelPricing)> = None;
+        for (pat, p) in overrides {
+            if (m.starts_with(pat.as_str()) || bare.starts_with(pat.as_str()))
+                && best_prefix.is_none_or(|(len, _)| pat.len() > len)
+            {
+                best_prefix = Some((pat.len(), *p));
+            }
+        }
+        if let Some((_, p)) = best_prefix {
+            return p;
+        }
+    }
+
+    // Specific-first built-in table (longest / most specific variants before family fallbacks).
+    let (input, output, cache_read_mult, cache_write_mult) = match bare {
         // Anthropic Claude (prompt cache read = 0.1x, 5m write = 1.25x)
+        s if s.contains("claude-opus-4-5") || s.contains("claude-opus-4.5") => {
+            (5.0, 25.0, 0.10, 1.25)
+        }
         s if s.contains("claude-opus-4") || s.contains("claude-opus") => (15.0, 75.0, 0.10, 1.25),
-        s if s.contains("claude-3.5-sonnet")
+        s if s.contains("claude-sonnet-4-5")
+            || s.contains("claude-sonnet-4.5")
+            || s.contains("claude-sonnet-4")
+            || s.contains("claude-3.5-sonnet")
             || s.contains("claude-3-5-sonnet")
-            || s.contains("claude-sonnet-4") =>
+            || s.contains("claude-3-7-sonnet")
+            || s.contains("claude-3.7-sonnet") =>
         {
             (3.0, 15.0, 0.10, 1.25)
+        }
+        s if s.contains("claude-haiku-4-5") || s.contains("claude-haiku-4.5") => {
+            (1.0, 5.0, 0.10, 1.25)
         }
         s if s.contains("claude-3.5-haiku")
             || s.contains("claude-3-5-haiku")
@@ -370,7 +471,10 @@ pub fn pricing_for(model: &str) -> ModelPricing {
         {
             (0.8, 4.0, 0.10, 1.25)
         }
-        // OpenAI (GPT-4o/4.1 = 0.5x cached, o-series = 0.25x, GPT-5 = 0.1x)
+        // OpenAI (most specific before family prefixes)
+        s if s.contains("gpt-5-nano") => (0.05, 0.40, 0.10, 1.0),
+        s if s.contains("gpt-5-mini") => (0.25, 2.00, 0.10, 1.0),
+        s if s.contains("gpt-5") => (1.25, 10.0, 0.10, 1.0),
         s if s.contains("gpt-4o-mini") => (0.15, 0.60, 0.50, 1.0),
         s if s.contains("gpt-4o") => (2.50, 10.0, 0.50, 1.0),
         s if s.contains("gpt-4.1-nano") => (0.10, 0.40, 0.25, 1.0),
@@ -378,9 +482,13 @@ pub fn pricing_for(model: &str) -> ModelPricing {
         s if s.contains("gpt-4.1") => (2.00, 8.00, 0.25, 1.0),
         s if s.contains("gpt-4-turbo") => (10.0, 30.0, 0.50, 1.0),
         s if s.contains("o3-mini") || s.contains("o4-mini") => (1.10, 4.40, 0.25, 1.0),
-        s if s.contains("gpt-5") => (1.25, 10.0, 0.10, 1.0),
+        s if s.contains("o3-pro") => (20.0, 80.0, 0.25, 1.0),
+        s if s == "o3" || s.starts_with("o3-") => (2.00, 8.00, 0.25, 1.0),
+        s if s.contains("o1-mini") => (1.10, 4.40, 0.50, 1.0),
+        s if s == "o1" || s.starts_with("o1-") => (15.0, 60.0, 0.50, 1.0),
         s if s.contains("gpt-oss-120b") => (0.15, 0.60, 0.50, 1.0),
         // Google Gemini
+        s if s.contains("gemini-2.5-flash-lite") => (0.10, 0.40, 0.25, 1.0),
         s if s.contains("gemini-2.5-pro") || s.contains("gemini-1.5-pro") => {
             (1.25, 10.0, 0.25, 1.0)
         }
@@ -388,13 +496,17 @@ pub fn pricing_for(model: &str) -> ModelPricing {
             (0.15, 0.60, 0.25, 1.0)
         }
         s if s.contains("gemini") => (0.30, 1.20, 0.25, 1.0),
-        // xAI Grok
-        s if s.contains("grok-4") || s.contains("grok-3-mini") => (0.30, 0.50, 0.25, 1.0),
-        s if s.contains("grok-3") || s.contains("grok") => (3.00, 15.0, 0.25, 1.0),
+        // xAI Grok (fast/mini separated cleanly from flagship grok-4/grok-3)
+        s if s.contains("grok-4-fast") || s.contains("grok-code-fast") => (0.20, 0.50, 0.25, 1.0),
+        s if s.contains("grok-3-mini") => (0.30, 0.50, 0.25, 1.0),
+        s if s.contains("grok-4") || s.contains("grok-3") || s.contains("grok") => {
+            (3.00, 15.0, 0.25, 1.0)
+        }
         // DeepSeek (0.1x cache hit)
         s if s.contains("deepseek-r1") || s.contains("deepseek-reasoner") => {
             (0.55, 2.19, 0.10, 1.0)
         }
+        s if s.contains("deepseek-v3") || s.contains("deepseek-chat") => (0.27, 1.10, 0.10, 1.0),
         s if s.contains("deepseek") => (0.14, 0.28, 0.10, 1.0),
         // MiniMax & Kimi / Moonshot
         s if s.contains("minimax") => (0.30, 1.20, 0.10, 1.25),
@@ -421,6 +533,15 @@ pub fn pricing_for(model: &str) -> ModelPricing {
     }
 }
 
+/// Look up pricing for a cloud model id using active runtime `[pricing.models]` overrides
+/// plus the built-in model table.
+pub fn pricing_for(model: &str) -> ModelPricing {
+    if let Ok(guard) = RUNTIME_PRICING_OVERRIDES.read() {
+        return pricing_for_with_overrides(model, &guard);
+    }
+    pricing_for_with_overrides(model, &HashMap::new())
+}
+
 /// A single day's accumulated spend.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DaySpend {
@@ -444,6 +565,12 @@ struct DaySpend {
     /// Per-client spend attribution for this UTC day.
     #[serde(default)]
     by_client: BTreeMap<String, ClientSpendSummary>,
+    /// Per-model spend attribution for this UTC day.
+    #[serde(default)]
+    by_model: BTreeMap<String, ClientSpendSummary>,
+    /// Per-repository spend attribution for this UTC day.
+    #[serde(default)]
+    by_repo: BTreeMap<String, ClientSpendSummary>,
     /// Monotonic local sequence counter for CRDT digest emission.
     #[serde(default)]
     local_seq: u64,
@@ -574,6 +701,13 @@ struct SpendGrant {
     expires_at_unix_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+struct TierOverrideGrant {
+    scope: String,
+    tier: ModelTier,
+    expires_at: Instant,
+}
+
 #[derive(Debug, Default)]
 struct SpendInner {
     record: SpendRecord,
@@ -582,6 +716,7 @@ struct SpendInner {
     next_reservation_id: u64,
     recent_settled: VecDeque<VelocitySample>,
     grants: Vec<SpendGrant>,
+    tier_overrides: Vec<TierOverrideGrant>,
     consecutive_failures: u32,
     consecutive_failures_by_scope: BTreeMap<String, u32>,
     monthly_budget_usd: f64,
@@ -709,6 +844,7 @@ impl SpendInner {
             }
         }
         self.grants.retain(|g| g.expires_at > now);
+        self.tier_overrides.retain(|g| g.expires_at > now);
     }
 
     fn in_flight_total_usd(&self) -> f64 {
@@ -785,11 +921,28 @@ impl SpendInner {
         if self.record.peer_day != today {
             self.record.peer_day_spend.clear();
             self.record.peer_day = today.to_string();
+            let _ = self.prune_old_days(today, 90);
         }
         if self.record.peer_month != month {
             self.record.peer_month_spend.clear();
             self.record.peer_month = month.to_string();
         }
+    }
+
+    /// Prune daily breakdown buckets older than `retain_days` UTC days while keeping
+    /// monthly rollups (`self.record.months`) intact so `cloud_spend.json` stays O(1) bounded.
+    fn prune_old_days(&mut self, today: &str, retain_days: i64) -> usize {
+        let Ok(today_date) = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d") else {
+            return 0;
+        };
+        let cutoff = today_date - chrono::Duration::days(retain_days.max(1));
+        let before = self.record.days.len();
+        self.record.days.retain(|day_key, _| {
+            chrono::NaiveDate::parse_from_str(day_key, "%Y-%m-%d")
+                .map(|d| d >= cutoff)
+                .unwrap_or(true)
+        });
+        before.saturating_sub(self.record.days.len())
     }
 
     fn peer_spent_today_usd(&self) -> f64 {
@@ -844,12 +997,19 @@ pub struct SpendReservation {
     model: String,
     tier: ModelTier,
     client_id: String,
+    repo: Option<String>,
     worst_case_usd: f64,
     tracker: SpendTracker,
     reconciled: bool,
 }
 
 impl SpendReservation {
+    /// Attach an optional sanitized git repository name for `by_repo` spend attribution.
+    pub fn with_repo(mut self, repo: Option<String>) -> Self {
+        self.repo = repo.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        self
+    }
+
     #[allow(dead_code)]
     pub fn worst_case_usd(&self) -> f64 {
         self.worst_case_usd
@@ -889,6 +1049,8 @@ impl SpendReservation {
             self.id,
             self.tier,
             &self.client_id,
+            &self.model,
+            self.repo.as_deref(),
             actual_cost,
             usage,
             true,
@@ -934,6 +1096,8 @@ impl Drop for SpendReservation {
             self.id,
             self.tier,
             &self.client_id,
+            &self.model,
+            self.repo.as_deref(),
             self.worst_case_usd,
             TokenUsage::default(),
             false,
@@ -1320,6 +1484,7 @@ impl SpendTracker {
             model: model.to_string(),
             tier,
             client_id,
+            repo: None,
             worst_case_usd,
             tracker: self.clone(),
             reconciled: false,
@@ -1336,11 +1501,14 @@ impl SpendTracker {
         inner.prune(now);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn settle_reservation(
         &self,
         id: u64,
         tier: ModelTier,
         client_id: &str,
+        model: &str,
+        repo: Option<&str>,
         actual_cost: f64,
         usage: TokenUsage,
         reset_failures: bool,
@@ -1349,6 +1517,11 @@ impl SpendTracker {
         let total_prompt = usage.total_prompt_tokens();
         let baseline_cost = pricing_for(FRONTIER_BASELINE_MODEL).cost_usd_usage(usage);
         let client_key = normalize_client_id(client_id);
+        let model_key = model.trim().to_string();
+        let repo_key = repo
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| r.chars().take(128).collect::<String>());
 
         let mut inner = self
             .inner
@@ -1381,6 +1554,18 @@ impl SpendTracker {
                 .entry(client_key.clone())
                 .or_default()
                 .record_usage(usage, actual_cost);
+            if !model_key.is_empty() {
+                day.by_model
+                    .entry(model_key)
+                    .or_default()
+                    .record_usage(usage, actual_cost);
+            }
+            if let Some(ref rk) = repo_key {
+                day.by_repo
+                    .entry(rk.clone())
+                    .or_default()
+                    .record_usage(usage, actual_cost);
+            }
         }
 
         {
@@ -1645,6 +1830,48 @@ impl SpendTracker {
         self.persist_record_sync(payload);
     }
 
+    /// Grant a session-scoped temporary tier override (`RunCheap` / `RunLocal`) and clear
+    /// any runaway failure streak so the next request routes immediately to the chosen tier.
+    pub fn grant_tier_override(&self, scope: &str, tier: ModelTier, ttl: Duration) {
+        let now = Instant::now();
+        let key = normalize_client_id(scope);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.prune(now);
+        inner
+            .tier_overrides
+            .retain(|g| !(g.scope == key || g.scope == scope));
+        inner.tier_overrides.push(TierOverrideGrant {
+            scope: key.clone(),
+            tier,
+            expires_at: now + ttl,
+        });
+        inner.consecutive_failures = 0;
+        inner.consecutive_failures_by_scope.remove(&key);
+        if scope == "*" {
+            inner.consecutive_failures_by_scope.clear();
+        }
+    }
+
+    /// Return the active temporary tier override (`RunCheap` / `RunLocal`) for `scope`, if any.
+    pub fn active_tier_override(&self, scope: &str) -> Option<ModelTier> {
+        let now = Instant::now();
+        let key = normalize_client_id(scope);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.prune(now);
+        inner
+            .tier_overrides
+            .iter()
+            .rev()
+            .find(|g| g.expires_at > now && (g.scope == key || g.scope == "*"))
+            .map(|g| g.tier)
+    }
+
     /// Compute current budget pacing state under `limits`.
     pub fn pacing_state(&self, limits: &SpendLimits) -> BudgetPacingState {
         let now = Instant::now();
@@ -1773,6 +2000,10 @@ impl SpendTracker {
                 .unwrap_or_else(|| "local".to_string());
             by_device.insert(local_key, local_month_slot);
         }
+        let (by_model, by_repo) = match inner.record.days.get(&today) {
+            Some(day) => (day.by_model.clone(), day.by_repo.clone()),
+            None => (BTreeMap::new(), BTreeMap::new()),
+        };
         let estimated_savings_usd = (estimated_frontier_baseline_usd - spent_today_usd).max(0.0);
 
         SpendReportData {
@@ -1796,6 +2027,8 @@ impl SpendTracker {
             fleet_spent_today_usd,
             fleet_spent_month_usd,
             by_device,
+            by_model,
+            by_repo,
         }
     }
 
@@ -2805,5 +3038,117 @@ mod tests {
         bumped_res.cancel();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint1_v2_pricing_fixes_overrides_and_model_repo_attribution() {
+        assert!(
+            (pricing_for("xai/grok-4").input_per_million - 3.0).abs() < 1e-6,
+            "grok-4 must not match grok-3-mini cheap tier"
+        );
+        assert!((pricing_for("xai/grok-4").output_per_million - 15.0).abs() < 1e-6);
+        assert!((pricing_for("xai/grok-3-mini").input_per_million - 0.30).abs() < 1e-6);
+        assert!((pricing_for("openai/o3").input_per_million - 2.00).abs() < 1e-6);
+        assert!((pricing_for("openai/o1").input_per_million - 15.0).abs() < 1e-6);
+
+        let mut ov = HashMap::new();
+        ov.insert(
+            "custom/my-model".to_string(),
+            ModelPricingOverride {
+                input_per_million: 4.5,
+                output_per_million: 12.0,
+                cache_read_per_million: Some(0.45),
+                cache_write_per_million: Some(5.0),
+            }
+            .to_model_pricing(),
+        );
+        let p = pricing_for_with_overrides("custom/my-model-2026", &ov);
+        assert!((p.input_per_million - 4.5).abs() < 1e-6);
+        assert!((p.output_per_million - 12.0).abs() < 1e-6);
+
+        let tracker = SpendTracker::in_memory();
+        let limits = SpendLimits {
+            soft_target_daily_usd: 10.0,
+            hard_ceiling_daily_usd: 20.0,
+            runaway_velocity_usd_5m: 10.0,
+            client_scope: "claude".to_string(),
+            ..SpendLimits::default()
+        };
+        let res = tracker
+            .reserve_spend(
+                "anthropic/claude-sonnet-4",
+                ModelTier::Frontier,
+                1000,
+                500,
+                &limits,
+            )
+            .expect("reservation succeeds")
+            .with_repo(Some("repfigit/fylgia".to_string()));
+        res.reconcile_usage(TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            cache_read_tokens: 200,
+            cache_creation_tokens: 0,
+        })
+        .expect("reconcile succeeds");
+        let rep = tracker.report(&limits);
+        assert!(rep.by_model.contains_key("anthropic/claude-sonnet-4"));
+        assert!(rep.by_repo.contains_key("repfigit/fylgia"));
+
+        tracker.grant_tier_override("claude", ModelTier::Cheap, Duration::from_secs(60));
+        assert_eq!(
+            tracker.active_tier_override("claude"),
+            Some(ModelTier::Cheap)
+        );
+        tracker.grant_tier_override("claude", ModelTier::Local, Duration::from_secs(60));
+        assert_eq!(
+            tracker.active_tier_override("claude"),
+            Some(ModelTier::Local)
+        );
+    }
+
+    #[test]
+    fn test_sprint4_spend_daily_retention_rollup_preserves_months() {
+        let tracker = SpendTracker::in_memory();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let old_day = (Utc::now().date_naive() - chrono::Duration::days(120))
+            .format("%Y-%m-%d")
+            .to_string();
+        let old_month = old_day[..7].to_string();
+        let recent_day = (Utc::now().date_naive() - chrono::Duration::days(10))
+            .format("%Y-%m-%d")
+            .to_string();
+        {
+            let mut inner = tracker.inner.lock().unwrap();
+            inner.record.days.insert(
+                old_day.clone(),
+                DaySpend {
+                    cost_usd: 42.0,
+                    calls: 5,
+                    ..DaySpend::default()
+                },
+            );
+            inner.record.days.insert(
+                recent_day.clone(),
+                DaySpend {
+                    cost_usd: 3.5,
+                    calls: 1,
+                    ..DaySpend::default()
+                },
+            );
+            inner.record.months.insert(
+                old_month.clone(),
+                MonthSpend {
+                    cost_usd: 42.0,
+                    calls: 5,
+                    ..MonthSpend::default()
+                },
+            );
+            let pruned = inner.prune_old_days(&today, 90);
+            assert_eq!(pruned, 1);
+            assert!(!inner.record.days.contains_key(&old_day));
+            assert!(inner.record.days.contains_key(&recent_day));
+            assert_eq!(inner.record.months.get(&old_month).unwrap().cost_usd, 42.0);
+        }
     }
 }

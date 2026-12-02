@@ -30,7 +30,6 @@ mod intent;
 mod ipc;
 mod mcp;
 mod memory;
-mod models;
 mod policy;
 mod proxy;
 mod recovery;
@@ -282,6 +281,7 @@ pub async fn run_cli() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to open AgentBus persistence: {e}"))?
         .with_dlp_config(config.effective_dlp_config())
         .with_audit_logger((*audit_logger).clone());
+    let acp_router = agent_bus::acp::AcpRouter::new(agent_bus.clone());
 
     // Wire Phase 6 sovereign mesh sync (commands, context, synced memory CRDT, spend G-Counter,
     // and dynamic SSRF-proof PeerLocal GPU inference leases).
@@ -347,6 +347,7 @@ pub async fn run_cli() -> Result<()> {
         audit_logger,
         memory_service,
         agent_bus,
+        acp_router,
         #[cfg(feature = "collective")]
         collective_service,
         event_bus,
@@ -370,6 +371,8 @@ pub async fn run_cli() -> Result<()> {
             proxy::ProxyServer::bind(runtime.config.proxy.clone(), runtime.ai_router.clone())
                 .await?
                 .with_audit_logger(std::sync::Arc::clone(&runtime.audit_logger))
+                .with_agent_bus(runtime.agent_bus.clone())
+                .with_reload_config_path(std::path::PathBuf::from(&resolved_config_path), args.dev)
                 .with_discovery_context(discovery_ctx),
         );
         let server_task = std::sync::Arc::clone(&server);
@@ -422,6 +425,28 @@ pub async fn run_cli() -> Result<()> {
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        let sighup_cfg_path = resolved_config_path.clone();
+        let sighup_dev = args.dev;
+        let sighup_router = runtime.ai_router.clone();
+        let sighup_audit = std::sync::Arc::clone(&runtime.audit_logger);
+        let sighup_task = tokio::spawn(async move {
+            while sighup.recv().await.is_some() {
+                match MycelConfig::load(&sighup_cfg_path, sighup_dev) {
+                    Ok(fresh) => {
+                        sighup_router.reload_live_policy(&fresh);
+                        let mut ev = audit::AuditEvent::new("policy_hot_reload", "allowed");
+                        ev.client_id = "sighup".to_string();
+                        ev.detail = Some(format!("reloaded {sighup_cfg_path}"));
+                        let _ = sighup_audit.log_async(ev).await;
+                        tracing::info!(path = %sighup_cfg_path, "Hot-reloaded policy/DLP/firewall/pricing via SIGHUP");
+                    }
+                    Err(err) => {
+                        tracing::error!(path = %sighup_cfg_path, error = %err, "SIGHUP hot-reload failed (kept previous live policy)");
+                    }
+                }
+            }
+        });
         tokio::select! {
             res = ipc_server.run() => {
                 res?;
@@ -434,6 +459,7 @@ pub async fn run_cli() -> Result<()> {
                 tracing::info!("Received SIGTERM, shutting down IPC server");
             }
         }
+        sighup_task.abort();
     }
     #[cfg(not(unix))]
     {
@@ -487,6 +513,7 @@ pub struct MycelRuntime {
     pub audit_logger: std::sync::Arc<audit::AuditLogger>,
     pub memory_service: memory::MemoryService,
     pub agent_bus: agent_bus::AgentBus,
+    pub acp_router: agent_bus::acp::AcpRouter,
     #[cfg(feature = "collective")]
     pub collective_service: collective::CollectiveService,
     pub event_bus: tokio::sync::broadcast::Sender<events::SystemEvent>,
@@ -1788,6 +1815,7 @@ mod tests {
             .unwrap()
             .with_dlp_config(config.effective_dlp_config())
             .with_audit_logger((*audit_logger).clone());
+        let acp_router = agent_bus::acp::AcpRouter::new(agent_bus.clone());
         #[cfg(feature = "collective")]
         let collective_service = collective::CollectiveService::new(&config, false)
             .await
@@ -1807,6 +1835,7 @@ mod tests {
             audit_logger,
             memory_service,
             agent_bus,
+            acp_router,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,

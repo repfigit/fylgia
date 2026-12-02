@@ -93,6 +93,24 @@ pub struct AuditEvent {
     /// Optional redacted governance detail (e.g. firewall rule/tool name, approval choice, `#!exec` policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Optional git repository identifier (from `X-Fylgia-Repo` header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Optional git branch identifier (from `X-Fylgia-Branch` header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Optional agent session identifier (from `X-Fylgia-Session` header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional time-to-first-token / first-byte latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    /// Optional total end-to-end request latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// Optional observed output throughput in tokens/sec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
     /// Monotonic 1-based sequence number in the tamper-evident audit chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
@@ -125,6 +143,12 @@ impl Default for AuditEvent {
             approval_id: None,
             outcome: "allowed".to_string(),
             detail: None,
+            repo: None,
+            branch: None,
+            session_id: None,
+            ttft_ms: None,
+            latency_ms: None,
+            tokens_per_sec: None,
             seq: None,
             prev_hash: None,
             entry_hash: None,
@@ -413,19 +437,217 @@ impl AuditStats {
     }
 }
 
-#[derive(Debug, Default)]
 struct AuditInner {
     stats: AuditStats,
     last_seq: u64,
     last_hash: Option<String>,
+    last_file_len: u64,
+    file: Option<File>,
 }
 
-/// Thread-safe, append-only JSONL governance audit logger with `0600` permissions
-/// and tamper-evident SHA-256 hash chaining.
+#[cfg(unix)]
+struct AuditFileLock {
+    file: File,
+}
+
+#[cfg(unix)]
+impl AuditFileLock {
+    fn acquire(audit_path: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let mut os = audit_path.as_os_str().to_os_string();
+        os.push(".lock");
+        let lock_path = PathBuf::from(os);
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| {
+                format!("Failed to open audit lock file at {}", lock_path.display())
+            })?;
+        #[allow(deprecated)]
+        nix::fcntl::flock(f.as_raw_fd(), nix::fcntl::FlockArg::LockExclusive)
+            .map_err(|errno| anyhow::anyhow!("flock failed on audit lock: {errno}"))?;
+        Ok(Self { file: f })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AuditFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        #[allow(deprecated)]
+        let _ = nix::fcntl::flock(self.file.as_raw_fd(), nix::fcntl::FlockArg::Unlock);
+    }
+}
+
+#[cfg(not(unix))]
+struct AuditFileLock;
+
+#[cfg(not(unix))]
+impl AuditFileLock {
+    fn acquire(_audit_path: &Path) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+fn fast_forward_chain_from_offset(
+    path: &Path,
+    from_offset: u64,
+    stats: &mut AuditStats,
+    last_seq: &mut u64,
+    last_hash: &mut Option<String>,
+) -> u64 {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut file) = File::open(path) else {
+        return from_offset;
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = if file_len < from_offset {
+        // File was truncated/rotated externally; re-scan from byte 0.
+        *last_seq = 0;
+        *last_hash = None;
+        0
+    } else {
+        from_offset
+    };
+    if file_len == start {
+        return file_len;
+    }
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return file_len;
+    }
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+            stats.record(&ev);
+            if let (Some(seq), Some(hash)) = (ev.seq, ev.entry_hash) {
+                *last_seq = seq;
+                *last_hash = Some(hash);
+            }
+        }
+    }
+    file_len
+}
+
+enum AuditSyncMsg {
+    Dirty,
+    Flush(std::sync::mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+struct AuditSyncWorker {
+    tx: Mutex<std::sync::mpsc::SyncSender<AuditSyncMsg>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AuditSyncWorker {
+    fn spawn(inner: Arc<Mutex<AuditInner>>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AuditSyncMsg>(64);
+        let handle = std::thread::Builder::new()
+            .name("fylgia-audit-sync".to_string())
+            .spawn(move || {
+                let mut dirty = false;
+                loop {
+                    let msg = if dirty {
+                        match rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(m) => Some(m),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                Self::sync_now(&inner);
+                                dirty = false;
+                                None
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(m) => Some(m),
+                            Err(_) => break,
+                        }
+                    };
+                    if let Some(m) = msg {
+                        match m {
+                            AuditSyncMsg::Dirty => {
+                                dirty = true;
+                            }
+                            AuditSyncMsg::Flush(ack) => {
+                                Self::sync_now(&inner);
+                                dirty = false;
+                                let _ = ack.send(());
+                            }
+                            AuditSyncMsg::Shutdown => {
+                                if dirty {
+                                    Self::sync_now(&inner);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: Mutex::new(tx),
+            handle: Mutex::new(handle),
+        }
+    }
+
+    fn sync_now(inner: &Arc<Mutex<AuditInner>>) {
+        let dup_file = {
+            let guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.file.as_ref().and_then(|f| f.try_clone().ok())
+        };
+        if let Some(f) = dup_file {
+            let _ = f.sync_data();
+        }
+    }
+
+    fn mark_dirty(&self) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.try_send(AuditSyncMsg::Dirty);
+        }
+    }
+
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let sent = self
+            .tx
+            .lock()
+            .map(|tx| tx.send(AuditSyncMsg::Flush(ack_tx)).is_ok())
+            .unwrap_or(false);
+        if sent {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+impl Drop for AuditSyncWorker {
+    fn drop(&mut self) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.try_send(AuditSyncMsg::Shutdown);
+        }
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Thread-safe, append-only JSONL governance audit logger with `0600` permissions,
+/// tamper-evident SHA-256 hash chaining, and debounced background `sync_data()` batching.
 #[derive(Clone)]
 pub struct AuditLogger {
     path: Option<PathBuf>,
     inner: Arc<Mutex<AuditInner>>,
+    sync_worker: Option<Arc<AuditSyncWorker>>,
     shipper: Option<Arc<crate::proxy::gateway::AuditShipper>>,
     otlp: Option<Arc<OtlpExporter>>,
 }
@@ -443,35 +665,27 @@ impl AuditLogger {
         }
 
         // Ensure file exists with strict 0600 permissions before reading/appending.
-        let _ = open_append_0600(&path)?;
+        let append_file = open_append_0600(&path)?;
 
         let mut stats = AuditStats::default();
         let mut last_seq = 0u64;
         let mut last_hash = None;
-        if let Ok(file) = File::open(&path) {
-            let reader = BufReader::new(file);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
-                    stats.record(&ev);
-                    if let (Some(seq), Some(hash)) = (ev.seq, ev.entry_hash) {
-                        last_seq = seq;
-                        last_hash = Some(hash);
-                    }
-                }
-            }
-        }
+        let last_file_len =
+            fast_forward_chain_from_offset(&path, 0, &mut stats, &mut last_seq, &mut last_hash);
+
+        let inner = Arc::new(Mutex::new(AuditInner {
+            stats,
+            last_seq,
+            last_hash,
+            last_file_len,
+            file: Some(append_file),
+        }));
+        let sync_worker = Some(Arc::new(AuditSyncWorker::spawn(Arc::clone(&inner))));
 
         Ok(Self {
             path: Some(path),
-            inner: Arc::new(Mutex::new(AuditInner {
-                stats,
-                last_seq,
-                last_hash,
-            })),
+            inner,
+            sync_worker,
             shipper: None,
             otlp: None,
         })
@@ -481,9 +695,24 @@ impl AuditLogger {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            inner: Arc::new(Mutex::new(AuditInner::default())),
+            inner: Arc::new(Mutex::new(AuditInner {
+                stats: AuditStats::default(),
+                last_seq: 0,
+                last_hash: None,
+                last_file_len: 0,
+                file: None,
+            })),
+            sync_worker: None,
             shipper: None,
             otlp: None,
+        }
+    }
+
+    /// Force an immediate `sync_data()` flush of all written audit lines to durable storage.
+    #[allow(dead_code)]
+    pub fn flush(&self) {
+        if let Some(worker) = &self.sync_worker {
+            worker.flush();
         }
     }
 
@@ -515,7 +744,8 @@ impl AuditLogger {
     }
 
     /// Sanitize, chain with SHA-256 (`seq`/`prev_hash`/`entry_hash`), append to JSONL
-    /// (if file-backed), and record stats synchronously.
+    /// (immediately visible in OS page cache with debounced background `sync_data()`),
+    /// and record stats.
     pub fn log(&self, event: AuditEvent) -> Result<AuditEvent> {
         let mut clean = event.sanitized();
 
@@ -523,6 +753,28 @@ impl AuditLogger {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Acquire cross-process flock (when file-backed) and fast-forward if another
+        // Fylgia process (e.g. `fylgia mcp-proxy` or `fylgia mcp-server`) appended entries.
+        let _file_lock = if let Some(path) = &self.path {
+            let lock = AuditFileLock::acquire(path)?;
+            let disk_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if disk_len != inner.last_file_len {
+                let offset = inner.last_file_len;
+                let mut stats = std::mem::take(&mut inner.stats);
+                let mut seq = inner.last_seq;
+                let mut hash = inner.last_hash.take();
+                let new_len =
+                    fast_forward_chain_from_offset(path, offset, &mut stats, &mut seq, &mut hash);
+                inner.stats = stats;
+                inner.last_seq = seq;
+                inner.last_hash = hash;
+                inner.last_file_len = new_len;
+            }
+            Some(lock)
+        } else {
+            None
+        };
 
         let next_seq = inner.last_seq.saturating_add(1);
         let prev_hash = inner
@@ -536,15 +788,36 @@ impl AuditLogger {
         let line = serde_json::to_string(&clean)?;
 
         if let Some(path) = &self.path {
-            let mut file = open_append_0600(path)?;
-            writeln!(file, "{line}")?;
-            file.sync_data()?;
+            if inner.file.is_none() || !path.exists() {
+                inner.file = Some(open_append_0600(path)?);
+            }
+            if let Some(ref mut file) = inner.file {
+                if let Err(err) = writeln!(file, "{line}") {
+                    // Reopen once on transient handle error/rotation.
+                    let mut reopened = open_append_0600(path)?;
+                    writeln!(reopened, "{line}").with_context(|| {
+                        format!(
+                            "Failed writing audit log to {} (initial error: {err})",
+                            path.display()
+                        )
+                    })?;
+                    inner.file = Some(reopened);
+                }
+            }
+            inner.last_file_len = std::fs::metadata(path)
+                .map(|m| m.len())
+                .unwrap_or(inner.last_file_len + (line.len() as u64) + 1);
         }
 
         inner.last_seq = next_seq;
         inner.last_hash = Some(entry_hash);
         inner.stats.record(&clean);
+        drop(_file_lock);
         drop(inner);
+
+        if let Some(worker) = &self.sync_worker {
+            worker.mark_dirty();
+        }
 
         if let Some(shipper) = &self.shipper {
             let _ = shipper.enqueue(clean.clone());
@@ -700,6 +973,7 @@ fn default_otlp_timeout_ms() -> u64 {
 /// Optional OTLP/HTTP JSON exporter configuration (disabled by default).
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OtlpConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -999,6 +1273,8 @@ mod tests {
             fleet_spent_today_usd: 0.42,
             fleet_spent_month_usd: 1.6234,
             by_device: BTreeMap::new(),
+            by_model: BTreeMap::new(),
+            by_repo: BTreeMap::new(),
         }
     }
 
@@ -1312,6 +1588,68 @@ mod tests {
             bad.first_error
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint4_audit_batched_fsync_and_immediate_chain_visibility() {
+        let dir = std::env::temp_dir().join(format!("fylgia-audit-batch-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("audit.jsonl");
+        let logger = AuditLogger::new(path.clone()).unwrap();
+
+        for i in 0..50u64 {
+            let mut ev = AuditEvent::new("proxy_chat_completions", "allowed");
+            ev.client_id = format!("agent-{}", i % 4);
+            ev.output_tokens = 10 + i;
+            logger.log(ev).unwrap();
+        }
+        // Immediately readable & hash-chain verified even before explicit flush/drop!
+        let rep1 = verify_audit_log(&path).unwrap();
+        assert!(rep1.valid, "chain failed: {:?}", rep1.first_error);
+        assert_eq!(rep1.total_entries, 50);
+
+        logger.flush();
+        drop(logger);
+
+        let rep2 = verify_audit_log(&path).unwrap();
+        assert!(rep2.valid);
+        assert_eq!(rep2.total_entries, 50);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint4_audit_cross_process_two_loggers_preserve_hash_chain() {
+        let dir = std::env::temp_dir().join(format!("fylgia-audit-xproc-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("audit.jsonl");
+
+        // Simulate daemon process AND `fylgia mcp-proxy` process sharing the exact same audit.jsonl!
+        let daemon_logger = AuditLogger::new(path.clone()).unwrap();
+        let mcp_logger = AuditLogger::new(path.clone()).unwrap();
+
+        daemon_logger
+            .log(AuditEvent::new("proxy_chat_completions", "allowed"))
+            .unwrap();
+        mcp_logger
+            .log(AuditEvent::new("mcp_tool_call", "allowed"))
+            .unwrap();
+        daemon_logger
+            .log(AuditEvent::new("tool_firewall_block", "blocked"))
+            .unwrap();
+        mcp_logger
+            .log(AuditEvent::new("mcp_dlp_block", "blocked"))
+            .unwrap();
+        daemon_logger
+            .log(AuditEvent::new("policy_hot_reload", "allowed"))
+            .unwrap();
+
+        let report = verify_audit_log(&path).unwrap();
+        assert!(
+            report.valid,
+            "interleaved multi-logger chain MUST verify: {:?}",
+            report.first_error
+        );
+        assert_eq!(report.total_entries, 5);
+        assert_eq!(report.chained_entries, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -122,7 +122,16 @@ impl CodeExecutor {
     /// that prevent execution from starting (e.g. the program cannot be
     /// written or the process cannot be spawned).
     pub async fn run_detailed(&self, code: &str) -> Result<ExecutionReport> {
-        let language = self.detect_language(code);
+        self.run_detailed_with_lang(code, None).await
+    }
+
+    /// Execute code with an optional explicit [`Language`] override (skipping heuristic detection).
+    pub async fn run_detailed_with_lang(
+        &self,
+        code: &str,
+        explicit_language: Option<Language>,
+    ) -> Result<ExecutionReport> {
+        let language = explicit_language.unwrap_or_else(|| self.detect_language(code));
         info!(language = ?language, mode = ?self.config.sandbox.mode, "Executing generated code");
 
         let start = Instant::now();
@@ -153,16 +162,19 @@ impl CodeExecutor {
     }
 
     fn detect_language(&self, code: &str) -> Language {
-        let code_lower = code.to_lowercase();
-        let first_line = code.lines().next().unwrap_or("");
+        let first_line = code.lines().next().unwrap_or("").trim();
 
-        // Check shebang first
+        // 1. Check shebang first
         if first_line.starts_with("#!/usr/bin/python")
             || first_line.starts_with("#!/usr/bin/env python")
         {
             return Language::Python;
         }
-        if first_line.starts_with("#!/bin/bash") || first_line.starts_with("#!/bin/sh") {
+        if first_line.starts_with("#!/bin/bash")
+            || first_line.starts_with("#!/bin/sh")
+            || first_line.starts_with("#!/usr/bin/env bash")
+            || first_line.starts_with("#!/usr/bin/env sh")
+        {
             return Language::Shell;
         }
         if first_line.starts_with("#!/usr/bin/node")
@@ -171,20 +183,31 @@ impl CodeExecutor {
             return Language::JavaScript;
         }
 
-        // Python indicators
-        if code_lower.contains("import ")
-            || code_lower.contains("def ")
-            || code_lower.contains("print(")
-        {
-            return Language::Python;
-        }
-
-        // JavaScript indicators
-        if code_lower.contains("const ")
-            || code_lower.contains("function ")
-            || code_lower.contains("console.log")
-        {
-            return Language::JavaScript;
+        // 2. Check statement-initial indicators per line (avoids false positives on shell
+        //    commands like `grep "import " app.py` or `echo "const x = 1"`).
+        for raw_line in code.lines() {
+            let line = raw_line.trim_start();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                continue;
+            }
+            if line.starts_with("import ")
+                || (line.starts_with("from ") && line.contains(" import "))
+                || line.starts_with("def ")
+                || line.starts_with("async def ")
+                || line.starts_with("print(")
+                || line.starts_with("if __name__")
+            {
+                return Language::Python;
+            }
+            if line.starts_with("const ")
+                || line.starts_with("let ")
+                || line.starts_with("function ")
+                || line.starts_with("async function ")
+                || line.starts_with("console.log(")
+                || line.starts_with("console.error(")
+            {
+                return Language::JavaScript;
+            }
         }
 
         Language::Shell
@@ -492,6 +515,15 @@ impl Language {
             Language::Python => "python",
             Language::JavaScript => "javascript",
             Language::Shell => "shell",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "python" | "py" | "python3" => Some(Language::Python),
+            "javascript" | "js" | "node" => Some(Language::JavaScript),
+            "shell" | "sh" | "bash" => Some(Language::Shell),
+            _ => None,
         }
     }
 
@@ -1052,5 +1084,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_sprint4_detect_language_avoids_shell_false_positives() {
+        let executor = test_executor();
+        assert_eq!(
+            executor.detect_language("grep \"import \" main.py"),
+            Language::Shell
+        );
+        assert_eq!(
+            executor.detect_language("echo \"const x = 1; console.log(x)\""),
+            Language::Shell
+        );
+        assert_eq!(
+            executor.detect_language("import os\nprint(os.getcwd())"),
+            Language::Python
+        );
+        assert_eq!(
+            executor.detect_language("const x = 42;\nconsole.log(x);"),
+            Language::JavaScript
+        );
+        assert_eq!(Language::from_name("python3"), Some(Language::Python));
+        assert_eq!(Language::from_name("bash"), Some(Language::Shell));
+        assert_eq!(Language::from_name("node"), Some(Language::JavaScript));
+        assert_eq!(Language::from_name("rust"), None);
     }
 }

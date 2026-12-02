@@ -6,6 +6,7 @@
 //! (`Authorization: Bearer` or `x-api-key`) and delegating routing/spend-governed
 //! execution to [`crate::ai::AiRouter`].
 
+pub mod cockpit;
 pub mod gateway;
 pub mod protocol;
 
@@ -31,8 +32,9 @@ use crate::ai::spend::{pricing_for, TokenUsage};
 use crate::audit::{AuditEvent, AuditLogger};
 use crate::policy::dlp::{DlpAction, DlpRedactionMap, DlpScanner};
 use crate::policy::firewall::{
-    extract_response_tool_calls, ExtractedToolCall, SemanticLoopTracker, ToolFirewall,
-    ToolFirewallAction, ToolFirewallConfig, ToolFirewallVerdict,
+    extract_response_tool_calls, tool_calls_fingerprint, ExtractedToolCall, SemanticLoopTracker,
+    ToolApprovalGrantStore, ToolFirewall, ToolFirewallAction, ToolFirewallConfig,
+    ToolFirewallVerdict,
 };
 
 pub use protocol::ProxyProtocol;
@@ -201,6 +203,8 @@ pub struct ProxyRequest {
     pub stream: bool,
     pub has_tools: bool,
     pub session_id: Option<String>,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
 }
 
 /// Metadata attached to successful proxy responses and `X-Mycel-*` / `X-Fylgia-*` headers.
@@ -463,8 +467,11 @@ pub struct ProxyServer {
     config: ProxyConfig,
     ai_router: crate::ai::AiRouter,
     audit_logger: Arc<AuditLogger>,
-    tool_firewall: Arc<ToolFirewall>,
+    tool_firewall: Arc<std::sync::RwLock<Arc<ToolFirewall>>>,
     loop_tracker: SemanticLoopTracker,
+    agent_bus: Option<crate::agent_bus::AgentBus>,
+    ui_sessions: cockpit::UiSessionStore,
+    reload_config_path: Option<(PathBuf, bool)>,
     discovery_ctx: DiscoveryContext,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -491,10 +498,13 @@ impl ProxyServer {
             .local_addr()
             .context("failed to read bound proxy socket address")?;
         let (shutdown_tx, _) = watch::channel(false);
-        let tool_firewall = Arc::new(ToolFirewall::new(
-            config.tool_firewall.clone(),
-            ai_router.denied_commands(),
-        ));
+        let tool_firewall = ai_router.live_tool_firewall_slot();
+        if let Ok(mut guard) = tool_firewall.write() {
+            *guard = Arc::new(ToolFirewall::new(
+                config.tool_firewall.clone(),
+                ai_router.denied_commands(),
+            ));
+        }
 
         info!(addr = %bound_addr, "Fylgia HTTP/1.1 proxy bound");
         Ok(Self {
@@ -505,6 +515,9 @@ impl ProxyServer {
             audit_logger: Arc::new(AuditLogger::in_memory()),
             tool_firewall,
             loop_tracker: SemanticLoopTracker::new(),
+            agent_bus: None,
+            ui_sessions: cockpit::UiSessionStore::new(),
+            reload_config_path: None,
             discovery_ctx: DiscoveryContext {
                 ipc_socket: crate::config::default_ipc_path(),
                 proxy_token_path: default_proxy_token_path(),
@@ -518,6 +531,39 @@ impl ProxyServer {
     pub fn with_audit_logger(mut self, audit_logger: Arc<AuditLogger>) -> Self {
         self.audit_logger = audit_logger;
         self
+    }
+
+    /// Attach the shared [`crate::agent_bus::AgentBus`] for cross-agent workspace-lock enforcement
+    /// and Cockpit observability.
+    pub fn with_agent_bus(mut self, agent_bus: crate::agent_bus::AgentBus) -> Self {
+        self.agent_bus = Some(agent_bus);
+        self
+    }
+
+    /// Configure the `config.toml` path used by zero-downtime hot-reload (`SIGHUP`, `fylgia reload`, `POST /api/v1/reload`).
+    pub fn with_reload_config_path(mut self, path: PathBuf, dev_mode: bool) -> Self {
+        self.reload_config_path = Some((path, dev_mode));
+        self
+    }
+
+    /// Atomically swap live `ToolFirewall`, DLP, denied_models, and pricing overrides from `cfg`
+    /// without interrupting active proxy or SSE connections.
+    #[allow(dead_code)]
+    pub fn reload_from_config(&self, cfg: &crate::config::MycelConfig) {
+        let fresh_fw = Arc::new(ToolFirewall::new(
+            cfg.proxy.tool_firewall.clone(),
+            cfg.policy.denied_commands.clone(),
+        ));
+        if let Ok(mut guard) = self.tool_firewall.write() {
+            *guard = fresh_fw;
+        }
+        self.ai_router.reload_live_policy(cfg);
+    }
+
+    /// Shared handle to the hot-reloadable `ToolFirewall` lock (used by `MycelRuntime` IPC reload).
+    #[allow(dead_code)]
+    pub fn tool_firewall_handle(&self) -> Arc<std::sync::RwLock<Arc<ToolFirewall>>> {
+        Arc::clone(&self.tool_firewall)
     }
 
     /// Attach runtime discovery metadata for `GET /.well-known/fylgia.json`.
@@ -575,6 +621,9 @@ impl ProxyServer {
                             let audit_logger = Arc::clone(&self.audit_logger);
                             let tool_firewall = Arc::clone(&self.tool_firewall);
                             let loop_tracker = self.loop_tracker.clone();
+                            let agent_bus = self.agent_bus.clone();
+                            let ui_sessions = self.ui_sessions.clone();
+                            let reload_cfg = self.reload_config_path.clone();
                             let disc_ctx = Arc::clone(&discovery_ctx);
                             tokio::spawn(async move {
                                 if let Err(err) = handle_connection(
@@ -585,6 +634,9 @@ impl ProxyServer {
                                     &audit_logger,
                                     &tool_firewall,
                                     &loop_tracker,
+                                    agent_bus.as_ref(),
+                                    &ui_sessions,
+                                    reload_cfg.as_ref(),
                                     &disc_ctx,
                                 )
                                 .await
@@ -612,7 +664,11 @@ struct ParsedHttpRequest {
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    keep_alive: bool,
 }
+
+const MAX_KEEP_ALIVE_REQUESTS: usize = 100;
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 enum ReadRequestError {
@@ -631,66 +687,126 @@ async fn handle_connection(
     config: &ProxyConfig,
     ai_router: &crate::ai::AiRouter,
     audit_logger: &AuditLogger,
-    tool_firewall: &ToolFirewall,
+    tool_firewall_lock: &Arc<std::sync::RwLock<Arc<ToolFirewall>>>,
     loop_tracker: &SemanticLoopTracker,
+    agent_bus: Option<&crate::agent_bus::AgentBus>,
+    ui_sessions: &cockpit::UiSessionStore,
+    reload_cfg: Option<&(PathBuf, bool)>,
     discovery_ctx: &DiscoveryContext,
 ) -> Result<()> {
     let max_body_bytes = config.effective_max_body_bytes();
-    let req = match read_http_request(&mut stream, max_body_bytes).await {
-        Ok(req) => req,
-        Err(ReadRequestError::CleanEof) => return Ok(()),
-        Err(ReadRequestError::BadRequest(msg)) => {
-            write_json_error(
-                &mut stream,
-                false,
-                400,
-                "invalid_request_error",
-                "bad_request",
-                &msg,
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(ReadRequestError::HeaderTooLarge) => {
-            write_json_error(
-                &mut stream,
-                false,
-                431,
-                "invalid_request_error",
-                "headers_too_large",
-                "Request headers exceed 16 KiB limit",
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(ReadRequestError::PayloadTooLarge) => {
-            let msg = format!("Request body exceeds {} byte limit", max_body_bytes);
-            write_json_error(
-                &mut stream,
-                false,
-                413,
-                "invalid_request_error",
-                "payload_too_large",
-                &msg,
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(ReadRequestError::Timeout) => {
-            write_json_error(
-                &mut stream,
-                false,
-                408,
-                "invalid_request_error",
-                "request_timeout",
-                "Timed out reading HTTP request",
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(ReadRequestError::Io(err)) => return Err(err.into()),
-    };
+    let mut leftover: Vec<u8> = Vec::new();
 
+    for req_idx in 0..MAX_KEEP_ALIVE_REQUESTS {
+        let header_timeout = if req_idx == 0 {
+            IO_TIMEOUT
+        } else {
+            KEEP_ALIVE_IDLE_TIMEOUT
+        };
+        let req = match read_http_request_with_leftover(
+            &mut stream,
+            max_body_bytes,
+            &mut leftover,
+            header_timeout,
+        )
+        .await
+        {
+            Ok(req) => req,
+            Err(ReadRequestError::CleanEof) => return Ok(()),
+            Err(ReadRequestError::Timeout) if req_idx > 0 => return Ok(()),
+            Err(ReadRequestError::BadRequest(msg)) => {
+                write_json_error(
+                    &mut stream,
+                    false,
+                    400,
+                    "invalid_request_error",
+                    "bad_request",
+                    &msg,
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(ReadRequestError::HeaderTooLarge) => {
+                write_json_error(
+                    &mut stream,
+                    false,
+                    431,
+                    "invalid_request_error",
+                    "headers_too_large",
+                    "Request headers exceed 16 KiB limit",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(ReadRequestError::PayloadTooLarge) => {
+                let msg = format!("Request body exceeds {} byte limit", max_body_bytes);
+                write_json_error(
+                    &mut stream,
+                    false,
+                    413,
+                    "invalid_request_error",
+                    "payload_too_large",
+                    &msg,
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(ReadRequestError::Timeout) => {
+                write_json_error(
+                    &mut stream,
+                    false,
+                    408,
+                    "invalid_request_error",
+                    "request_timeout",
+                    "Timed out reading HTTP request",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(ReadRequestError::Io(err)) => return Err(err.into()),
+        };
+
+        let allow_keep_alive = req.keep_alive && (req_idx + 1) < MAX_KEEP_ALIVE_REQUESTS;
+        let stay_open = handle_single_request(
+            &mut stream,
+            req,
+            allow_keep_alive,
+            bound_addr,
+            config,
+            ai_router,
+            audit_logger,
+            tool_firewall_lock,
+            loop_tracker,
+            agent_bus,
+            ui_sessions,
+            reload_cfg,
+            discovery_ctx,
+        )
+        .await?;
+        if !stay_open {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_single_request(
+    stream: &mut TcpStream,
+    req: ParsedHttpRequest,
+    allow_keep_alive: bool,
+    bound_addr: SocketAddr,
+    config: &ProxyConfig,
+    ai_router: &crate::ai::AiRouter,
+    audit_logger: &AuditLogger,
+    tool_firewall_lock: &Arc<std::sync::RwLock<Arc<ToolFirewall>>>,
+    loop_tracker: &SemanticLoopTracker,
+    agent_bus: Option<&crate::agent_bus::AgentBus>,
+    ui_sessions: &cockpit::UiSessionStore,
+    reload_cfg: Option<&(PathBuf, bool)>,
+    discovery_ctx: &DiscoveryContext,
+) -> Result<bool> {
     if req.path == "/.well-known/fylgia.json" || req.path == "/.well-known/mycel.json" {
         let is_loopback = stream
             .peer_addr()
@@ -698,7 +814,7 @@ async fn handle_connection(
             .unwrap_or(false);
         if !is_loopback {
             write_json_error(
-                &mut stream,
+                stream,
                 false,
                 403,
                 "permission_error",
@@ -706,11 +822,11 @@ async fn handle_connection(
                 "/.well-known/fylgia.json is restricted to loopback clients",
             )
             .await?;
-            return Ok(());
+            return Ok(false);
         }
         if req.method != "GET" {
             write_json_error(
-                &mut stream,
+                stream,
                 false,
                 405,
                 "invalid_request_error",
@@ -718,7 +834,7 @@ async fn handle_connection(
                 "Method not allowed for this endpoint",
             )
             .await?;
-            return Ok(());
+            return Ok(false);
         }
         let manifest = build_discovery_manifest(
             Some(bound_addr),
@@ -729,33 +845,322 @@ async fn handle_connection(
         )
         .await;
         let body = serde_json::to_vec_pretty(&manifest)?;
-        write_http_response(
-            &mut stream,
-            200,
-            "OK",
-            &[("Content-Type", "application/json")],
-            &body,
+        let mut hdrs = vec![("Content-Type", "application/json")];
+        if allow_keep_alive {
+            hdrs.push(("Connection", "keep-alive"));
+            hdrs.push(("Keep-Alive", "timeout=30, max=100"));
+        }
+        write_http_response(stream, 200, "OK", &hdrs, &body).await?;
+        return Ok(allow_keep_alive);
+    }
+
+    // Embedded Loopback Flight Recorder Cockpit (`/ui` and `/api/v1/*`) — strictly loopback-only.
+    if req.path == "/ui" || req.path == "/ui/" || req.path.starts_with("/api/v1/") {
+        let is_loopback = stream
+            .peer_addr()
+            .map(|addr| addr.ip().is_loopback())
+            .unwrap_or(false);
+        if !is_loopback {
+            write_json_error(
+                stream,
+                false,
+                403,
+                "permission_error",
+                "loopback_only",
+                "Fylgia Cockpit UI/API is strictly restricted to loopback clients",
+            )
+            .await?;
+            return Ok(false);
+        }
+
+        if (req.path == "/ui" || req.path == "/ui/") && req.method == "GET" {
+            let mut hdrs = vec![
+                ("Content-Type", "text/html; charset=utf-8"),
+                (
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+                ),
+                ("X-Frame-Options", "DENY"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+                ("Cache-Control", "no-store"),
+            ];
+            if allow_keep_alive {
+                hdrs.push(("Connection", "keep-alive"));
+                hdrs.push(("Keep-Alive", "timeout=30, max=100"));
+            }
+            write_http_response(stream, 200, "OK", &hdrs, cockpit::COCKPIT_HTML.as_bytes()).await?;
+            return Ok(allow_keep_alive);
+        }
+
+        if req.path == "/api/v1/session" && req.method == "POST" {
+            let parsed_tok = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .ok()
+                .and_then(|v| {
+                    v.get("token")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
+            let mut synthetic = HashMap::new();
+            if let Some(tok) = parsed_tok {
+                synthetic.insert("authorization".to_string(), format!("Bearer {tok}"));
+            }
+            if authenticate_proxy_request(&synthetic, config).is_none() {
+                write_unauthorized(stream, false).await?;
+                return Ok(false);
+            }
+            let sid = ui_sessions.issue();
+            let cookie = format!(
+                "{}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200",
+                cockpit::UI_SESSION_COOKIE_NAME
+            );
+            let body = serde_json::to_vec(&serde_json::json!({ "ok": true }))?;
+            let mut hdrs = vec![
+                ("Content-Type", "application/json"),
+                ("Set-Cookie", cookie.as_str()),
+                ("Cache-Control", "no-store"),
+            ];
+            if allow_keep_alive {
+                hdrs.push(("Connection", "keep-alive"));
+                hdrs.push(("Keep-Alive", "timeout=30, max=100"));
+            }
+            write_http_response(stream, 200, "OK", &hdrs, &body).await?;
+            return Ok(allow_keep_alive);
+        }
+
+        // Authenticate `/api/v1/*` via either valid Bearer/x-api-key OR valid HttpOnly session cookie.
+        let bearer_ok = authenticate_proxy_request(&req.headers, config).is_some();
+        let cookie_ok = req
+            .headers
+            .get("cookie")
+            .and_then(|c| cockpit::extract_session_cookie(c))
+            .is_some_and(|sid| ui_sessions.validate(&sid));
+        if !bearer_ok && !cookie_ok {
+            write_unauthorized(stream, false).await?;
+            return Ok(false);
+        }
+        // CSRF defense on mutating cookie-authenticated Cockpit requests.
+        if req.method != "GET" && !bearer_ok {
+            let csrf_ok = req
+                .headers
+                .get("x-fylgia-requested-with")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("cockpit"));
+            if !csrf_ok {
+                write_json_error(
+                    stream,
+                    false,
+                    403,
+                    "permission_error",
+                    "csrf_header_required",
+                    "Missing X-Fylgia-Requested-With: cockpit header",
+                )
+                .await?;
+                return Ok(false);
+            }
+        }
+
+        if req.method == "GET" && req.path == "/api/v1/state" {
+            let state = cockpit::build_cockpit_state(ai_router, audit_logger, agent_bus).await;
+            let body = serde_json::to_vec(&state)?;
+            let mut hdrs = vec![
+                ("Content-Type", "application/json"),
+                ("Cache-Control", "no-store"),
+            ];
+            if allow_keep_alive {
+                hdrs.push(("Connection", "keep-alive"));
+                hdrs.push(("Keep-Alive", "timeout=30, max=100"));
+            }
+            write_http_response(stream, 200, "OK", &hdrs, &body).await?;
+            return Ok(allow_keep_alive);
+        }
+
+        if req.method == "GET" && req.path == "/api/v1/events" {
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            stream.write_all(header.as_bytes()).await?;
+            stream.flush().await?;
+            let mut interval = tokio::time::interval(Duration::from_millis(1500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            for _ in 0..2400 {
+                interval.tick().await;
+                let state = cockpit::build_cockpit_state(ai_router, audit_logger, agent_bus).await;
+                let frame = format!(
+                    "event: snapshot\ndata: {}\n\n",
+                    serde_json::to_string(&state)?
+                );
+                if stream.write_all(frame.as_bytes()).await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            return Ok(false);
+        }
+
+        if req.method == "POST" && req.path.starts_with("/api/v1/approvals/") {
+            let approval_id = req.path.trim_start_matches("/api/v1/approvals/").trim();
+            let payload: cockpit::ApprovalActionPayload = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(err) => {
+                    write_json_error(
+                        stream,
+                        false,
+                        400,
+                        "invalid_request_error",
+                        "invalid_json",
+                        &format!("Invalid approval action JSON: {err}"),
+                    )
+                    .await?;
+                    return Ok(false);
+                }
+            };
+            let choice = match payload.into_choice() {
+                Ok(c) => c,
+                Err(msg) => {
+                    write_json_error(
+                        stream,
+                        false,
+                        400,
+                        "invalid_request_error",
+                        "invalid_action",
+                        &msg,
+                    )
+                    .await?;
+                    return Ok(false);
+                }
+            };
+            match ai_router.approve_spend(approval_id, choice).await {
+                Ok((pending, applied)) => {
+                    let outcome = match applied {
+                        crate::policy::SpendApprovalChoice::Deny => "denied",
+                        _ => "approved",
+                    };
+                    let mut ev = AuditEvent::new("spend_approval", outcome);
+                    ev.client_id = pending.scope.clone();
+                    ev.approval_id = Some(pending.id.clone());
+                    ev.detail = Some(format!("cockpit:{applied:?}"));
+                    record_proxy_audit(audit_logger, ev).await;
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "id": pending.id,
+                        "scope": pending.scope,
+                        "choice": applied,
+                    }))?;
+                    write_http_response(
+                        stream,
+                        200,
+                        "OK",
+                        &[("Content-Type", "application/json")],
+                        &body,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json_error(
+                        stream,
+                        false,
+                        404,
+                        "not_found",
+                        "approval_not_found",
+                        &format!("Approval resolution failed: {err:?}"),
+                    )
+                    .await?;
+                }
+            }
+            return Ok(false);
+        }
+
+        if req.method == "POST" && req.path == "/api/v1/reload" {
+            let Some((cfg_path, dev_mode)) = reload_cfg else {
+                write_json_error(
+                    stream,
+                    false,
+                    400,
+                    "invalid_request_error",
+                    "no_reload_path",
+                    "Hot-reload config path is not configured on this proxy instance",
+                )
+                .await?;
+                return Ok(false);
+            };
+            match crate::config::MycelConfig::load(&cfg_path.to_string_lossy(), *dev_mode) {
+                Ok(fresh_cfg) => {
+                    let fresh_fw = Arc::new(ToolFirewall::new(
+                        fresh_cfg.proxy.tool_firewall.clone(),
+                        fresh_cfg.policy.denied_commands.clone(),
+                    ));
+                    if let Ok(mut guard) = tool_firewall_lock.write() {
+                        *guard = fresh_fw;
+                    }
+                    ai_router.reload_live_policy(&fresh_cfg);
+                    let mut ev = AuditEvent::new("policy_hot_reload", "allowed");
+                    ev.client_id = "cockpit".to_string();
+                    ev.detail = Some(format!("reloaded {}", cfg_path.display()));
+                    record_proxy_audit(audit_logger, ev).await;
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "config_path": cfg_path.to_string_lossy(),
+                    }))?;
+                    write_http_response(
+                        stream,
+                        200,
+                        "OK",
+                        &[("Content-Type", "application/json")],
+                        &body,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json_error(
+                        stream,
+                        false,
+                        400,
+                        "invalid_request_error",
+                        "reload_failed",
+                        &format!("Hot-reload failed (kept previous policy): {err}"),
+                    )
+                    .await?;
+                }
+            }
+            return Ok(false);
+        }
+
+        write_json_error(
+            stream,
+            false,
+            404,
+            "not_found",
+            "unknown_cockpit_route",
+            "Unknown Cockpit endpoint",
         )
         .await?;
-        return Ok(());
+        return Ok(false);
     }
+
+    let tool_firewall: Arc<ToolFirewall> = tool_firewall_lock
+        .read()
+        .map(|g| Arc::clone(&g))
+        .unwrap_or_else(|e| Arc::clone(&e.into_inner()));
+    let tool_firewall = tool_firewall.as_ref();
 
     let is_anthropic = req.path == "/v1/messages";
     let Some(client) = authenticate_proxy_request(&req.headers, config) else {
-        write_unauthorized(&mut stream, is_anthropic).await?;
-        return Ok(());
+        write_unauthorized(stream, is_anthropic).await?;
+        return Ok(false);
     };
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/models") => {
-            handle_models(&mut stream, ai_router).await?;
+            handle_models(stream, ai_router, allow_keep_alive).await?;
+            return Ok(allow_keep_alive);
         }
         ("GET", "/metrics") => {
-            handle_metrics(&mut stream, ai_router, audit_logger).await?;
+            handle_metrics(stream, ai_router, audit_logger, allow_keep_alive).await?;
+            return Ok(allow_keep_alive);
         }
         ("POST", "/v1/chat/completions") => {
             handle_proxy_endpoint(
-                &mut stream,
+                stream,
                 &client,
                 ProxyProtocol::OpenAiChat,
                 &req.headers,
@@ -764,12 +1169,13 @@ async fn handle_connection(
                 audit_logger,
                 tool_firewall,
                 loop_tracker,
+                agent_bus,
             )
             .await?;
         }
         ("POST", "/v1/responses") => {
             handle_proxy_endpoint(
-                &mut stream,
+                stream,
                 &client,
                 ProxyProtocol::OpenAiResponses,
                 &req.headers,
@@ -778,12 +1184,13 @@ async fn handle_connection(
                 audit_logger,
                 tool_firewall,
                 loop_tracker,
+                agent_bus,
             )
             .await?;
         }
         ("POST", "/v1/messages") => {
             handle_proxy_endpoint(
-                &mut stream,
+                stream,
                 &client,
                 ProxyProtocol::AnthropicMessages,
                 &req.headers,
@@ -792,6 +1199,7 @@ async fn handle_connection(
                 audit_logger,
                 tool_firewall,
                 loop_tracker,
+                agent_bus,
             )
             .await?;
         }
@@ -801,7 +1209,7 @@ async fn handle_connection(
         | (_, "/v1/responses")
         | (_, "/v1/messages") => {
             write_json_error(
-                &mut stream,
+                stream,
                 is_anthropic,
                 405,
                 "invalid_request_error",
@@ -812,7 +1220,7 @@ async fn handle_connection(
         }
         _ => {
             write_json_error(
-                &mut stream,
+                stream,
                 false,
                 404,
                 "invalid_request_error",
@@ -823,9 +1231,10 @@ async fn handle_connection(
         }
     }
 
-    Ok(())
+    Ok(false)
 }
 
+#[allow(dead_code)]
 async fn read_http_request<S>(
     stream: &mut S,
     max_body_bytes: usize,
@@ -833,7 +1242,23 @@ async fn read_http_request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut buf = Vec::with_capacity(2048);
+    let mut leftover = Vec::new();
+    read_http_request_with_leftover(stream, max_body_bytes, &mut leftover, IO_TIMEOUT).await
+}
+
+async fn read_http_request_with_leftover<S>(
+    stream: &mut S,
+    max_body_bytes: usize,
+    leftover: &mut Vec<u8>,
+    header_timeout: Duration,
+) -> std::result::Result<ParsedHttpRequest, ReadRequestError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buf = std::mem::take(leftover);
+    if buf.capacity() < 2048 {
+        buf.reserve(2048 - buf.len());
+    }
     let mut tmp = [0u8; 4096];
 
     let header_end = loop {
@@ -844,7 +1269,7 @@ where
             return Err(ReadRequestError::HeaderTooLarge);
         }
 
-        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp))
+        let n = tokio::time::timeout(header_timeout, stream.read(&mut tmp))
             .await
             .map_err(|_| ReadRequestError::Timeout)?
             .map_err(ReadRequestError::Io)?;
@@ -951,6 +1376,23 @@ where
         .get("expect")
         .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
 
+    let conn_tokens: Vec<String> = headers
+        .get("connection")
+        .map(|v| {
+            v.split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let keep_alive = if is_chunked || conn_tokens.iter().any(|t| t == "close") {
+        false
+    } else if version == "HTTP/1.1" {
+        true
+    } else {
+        conn_tokens.iter().any(|t| t == "keep-alive")
+    };
+
     let body_start = header_end + 4;
     let body = if is_chunked {
         if expect_continue {
@@ -992,6 +1434,9 @@ where
             let already = &buf[body_start..];
             let take = already.len().min(content_length);
             body.extend_from_slice(&already[..take]);
+            if already.len() > take {
+                leftover.extend_from_slice(&already[take..]);
+            }
         }
 
         while body.len() < content_length {
@@ -1016,6 +1461,7 @@ where
         path,
         headers,
         body,
+        keep_alive,
     })
 }
 
@@ -1311,7 +1757,11 @@ fn authenticate_proxy_request(
     None
 }
 
-async fn handle_models(stream: &mut TcpStream, ai_router: &crate::ai::AiRouter) -> Result<()> {
+async fn handle_models(
+    stream: &mut TcpStream,
+    ai_router: &crate::ai::AiRouter,
+    allow_keep_alive: bool,
+) -> Result<()> {
     let mut ids = vec![
         "auto".to_string(),
         "fylgia/auto".to_string(),
@@ -1355,32 +1805,29 @@ async fn handle_models(stream: &mut TcpStream, ai_router: &crate::ai::AiRouter) 
         "data": data,
     });
     let body = serde_json::to_vec(&payload)?;
-    write_http_response(
-        stream,
-        200,
-        "OK",
-        &[("Content-Type", "application/json")],
-        &body,
-    )
-    .await
+    let mut hdrs = vec![("Content-Type", "application/json")];
+    if allow_keep_alive {
+        hdrs.push(("Connection", "keep-alive"));
+        hdrs.push(("Keep-Alive", "timeout=30, max=100"));
+    }
+    write_http_response(stream, 200, "OK", &hdrs, &body).await
 }
 
 async fn handle_metrics(
     stream: &mut TcpStream,
     ai_router: &crate::ai::AiRouter,
     audit_logger: &AuditLogger,
+    allow_keep_alive: bool,
 ) -> Result<()> {
     let spend_report = ai_router.spend_report();
     let audit_stats = audit_logger.stats();
     let body = crate::audit::render_prometheus(&spend_report, &audit_stats);
-    write_http_response(
-        stream,
-        200,
-        "OK",
-        &[("Content-Type", "text/plain; version=0.0.4; charset=utf-8")],
-        body.as_bytes(),
-    )
-    .await
+    let mut hdrs = vec![("Content-Type", "text/plain; version=0.0.4; charset=utf-8")];
+    if allow_keep_alive {
+        hdrs.push(("Connection", "keep-alive"));
+        hdrs.push(("Keep-Alive", "timeout=30, max=100"));
+    }
+    write_http_response(stream, 200, "OK", &hdrs, body.as_bytes()).await
 }
 
 fn protocol_event_type(protocol: ProxyProtocol) -> &'static str {
@@ -1476,15 +1923,86 @@ impl OpenAiSseFinishTracker {
     }
 }
 
+/// Incremental UTF-8 decoder that buffers incomplete trailing multi-byte sequences
+/// (1–3 bytes) across arbitrary TCP/SSE chunk boundaries so multi-byte UTF-8 characters
+/// (emoji, CJK, accented text) are never corrupted into `U+FFFD`.
+#[derive(Debug, Default)]
+pub(crate) struct Utf8ChunkDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8ChunkDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn decode(&mut self, chunk: &[u8]) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut combined;
+        let input: &[u8] = if self.pending.is_empty() {
+            chunk
+        } else {
+            combined = std::mem::take(&mut self.pending);
+            combined.extend_from_slice(chunk);
+            &combined
+        };
+
+        let mut out = String::new();
+        let mut offset = 0usize;
+        while offset < input.len() {
+            match std::str::from_utf8(&input[offset..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&input[offset..offset + valid_len]) {
+                            out.push_str(valid);
+                        }
+                        offset += valid_len;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            offset += bad_len;
+                        }
+                        None => {
+                            // Incomplete multi-byte sequence at chunk end: hold for next chunk.
+                            self.pending.extend_from_slice(&input[offset..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let leftover = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&leftover).into_owned()
+    }
+}
+
 fn tap_sse_chunk_usage(
     protocol: ProxyProtocol,
     chunk: &[u8],
+    utf8_dec: &mut Utf8ChunkDecoder,
     line_buf: &mut String,
     acc: &mut TokenUsage,
     finish_tracker: &mut OpenAiSseFinishTracker,
 ) {
     let api = protocol_to_provider_api(protocol);
-    line_buf.push_str(&String::from_utf8_lossy(chunk));
+    line_buf.push_str(&utf8_dec.decode(chunk));
     while let Some(pos) = line_buf.find('\n') {
         let line = line_buf[..pos].trim_end_matches('\r').to_string();
         line_buf.drain(..=pos);
@@ -1498,7 +2016,13 @@ fn tap_sse_chunk_usage(
     }
 }
 
-fn flush_sse_usage(protocol: ProxyProtocol, line_buf: &mut String, acc: &mut TokenUsage) {
+fn flush_sse_usage(
+    protocol: ProxyProtocol,
+    utf8_dec: &mut Utf8ChunkDecoder,
+    line_buf: &mut String,
+    acc: &mut TokenUsage,
+) {
+    line_buf.push_str(&utf8_dec.flush());
     let trimmed = line_buf.trim();
     if let Some(data) = trimmed.strip_prefix("data:") {
         protocol::tap_sse_usage(protocol_to_provider_api(protocol), data.trim(), acc);
@@ -1539,6 +2063,7 @@ async fn handle_proxy_endpoint(
     audit_logger: &AuditLogger,
     tool_firewall: &ToolFirewall,
     loop_tracker: &SemanticLoopTracker,
+    agent_bus: Option<&crate::agent_bus::AgentBus>,
 ) -> Result<()> {
     let is_anthropic = protocol == ProxyProtocol::AnthropicMessages;
     let payload: serde_json::Value = match serde_json::from_slice(body) {
@@ -1752,10 +2277,23 @@ async fn handle_proxy_endpoint(
 
     let session_id = req_headers
         .get("x-fylgia-session-id")
+        .or_else(|| req_headers.get("x-fylgia-session"))
         .or_else(|| req_headers.get("x-mycel-session-id"))
         .or_else(|| req_headers.get("x-session-id"))
         .or_else(|| req_headers.get("session-id"))
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    let repo = req_headers
+        .get("x-fylgia-repo")
+        .or_else(|| req_headers.get("x-mycel-repo"))
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    let branch = req_headers
+        .get("x-fylgia-branch")
+        .or_else(|| req_headers.get("x-mycel-branch"))
+        .map(|s| s.trim().chars().take(128).collect::<String>())
         .filter(|s| !s.is_empty());
 
     // Pre-flight semantic agent loop breaker: pause before spending upstream tokens if
@@ -1834,9 +2372,12 @@ async fn handle_proxy_endpoint(
         max_tokens,
         stream: stream_flag,
         has_tools,
-        session_id,
+        session_id: session_id.clone(),
+        repo: repo.clone(),
+        branch: branch.clone(),
     };
 
+    let req_started_at = std::time::Instant::now();
     match ai_router.execute_proxy_request(proxy_req).await {
         ProxyExecutionOutcome::Complete {
             meta,
@@ -1844,10 +2385,16 @@ async fn handle_proxy_endpoint(
             content_type,
             mut body,
         } => {
+            let latency_ms = req_started_at.elapsed().as_millis() as u64;
             let usage = if status_code < 400 {
                 extract_usage_for_protocol(protocol, &body)
             } else {
                 TokenUsage::default()
+            };
+            let tokens_per_sec = if usage.output_tokens > 0 && latency_ms > 0 {
+                Some((usage.output_tokens as f64) / (latency_ms as f64 / 1000.0))
+            } else {
+                None
             };
             if dlp_cfg.rehydrate_responses
                 && dlp_cfg.action == DlpAction::Redact
@@ -1861,9 +2408,58 @@ async fn handle_proxy_endpoint(
             let mut fw_header_action: Option<&'static str> = None;
             let mut fw_tool_count_header: Option<String> = None;
             let mut fw_detail: Option<String> = None;
+            let mut fw_approved_once = false;
+            let mut lock_warning_header: Option<String> = None;
             if status_code < 400 && tool_firewall.is_enabled() {
                 let extracted_tools = extract_response_tool_calls(protocol, &body);
                 if !extracted_tools.is_empty() {
+                    // Check cross-agent workspace lock conflicts first if AgentBus is attached.
+                    if let Some(bus) = agent_bus {
+                        let caller_agent = req_headers
+                            .get("x-fylgia-agent-id")
+                            .map(String::as_str)
+                            .unwrap_or(&client.client_id);
+                        let active_locks = bus.list_locks();
+                        if let Some(lock_verdict) = tool_firewall.evaluate_workspace_locks(
+                            &extracted_tools,
+                            caller_agent,
+                            &active_locks,
+                        ) {
+                            if lock_verdict.action == ToolFirewallAction::Block {
+                                let mut ev = AuditEvent::new("workspace_lock_block", "blocked");
+                                ev.client_id = client.client_id.clone();
+                                ev.tier = meta.tier.clone();
+                                ev.model = meta.model.clone();
+                                ev.input_tokens = usage.input_tokens;
+                                ev.cached_tokens = usage.cache_read_tokens;
+                                ev.output_tokens = usage.output_tokens;
+                                ev.cost_usd =
+                                    compute_audit_cost_usd(&meta.tier, &meta.model, usage);
+                                ev.detail = Some(lock_verdict.summary());
+                                ev.repo = repo.clone();
+                                ev.branch = branch.clone();
+                                ev.session_id = session_id.clone();
+                                ev.latency_ms = Some(latency_ms);
+                                record_proxy_audit(audit_logger, ev).await;
+                                write_json_error_with_headers(
+                                    stream,
+                                    is_anthropic,
+                                    403,
+                                    "workspace_lock_conflict",
+                                    "fylgia_workspace_lock",
+                                    &format!(
+                                        "Blocked by Fylgia workspace lock guard: {}",
+                                        lock_verdict.summary()
+                                    ),
+                                    &[("X-Fylgia-Lock-Warning", "block")],
+                                )
+                                .await?;
+                                return Ok(());
+                            } else {
+                                lock_warning_header = Some(lock_verdict.summary());
+                            }
+                        }
+                    }
                     let verdict = tool_firewall.evaluate(&extracted_tools);
                     fw_header_action = Some(verdict.action.as_str());
                     fw_tool_count_header = Some(verdict.tool_count.to_string());
@@ -1880,6 +2476,11 @@ async fn handle_proxy_endpoint(
                         ev.cost_usd = compute_audit_cost_usd(&meta.tier, &meta.model, usage);
                         ev.dlp_hits = build_dlp_hit_labels(&dlp_hit_kinds, total_dlp_hits);
                         ev.detail = fw_detail;
+                        ev.repo = repo.clone();
+                        ev.branch = branch.clone();
+                        ev.session_id = session_id.clone();
+                        ev.latency_ms = Some(latency_ms);
+                        ev.tokens_per_sec = tokens_per_sec;
                         record_proxy_audit(audit_logger, ev).await;
 
                         write_json_error_with_headers(
@@ -1899,79 +2500,107 @@ async fn handle_proxy_endpoint(
                     }
 
                     if verdict.action == ToolFirewallAction::Confirm {
-                        let approval_id = if client.mode == ClientMode::Unattended {
-                            None
+                        let fp = tool_calls_fingerprint(&extracted_tools);
+                        if ai_router
+                            .tool_approval_grants()
+                            .consume_grant(&client.client_id, &fp)
+                        {
+                            fw_header_action = Some("approved_once");
+                            fw_approved_once = true;
                         } else {
-                            let pending = ai_router
-                                .spend_approvals()
-                                .insert(
-                                    &client.client_id,
-                                    "tool_firewall_confirm",
-                                    0.0,
-                                    &meta.tier,
-                                    vec!["approve_once".to_string(), "deny".to_string()],
-                                )
-                                .await;
-                            let notif = crate::agent_bus::herdr::HerdrApprovalNotification {
-                                approval_id: pending.id.clone(),
-                                title: "Fylgia tool-call firewall confirmation required"
-                                    .to_string(),
-                                summary: format!(
-                                    "Client '{}' triggered tool firewall: {}",
-                                    client.client_id,
-                                    verdict.summary()
-                                ),
-                                client_id: Some(client.client_id.clone()),
-                                estimated_cost_usd: None,
+                            let first_tool_name = verdict
+                                .hits
+                                .first()
+                                .map(|h| h.tool_name.clone())
+                                .or_else(|| verdict.tool_names.first().cloned());
+                            let approval_id = if client.mode == ClientMode::Unattended {
+                                None
+                            } else {
+                                let pending = ai_router
+                                    .spend_approvals()
+                                    .insert_with_context(
+                                        &client.client_id,
+                                        "tool_firewall_confirm",
+                                        0.0,
+                                        &meta.tier,
+                                        vec!["approve_once".to_string(), "deny".to_string()],
+                                        Some(fp),
+                                        first_tool_name,
+                                        fw_detail.clone(),
+                                    )
+                                    .await;
+                                let notif = crate::agent_bus::herdr::HerdrApprovalNotification {
+                                    approval_id: pending.id.clone(),
+                                    title: "Fylgia tool-call firewall confirmation required"
+                                        .to_string(),
+                                    summary: format!(
+                                        "Client '{}' triggered tool firewall: {}",
+                                        client.client_id,
+                                        verdict.summary()
+                                    ),
+                                    client_id: Some(client.client_id.clone()),
+                                    estimated_cost_usd: None,
+                                };
+                                tokio::spawn(async move {
+                                    let _ = crate::agent_bus::herdr::notify_approval_if_available(
+                                        &notif,
+                                    )
+                                    .await;
+                                });
+                                Some(pending.id)
                             };
-                            tokio::spawn(async move {
-                                let _ =
-                                    crate::agent_bus::herdr::notify_approval_if_available(&notif)
-                                        .await;
-                            });
-                            Some(pending.id)
-                        };
-                        let mut ev = AuditEvent::new("tool_firewall_confirm", "blocked");
-                        ev.client_id = client.client_id.clone();
-                        ev.tier = meta.tier.clone();
-                        ev.model = meta.model.clone();
-                        ev.approval_id = approval_id.clone();
-                        ev.detail = fw_detail;
-                        record_proxy_audit(audit_logger, ev).await;
+                            let mut ev = AuditEvent::new("tool_firewall_confirm", "blocked");
+                            ev.client_id = client.client_id.clone();
+                            ev.tier = meta.tier.clone();
+                            ev.model = meta.model.clone();
+                            ev.input_tokens = usage.input_tokens;
+                            ev.cached_tokens = usage.cache_read_tokens;
+                            ev.output_tokens = usage.output_tokens;
+                            ev.cost_usd = compute_audit_cost_usd(&meta.tier, &meta.model, usage);
+                            ev.dlp_hits = build_dlp_hit_labels(&dlp_hit_kinds, total_dlp_hits);
+                            ev.approval_id = approval_id.clone();
+                            ev.detail = fw_detail;
+                            ev.repo = repo.clone();
+                            ev.branch = branch.clone();
+                            ev.session_id = session_id.clone();
+                            ev.latency_ms = Some(latency_ms);
+                            ev.tokens_per_sec = tokens_per_sec;
+                            record_proxy_audit(audit_logger, ev).await;
 
-                        let payload = if is_anthropic {
-                            serde_json::json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "tool_firewall_confirm_required",
-                                    "code": "fylgia_tool_firewall",
-                                    "message": format!("Tool call requires user confirmation: {}", verdict.summary()),
-                                    "approval_id": approval_id,
-                                }
-                            })
-                        } else {
-                            serde_json::json!({
-                                "error": {
-                                    "type": "tool_firewall_confirm_required",
-                                    "code": "fylgia_tool_firewall",
-                                    "message": format!("Tool call requires user confirmation: {}", verdict.summary()),
-                                    "approval_id": approval_id,
-                                }
-                            })
-                        };
-                        let bytes = serde_json::to_vec(&payload)?;
-                        write_http_response(
-                            stream,
-                            402,
-                            "Payment Required",
-                            &[
-                                ("Content-Type", "application/json"),
-                                ("X-Fylgia-Tool-Firewall", "confirm"),
-                            ],
-                            &bytes,
-                        )
-                        .await?;
-                        return Ok(());
+                            let payload = if is_anthropic {
+                                serde_json::json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "tool_firewall_confirm_required",
+                                        "code": "fylgia_tool_firewall",
+                                        "message": format!("Tool call requires user confirmation: {}", verdict.summary()),
+                                        "approval_id": approval_id,
+                                    }
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "error": {
+                                        "type": "tool_firewall_confirm_required",
+                                        "code": "fylgia_tool_firewall",
+                                        "message": format!("Tool call requires user confirmation: {}", verdict.summary()),
+                                        "approval_id": approval_id,
+                                    }
+                                })
+                            };
+                            let bytes = serde_json::to_vec(&payload)?;
+                            write_http_response(
+                                stream,
+                                402,
+                                "Payment Required",
+                                &[
+                                    ("Content-Type", "application/json"),
+                                    ("X-Fylgia-Tool-Firewall", "confirm"),
+                                ],
+                                &bytes,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1989,6 +2618,8 @@ async fn handle_proxy_endpoint(
                 ("spend_block", "blocked")
             } else if status_code >= 400 {
                 (protocol_event_type(protocol), "error")
+            } else if fw_approved_once {
+                (protocol_event_type(protocol), "approved_once")
             } else if total_dlp_hits > 0 && dlp_cfg.action == DlpAction::Redact {
                 (protocol_event_type(protocol), "redacted")
             } else {
@@ -2012,6 +2643,11 @@ async fn handle_proxy_endpoint(
             };
             ev.dlp_hits = build_dlp_hit_labels(&dlp_hit_kinds, total_dlp_hits);
             ev.detail = fw_detail;
+            ev.repo = repo.clone();
+            ev.branch = branch.clone();
+            ev.session_id = session_id.clone();
+            ev.latency_ms = Some(latency_ms);
+            ev.tokens_per_sec = tokens_per_sec;
             record_proxy_audit(audit_logger, ev).await;
 
             let dlp_hits_header = total_dlp_hits.to_string();
@@ -2037,6 +2673,9 @@ async fn handle_proxy_endpoint(
             }
             if let Some(ref tc) = fw_tool_count_header {
                 headers.push(("X-Fylgia-Tool-Calls", tc.as_str()));
+            }
+            if let Some(ref lw) = lock_warning_header {
+                headers.push(("X-Fylgia-Lock-Warning", lw.as_str()));
             }
             write_http_response(
                 stream,
@@ -2090,19 +2729,27 @@ async fn handle_proxy_endpoint(
                 && !redaction_map.is_empty();
 
             let mut usage_acc = TokenUsage::default();
+            let mut usage_utf8_dec = Utf8ChunkDecoder::new();
             let mut sse_line_buf = String::new();
             let mut finish_tracker = OpenAiSseFinishTracker::default();
             let mut rehydrator = SseDlpRehydrator::new(protocol);
             let mut sse_firewall = SseToolFirewall::new(protocol);
             let mut stream_upstream_err = false;
             let mut stream_write_err: Option<anyhow::Error> = None;
+            let mut first_byte_at: Option<std::time::Instant> = None;
+            let mut confirm_approval_id: Option<String> = None;
+            let grants_ref = ai_router.tool_approval_grants();
 
             while let Some(item) = byte_stream.next().await {
                 match item {
                     Ok(bytes) if !bytes.is_empty() => {
+                        if first_byte_at.is_none() {
+                            first_byte_at = Some(std::time::Instant::now());
+                        }
                         tap_sse_chunk_usage(
                             protocol,
                             &bytes,
+                            &mut usage_utf8_dec,
                             &mut sse_line_buf,
                             &mut usage_acc,
                             &mut finish_tracker,
@@ -2116,7 +2763,58 @@ async fn handle_proxy_endpoint(
                             continue;
                         }
                         if tool_firewall.is_enabled() {
-                            out = sse_firewall.process_chunk(&out, tool_firewall);
+                            out = sse_firewall.process_chunk_with_grants(
+                                &out,
+                                tool_firewall,
+                                Some((&client.client_id, grants_ref)),
+                            );
+                            if let Some((verdict, fp, first_tool)) =
+                                sse_firewall.take_pending_confirm()
+                            {
+                                let approval_id = if client.mode == ClientMode::Unattended {
+                                    None
+                                } else {
+                                    let pending = ai_router
+                                        .spend_approvals()
+                                        .insert_with_context(
+                                            &client.client_id,
+                                            "tool_firewall_confirm",
+                                            0.0,
+                                            &meta.tier,
+                                            vec!["approve_once".to_string(), "deny".to_string()],
+                                            Some(fp),
+                                            first_tool,
+                                            Some(verdict.summary()),
+                                        )
+                                        .await;
+                                    let notif =
+                                        crate::agent_bus::herdr::HerdrApprovalNotification {
+                                            approval_id: pending.id.clone(),
+                                            title:
+                                                "Fylgia tool-call firewall confirmation required"
+                                                    .to_string(),
+                                            summary: format!(
+                                                "Client '{}' triggered tool firewall (SSE): {}",
+                                                client.client_id,
+                                                verdict.summary()
+                                            ),
+                                            client_id: Some(client.client_id.clone()),
+                                            estimated_cost_usd: None,
+                                        };
+                                    tokio::spawn(async move {
+                                        let _ =
+                                            crate::agent_bus::herdr::notify_approval_if_available(
+                                                &notif,
+                                            )
+                                            .await;
+                                    });
+                                    Some(pending.id)
+                                };
+                                confirm_approval_id = approval_id.clone();
+                                let confirm_frame = sse_firewall
+                                    .format_confirm_frame(&verdict, approval_id.as_deref());
+                                out.extend_from_slice(confirm_frame.as_bytes());
+                            }
                             if out.is_empty() {
                                 if sse_firewall.is_blocked() {
                                     break;
@@ -2202,10 +2900,56 @@ async fn handle_proxy_endpoint(
                 };
                 if tool_firewall.is_enabled() {
                     if !tail.is_empty() {
-                        tail = sse_firewall.process_chunk(&tail, tool_firewall);
+                        tail = sse_firewall.process_chunk_with_grants(
+                            &tail,
+                            tool_firewall,
+                            Some((&client.client_id, grants_ref)),
+                        );
                     }
-                    let fw_tail = sse_firewall.flush(tool_firewall);
+                    let fw_tail = sse_firewall
+                        .flush_with_grants(tool_firewall, Some((&client.client_id, grants_ref)));
                     tail.extend_from_slice(&fw_tail);
+                    if let Some((verdict, fp, first_tool)) = sse_firewall.take_pending_confirm() {
+                        let approval_id = if client.mode == ClientMode::Unattended {
+                            None
+                        } else {
+                            let pending = ai_router
+                                .spend_approvals()
+                                .insert_with_context(
+                                    &client.client_id,
+                                    "tool_firewall_confirm",
+                                    0.0,
+                                    &meta.tier,
+                                    vec!["approve_once".to_string(), "deny".to_string()],
+                                    Some(fp),
+                                    first_tool,
+                                    Some(verdict.summary()),
+                                )
+                                .await;
+                            let notif = crate::agent_bus::herdr::HerdrApprovalNotification {
+                                approval_id: pending.id.clone(),
+                                title: "Fylgia tool-call firewall confirmation required"
+                                    .to_string(),
+                                summary: format!(
+                                    "Client '{}' triggered tool firewall (SSE): {}",
+                                    client.client_id,
+                                    verdict.summary()
+                                ),
+                                client_id: Some(client.client_id.clone()),
+                                estimated_cost_usd: None,
+                            };
+                            tokio::spawn(async move {
+                                let _ =
+                                    crate::agent_bus::herdr::notify_approval_if_available(&notif)
+                                        .await;
+                            });
+                            Some(pending.id)
+                        };
+                        confirm_approval_id = approval_id.clone();
+                        let confirm_frame =
+                            sse_firewall.format_confirm_frame(&verdict, approval_id.as_deref());
+                        tail.extend_from_slice(confirm_frame.as_bytes());
+                    }
                 }
                 if !tail.is_empty() {
                     if let Err(err) = stream.write_all(&tail).await {
@@ -2216,12 +2960,36 @@ async fn handle_proxy_endpoint(
                 }
             }
 
-            flush_sse_usage(protocol, &mut sse_line_buf, &mut usage_acc);
+            flush_sse_usage(
+                protocol,
+                &mut usage_utf8_dec,
+                &mut sse_line_buf,
+                &mut usage_acc,
+            );
+            let latency_ms = req_started_at.elapsed().as_millis() as u64;
+            let ttft_ms = first_byte_at
+                .map(|t| t.saturating_duration_since(req_started_at).as_millis() as u64);
+            let tokens_per_sec = if usage_acc.output_tokens > 0 && latency_ms > 0 {
+                Some((usage_acc.output_tokens as f64) / (latency_ms as f64 / 1000.0))
+            } else {
+                None
+            };
             let (ev_type, outcome, fw_detail) =
                 if let Some(verdict) = sse_firewall.blocked_verdict() {
-                    ("tool_firewall_block", "blocked", Some(verdict.summary()))
+                    let et = if verdict.action == ToolFirewallAction::Confirm {
+                        "tool_firewall_confirm"
+                    } else {
+                        "tool_firewall_block"
+                    };
+                    (et, "blocked", Some(verdict.summary()))
                 } else if stream_upstream_err || stream_write_err.is_some() {
                     (protocol_event_type(protocol), "error", None)
+                } else if sse_firewall.was_approved_once() {
+                    (
+                        protocol_event_type(protocol),
+                        "approved_once",
+                        sse_firewall.audit_summary(),
+                    )
                 } else if total_dlp_hits > 0 && dlp_cfg.action == DlpAction::Redact {
                     (
                         protocol_event_type(protocol),
@@ -2237,6 +3005,7 @@ async fn handle_proxy_endpoint(
                 };
             let mut ev = AuditEvent::new(ev_type, outcome);
             ev.detail = fw_detail;
+            ev.approval_id = confirm_approval_id;
             ev.client_id = client.client_id.clone();
             ev.tier = meta.tier.clone();
             if matches!(meta.tier.as_str(), "local" | "peer_local") {
@@ -2252,6 +3021,12 @@ async fn handle_proxy_endpoint(
                 0.0
             };
             ev.dlp_hits = build_dlp_hit_labels(&dlp_hit_kinds, total_dlp_hits);
+            ev.repo = repo.clone();
+            ev.branch = branch.clone();
+            ev.session_id = session_id.clone();
+            ev.ttft_ms = ttft_ms;
+            ev.latency_ms = Some(latency_ms);
+            ev.tokens_per_sec = tokens_per_sec;
             record_proxy_audit(audit_logger, ev).await;
 
             if let Some(err) = stream_write_err {
@@ -2444,6 +3219,7 @@ struct RehydrateLaneState {
 /// OpenAI Responses, and Anthropic Messages SSE streams.
 struct SseDlpRehydrator {
     protocol: ProxyProtocol,
+    utf8_dec: Utf8ChunkDecoder,
     line_buf: String,
     lanes: std::collections::BTreeMap<String, RehydrateLaneState>,
 }
@@ -2452,6 +3228,7 @@ impl SseDlpRehydrator {
     fn new(protocol: ProxyProtocol) -> Self {
         Self {
             protocol,
+            utf8_dec: Utf8ChunkDecoder::new(),
             line_buf: String::new(),
             lanes: std::collections::BTreeMap::new(),
         }
@@ -2459,7 +3236,7 @@ impl SseDlpRehydrator {
 
     fn process_chunk(&mut self, bytes: &[u8], map: &DlpRedactionMap) -> Vec<u8> {
         let mut out = String::new();
-        self.line_buf.push_str(&String::from_utf8_lossy(bytes));
+        self.line_buf.push_str(&self.utf8_dec.decode(bytes));
         while let Some(pos) = self.line_buf.find('\n') {
             let line = self.line_buf[..=pos].to_string();
             self.line_buf.drain(..=pos);
@@ -2470,6 +3247,7 @@ impl SseDlpRehydrator {
 
     fn flush(&mut self, map: &DlpRedactionMap) -> Vec<u8> {
         let mut out = String::new();
+        self.line_buf.push_str(&self.utf8_dec.flush());
         if !self.line_buf.is_empty() {
             let tail = std::mem::take(&mut self.line_buf);
             self.process_line(&tail, map, &mut out);
@@ -2636,60 +3414,99 @@ impl SseDlpRehydrator {
                     .and_then(|m| m.as_str())
                     .unwrap_or("")
                     .to_string();
-                let has_finish = json
-                    .pointer("/choices/0/finish_reason")
-                    .is_some_and(|v| !v.is_null());
-                if let Some(choice) = json
-                    .get_mut("choices")
-                    .and_then(|c| c.as_array_mut())
-                    .and_then(|arr| arr.get_mut(0))
-                {
-                    if let Some(delta) = choice.get_mut("delta") {
-                        if let Some(text) = delta
-                            .get("content")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                        {
-                            handled_delta = true;
-                            let emit = self.apply_delta_lane(
-                                "oai:text".to_string(),
-                                RehydrateLaneKind::OpenAiText,
-                                &model,
-                                &text,
-                                map,
-                            );
-                            if let Some(obj) = delta.as_object_mut() {
-                                obj.insert("content".to_string(), serde_json::Value::String(emit));
-                            }
-                        }
-                        if let Some(tcs) =
-                            delta.get_mut("tool_calls").and_then(|v| v.as_array_mut())
-                        {
-                            for tc in tcs {
-                                let tool_index =
-                                    tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                if let Some(args) = tc
-                                    .get("function")
-                                    .and_then(|f| f.get("arguments"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string)
-                                {
-                                    handled_delta = true;
-                                    let emit = self.apply_delta_lane(
-                                        format!("oai:tool:{tool_index}"),
-                                        RehydrateLaneKind::OpenAiToolArgs { tool_index },
-                                        &model,
-                                        &args,
-                                        map,
+                let has_finish =
+                    json.get("choices")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|ch| ch.get("finish_reason").is_some_and(|v| !v.is_null()))
+                        });
+                if let Some(choices) = json.get_mut("choices").and_then(|c| c.as_array_mut()) {
+                    for (choice_idx, choice) in choices.iter_mut().enumerate() {
+                        if let Some(delta) = choice.get_mut("delta") {
+                            if let Some(text) = delta
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                            {
+                                handled_delta = true;
+                                let lane_key = if choice_idx == 0 {
+                                    "oai:text".to_string()
+                                } else {
+                                    format!("oai:c{choice_idx}:text")
+                                };
+                                let emit = self.apply_delta_lane(
+                                    lane_key,
+                                    RehydrateLaneKind::OpenAiText,
+                                    &model,
+                                    &text,
+                                    map,
+                                );
+                                if let Some(obj) = delta.as_object_mut() {
+                                    obj.insert(
+                                        "content".to_string(),
+                                        serde_json::Value::String(emit),
                                     );
-                                    if let Some(fobj) =
-                                        tc.get_mut("function").and_then(|f| f.as_object_mut())
+                                }
+                            }
+                            if let Some(tcs) =
+                                delta.get_mut("tool_calls").and_then(|v| v.as_array_mut())
+                            {
+                                for tc in tcs {
+                                    let tool_index =
+                                        tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0)
+                                            as usize;
+                                    if let Some(args) = tc
+                                        .get("function")
+                                        .and_then(|f| f.get("arguments"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
                                     {
-                                        fobj.insert(
-                                            "arguments".to_string(),
-                                            serde_json::Value::String(emit),
+                                        handled_delta = true;
+                                        let lane_key = if choice_idx == 0 {
+                                            format!("oai:tool:{tool_index}")
+                                        } else {
+                                            format!("oai:c{choice_idx}:tool:{tool_index}")
+                                        };
+                                        let emit = self.apply_delta_lane(
+                                            lane_key,
+                                            RehydrateLaneKind::OpenAiToolArgs { tool_index },
+                                            &model,
+                                            &args,
+                                            map,
                                         );
+                                        if let Some(fobj) =
+                                            tc.get_mut("function").and_then(|f| f.as_object_mut())
+                                        {
+                                            fobj.insert(
+                                                "arguments".to_string(),
+                                                serde_json::Value::String(emit),
+                                            );
+                                        }
                                     }
+                                }
+                            }
+                            if let Some(fc_args) = delta
+                                .pointer("/function_call/arguments")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                            {
+                                handled_delta = true;
+                                let emit = self.apply_delta_lane(
+                                    format!("oai:c{choice_idx}:fn"),
+                                    RehydrateLaneKind::OpenAiToolArgs { tool_index: 0 },
+                                    &model,
+                                    &fc_args,
+                                    map,
+                                );
+                                if let Some(fc_obj) = delta
+                                    .get_mut("function_call")
+                                    .and_then(|f| f.as_object_mut())
+                                {
+                                    fc_obj.insert(
+                                        "arguments".to_string(),
+                                        serde_json::Value::String(emit),
+                                    );
                                 }
                             }
                         }
@@ -2873,11 +3690,14 @@ impl SseDlpRehydrator {
 /// dropped and replaced with a protocol-native firewall error frame.
 struct SseToolFirewall {
     protocol: ProxyProtocol,
+    utf8_dec: Utf8ChunkDecoder,
     line_buf: String,
     pending_event_line: Option<String>,
     buffered_frames: Vec<String>,
     active_tools: std::collections::BTreeMap<usize, ExtractedToolCall>,
     blocked_verdict: Option<ToolFirewallVerdict>,
+    pending_confirm: Option<(ToolFirewallVerdict, String, Option<String>)>,
+    approved_once: bool,
     audited_tools: Vec<String>,
 }
 
@@ -2885,11 +3705,14 @@ impl SseToolFirewall {
     fn new(protocol: ProxyProtocol) -> Self {
         Self {
             protocol,
+            utf8_dec: Utf8ChunkDecoder::new(),
             line_buf: String::new(),
             pending_event_line: None,
             buffered_frames: Vec::new(),
             active_tools: std::collections::BTreeMap::new(),
             blocked_verdict: None,
+            pending_confirm: None,
+            approved_once: false,
             audited_tools: Vec::new(),
         }
     }
@@ -2900,6 +3723,14 @@ impl SseToolFirewall {
 
     fn blocked_verdict(&self) -> Option<&ToolFirewallVerdict> {
         self.blocked_verdict.as_ref()
+    }
+
+    fn take_pending_confirm(&mut self) -> Option<(ToolFirewallVerdict, String, Option<String>)> {
+        self.pending_confirm.take()
+    }
+
+    fn was_approved_once(&self) -> bool {
+        self.approved_once
     }
 
     fn audit_summary(&self) -> Option<String> {
@@ -2949,7 +3780,59 @@ impl SseToolFirewall {
         }
     }
 
-    fn evaluate_and_release(&mut self, firewall: &ToolFirewall, out: &mut String) -> bool {
+    fn format_confirm_frame(
+        &self,
+        verdict: &ToolFirewallVerdict,
+        approval_id: Option<&str>,
+    ) -> String {
+        let msg = format!(
+            "Tool call requires user confirmation: {}",
+            verdict.summary()
+        );
+        match self.protocol {
+            ProxyProtocol::AnthropicMessages => {
+                let err = serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "tool_firewall_confirm_required",
+                        "code": "fylgia_tool_firewall",
+                        "message": msg,
+                        "approval_id": approval_id,
+                    }
+                });
+                format!(
+                    "event: error\ndata: {err}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                )
+            }
+            ProxyProtocol::OpenAiResponses => {
+                let err = serde_json::json!({
+                    "type": "error",
+                    "code": "fylgia_tool_firewall",
+                    "message": msg,
+                    "approval_id": approval_id,
+                });
+                format!("event: error\ndata: {err}\n\n")
+            }
+            ProxyProtocol::OpenAiChat => {
+                let err = serde_json::json!({
+                    "error": {
+                        "type": "tool_firewall_confirm_required",
+                        "code": "fylgia_tool_firewall",
+                        "message": msg,
+                        "approval_id": approval_id,
+                    }
+                });
+                format!("data: {err}\n\ndata: [DONE]\n\n")
+            }
+        }
+    }
+
+    fn evaluate_and_release(
+        &mut self,
+        firewall: &ToolFirewall,
+        grants: Option<(&str, &ToolApprovalGrantStore)>,
+        out: &mut String,
+    ) -> bool {
         if self.active_tools.is_empty() && self.buffered_frames.is_empty() {
             return true;
         }
@@ -2965,9 +3848,37 @@ impl SseToolFirewall {
             return true;
         }
         let verdict = firewall.evaluate(&calls);
-        if verdict.is_blocking() {
+        if verdict.action == ToolFirewallAction::Block {
             out.push_str(&self.format_blocked_frame(&verdict));
             self.blocked_verdict = Some(verdict);
+            return false;
+        }
+        if verdict.action == ToolFirewallAction::Confirm {
+            let fp = tool_calls_fingerprint(&calls);
+            if let Some((client_id, store)) = grants {
+                if store.consume_grant(client_id, &fp) {
+                    self.approved_once = true;
+                    for name in &verdict.tool_names {
+                        self.audited_tools.push(name.clone());
+                    }
+                    for f in buffered {
+                        out.push_str(&f);
+                    }
+                    return true;
+                }
+            }
+            let first_tool = verdict
+                .hits
+                .first()
+                .map(|h| h.tool_name.clone())
+                .or_else(|| verdict.tool_names.first().cloned());
+            self.blocked_verdict = Some(verdict.clone());
+            if grants.is_some() {
+                // Async stream loop will register PendingSpendApproval and emit confirm frame with approval_id.
+                self.pending_confirm = Some((verdict, fp, first_tool));
+            } else {
+                out.push_str(&self.format_confirm_frame(&verdict, None));
+            }
             return false;
         }
         for name in &verdict.tool_names {
@@ -2979,16 +3890,26 @@ impl SseToolFirewall {
         true
     }
 
+    #[cfg(test)]
     fn process_chunk(&mut self, bytes: &[u8], firewall: &ToolFirewall) -> Vec<u8> {
+        self.process_chunk_with_grants(bytes, firewall, None)
+    }
+
+    fn process_chunk_with_grants(
+        &mut self,
+        bytes: &[u8],
+        firewall: &ToolFirewall,
+        grants: Option<(&str, &ToolApprovalGrantStore)>,
+    ) -> Vec<u8> {
         if self.is_blocked() {
             return Vec::new();
         }
         let mut out = String::new();
-        self.line_buf.push_str(&String::from_utf8_lossy(bytes));
+        self.line_buf.push_str(&self.utf8_dec.decode(bytes));
         while let Some(pos) = self.line_buf.find('\n') {
             let line = self.line_buf[..=pos].to_string();
             self.line_buf.drain(..=pos);
-            self.process_line(&line, firewall, &mut out);
+            self.process_line(&line, firewall, grants, &mut out);
             if self.is_blocked() {
                 break;
             }
@@ -2996,14 +3917,25 @@ impl SseToolFirewall {
         out.into_bytes()
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn flush(&mut self, firewall: &ToolFirewall) -> Vec<u8> {
+        self.flush_with_grants(firewall, None)
+    }
+
+    fn flush_with_grants(
+        &mut self,
+        firewall: &ToolFirewall,
+        grants: Option<(&str, &ToolApprovalGrantStore)>,
+    ) -> Vec<u8> {
         if self.is_blocked() {
             return Vec::new();
         }
         let mut out = String::new();
+        self.line_buf.push_str(&self.utf8_dec.flush());
         if !self.line_buf.is_empty() {
             let tail = std::mem::take(&mut self.line_buf);
-            self.process_line(&tail, firewall, &mut out);
+            self.process_line(&tail, firewall, grants, &mut out);
         }
         if !self.is_blocked() {
             if let Some(ev_line) = self.pending_event_line.take() {
@@ -3013,12 +3945,18 @@ impl SseToolFirewall {
                     self.buffered_frames.push(ev_line);
                 }
             }
-            let _ = self.evaluate_and_release(firewall, &mut out);
+            let _ = self.evaluate_and_release(firewall, grants, &mut out);
         }
         out.into_bytes()
     }
 
-    fn process_line(&mut self, segment: &str, firewall: &ToolFirewall, out: &mut String) {
+    fn process_line(
+        &mut self,
+        segment: &str,
+        firewall: &ToolFirewall,
+        grants: Option<(&str, &ToolApprovalGrantStore)>,
+        out: &mut String,
+    ) {
         let trimmed = segment.trim_end_matches(['\r', '\n']);
 
         if trimmed.starts_with("event:") {
@@ -3063,7 +4001,7 @@ impl SseToolFirewall {
         };
 
         if payload_str == "[DONE]" {
-            if self.evaluate_and_release(firewall, out) {
+            if self.evaluate_and_release(firewall, grants, out) {
                 out.push_str(&frame);
             }
             return;
@@ -3080,44 +4018,74 @@ impl SseToolFirewall {
 
         match self.protocol {
             ProxyProtocol::OpenAiChat => {
-                let choice = json.get("choices").and_then(|c| c.get(0));
-                let tcs = choice
-                    .and_then(|c| c.pointer("/delta/tool_calls"))
-                    .and_then(|v| v.as_array());
-                let has_tcs = tcs.is_some_and(|a| !a.is_empty());
-                let has_finish = choice
-                    .and_then(|c| c.get("finish_reason"))
-                    .is_some_and(|v| !v.is_null());
-
-                if let Some(arr) = tcs {
-                    for tc in arr {
-                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let entry =
-                            self.active_tools
-                                .entry(idx)
-                                .or_insert_with(|| ExtractedToolCall {
-                                    id: String::new(),
-                                    name: String::new(),
-                                    arguments: String::new(),
+                let mut has_tcs = false;
+                let mut has_finish = false;
+                if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
+                    for (choice_idx, choice) in choices.iter().enumerate() {
+                        if choice.get("finish_reason").is_some_and(|v| !v.is_null()) {
+                            has_finish = true;
+                        }
+                        if let Some(arr) = choice
+                            .pointer("/delta/tool_calls")
+                            .and_then(|v| v.as_array())
+                        {
+                            if !arr.is_empty() {
+                                has_tcs = true;
+                            }
+                            for tc in arr {
+                                let raw_idx =
+                                    tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let idx = choice_idx.saturating_mul(1000).saturating_add(raw_idx);
+                                let entry = self.active_tools.entry(idx).or_insert_with(|| {
+                                    ExtractedToolCall {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        arguments: String::new(),
+                                    }
                                 });
-                        if let Some(id) = tc
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            entry.id = id.to_string();
+                                if let Some(id) = tc
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.id = id.to_string();
+                                }
+                                if let Some(name) = tc
+                                    .pointer("/function/name")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.name.push_str(name);
+                                }
+                                if let Some(args) =
+                                    tc.pointer("/function/arguments").and_then(|v| v.as_str())
+                                {
+                                    entry.arguments.push_str(args);
+                                }
+                            }
                         }
-                        if let Some(name) = tc
-                            .pointer("/function/name")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            entry.name.push_str(name);
-                        }
-                        if let Some(args) =
-                            tc.pointer("/function/arguments").and_then(|v| v.as_str())
-                        {
-                            entry.arguments.push_str(args);
+                        if let Some(fc) = choice.pointer("/delta/function_call") {
+                            if fc.is_object() {
+                                has_tcs = true;
+                                let idx = choice_idx.saturating_mul(1000).saturating_add(999);
+                                let entry = self.active_tools.entry(idx).or_insert_with(|| {
+                                    ExtractedToolCall {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        arguments: String::new(),
+                                    }
+                                });
+                                if let Some(name) = fc
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    entry.name.push_str(name);
+                                }
+                                if let Some(args) = fc.get("arguments").and_then(|v| v.as_str()) {
+                                    entry.arguments.push_str(args);
+                                }
+                            }
                         }
                     }
                 }
@@ -3125,16 +4093,21 @@ impl SseToolFirewall {
                 if has_tcs {
                     self.buffered_frames.push(frame);
                     if has_finish {
-                        let _ = self.evaluate_and_release(firewall, out);
+                        let _ = self.evaluate_and_release(firewall, grants, out);
                     }
                 } else if !self.active_tools.is_empty() {
-                    if has_finish
-                        || choice
-                            .and_then(|c| c.pointer("/delta/content"))
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty())
-                    {
-                        if self.evaluate_and_release(firewall, out) {
+                    let has_text_content = json
+                        .get("choices")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|c| {
+                                c.pointer("/delta/content")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| !s.is_empty())
+                            })
+                        });
+                    if has_finish || has_text_content {
+                        if self.evaluate_and_release(firewall, grants, out) {
                             out.push_str(&frame);
                         }
                     } else {
@@ -3184,10 +4157,10 @@ impl SseToolFirewall {
                     }
                     "content_block_stop" if self.active_tools.contains_key(&idx) => {
                         self.buffered_frames.push(frame);
-                        let _ = self.evaluate_and_release(firewall, out);
+                        let _ = self.evaluate_and_release(firewall, grants, out);
                     }
                     "message_delta" | "message_stop" if !self.active_tools.is_empty() => {
-                        if self.evaluate_and_release(firewall, out) {
+                        if self.evaluate_and_release(firewall, grants, out) {
                             out.push_str(&frame);
                         }
                     }
@@ -3269,10 +4242,10 @@ impl SseToolFirewall {
                             }
                         }
                         self.buffered_frames.push(frame);
-                        let _ = self.evaluate_and_release(firewall, out);
+                        let _ = self.evaluate_and_release(firewall, grants, out);
                     }
                     "response.completed" if !self.active_tools.is_empty() => {
-                        if self.evaluate_and_release(firewall, out) {
+                        if self.evaluate_and_release(firewall, grants, out) {
                             out.push_str(&frame);
                         }
                     }
@@ -3409,7 +4382,13 @@ async fn write_http_headers(
     headers: &[(&str, &str)],
     content_length: Option<usize>,
 ) -> Result<()> {
-    let mut head = format!("HTTP/1.1 {status_code} {reason}\r\nConnection: close\r\n");
+    let has_connection_hdr = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("connection"));
+    let mut head = format!("HTTP/1.1 {status_code} {reason}\r\n");
+    if !has_connection_hdr {
+        head.push_str("Connection: close\r\n");
+    }
     if let Some(len) = content_length {
         head.push_str(&format!("Content-Length: {len}\r\n"));
     }
@@ -5174,5 +6153,301 @@ hard_ceiling_daily_usd = 1.5
         let _ = srv_task.await;
         mock_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint1_v2_utf8_decoder_and_sse_confirm_grant_and_multi_choice() {
+        let sample = "Hello 🦀 漢字 café!";
+        let mut dec = Utf8ChunkDecoder::new();
+        let mut reconstructed = String::new();
+        for b in sample.as_bytes() {
+            reconstructed.push_str(&dec.decode(&[*b]));
+        }
+        reconstructed.push_str(&dec.flush());
+        assert_eq!(reconstructed, sample);
+        assert!(!reconstructed.contains('\u{FFFD}'));
+
+        let fw = ToolFirewall::new(
+            ToolFirewallConfig {
+                enabled: true,
+                default_action: ToolFirewallAction::Audit,
+                critical_action: ToolFirewallAction::Confirm,
+                ..ToolFirewallConfig::default()
+            },
+            Vec::new(),
+        );
+        let grants = ToolApprovalGrantStore::new();
+        let sse_payload = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}},{\"index\":1,\"delta\":{\"function_call\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"rm -rf /\\\"}\"}},\"finish_reason\":\"function_call\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let mut sse1 = SseToolFirewall::new(ProxyProtocol::OpenAiChat);
+        let _ =
+            sse1.process_chunk_with_grants(sse_payload.as_bytes(), &fw, Some(("alice", &grants)));
+        let (verdict, fp, first_tool) = sse1
+            .take_pending_confirm()
+            .expect("choices[1] legacy function_call must trigger pending_confirm");
+        assert_eq!(verdict.action, ToolFirewallAction::Confirm);
+        assert_eq!(first_tool.as_deref(), Some("bash"));
+
+        grants.grant_once("alice", &fp, Duration::from_secs(60));
+        let mut sse2 = SseToolFirewall::new(ProxyProtocol::OpenAiChat);
+        let out2 =
+            sse2.process_chunk_with_grants(sse_payload.as_bytes(), &fw, Some(("alice", &grants)));
+        assert!(!sse2.is_blocked());
+        assert!(sse2.was_approved_once());
+        assert!(String::from_utf8_lossy(&out2).contains("rm -rf /"));
+
+        let mut sse3 = SseToolFirewall::new(ProxyProtocol::OpenAiChat);
+        let _ =
+            sse3.process_chunk_with_grants(sse_payload.as_bytes(), &fw, Some(("alice", &grants)));
+        assert!(sse3.take_pending_confirm().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_sprint3_cockpit_ui_cookie_auth_csrf_live_approval_and_hot_reload() {
+        let dir =
+            std::env::temp_dir().join(format!("fylgia-cockpit-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[proxy.tool_firewall]\nenabled = true\ncritical_action = \"block\"\n",
+        )
+        .unwrap();
+
+        let cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            ..MycelConfig::default()
+        };
+        let router = crate::ai::AiRouter::cloud_only(&cfg).await.unwrap();
+        let proxy_cfg = ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            clients: vec![ProxyClientConfig {
+                name: "admin".to_string(),
+                key: "tok-cockpit-secret".to_string(),
+                ..Default::default()
+            }],
+            ..ProxyConfig::default()
+        };
+
+        let server = Arc::new(
+            ProxyServer::bind(proxy_cfg, router.clone())
+                .await
+                .unwrap()
+                .with_reload_config_path(cfg_path.clone(), true),
+        );
+        let addr = server.local_addr();
+        let fw_handle = server.tool_firewall_handle();
+        let st = Arc::clone(&server);
+        let join = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        // 1. GET /ui returns embedded HTML with strict CSP + no external origins
+        let (s_ui, h_ui, b_ui) = send_raw_http_request(
+            addr,
+            "GET /ui HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_ui, 200);
+        assert!(h_ui
+            .to_ascii_lowercase()
+            .contains("content-security-policy: default-src 'self'"));
+        assert!(h_ui.to_ascii_lowercase().contains("frame-ancestors 'none'"));
+        assert!(h_ui.to_ascii_lowercase().contains("x-frame-options: deny"));
+        assert!(b_ui.contains("Fylgia Flight Recorder"));
+
+        // 2. GET /api/v1/state without auth -> 401
+        let (s_unauth, _, _) = send_raw_http_request(
+            addr,
+            "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s_unauth, 401);
+
+        // 3. POST /api/v1/session exchanges bearer token for HttpOnly; SameSite=Strict cookie
+        let sess_body = r#"{"token":"tok-cockpit-secret"}"#;
+        let (s_sess, h_sess, _) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/session HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sess_body.len(),
+                sess_body
+            ),
+        )
+        .await;
+        assert_eq!(s_sess, 200);
+        let cookie_line = h_sess
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("Set-Cookie header missing");
+        assert!(cookie_line.contains("HttpOnly"));
+        assert!(cookie_line.contains("SameSite=Strict"));
+        let cookie_pair = cookie_line
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 4. GET /api/v1/state with cookie succeeds
+        let (s_state, _, b_state) = send_raw_http_request(
+            addr,
+            &format!(
+                "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(s_state, 200, "state failed: {b_state}");
+        assert!(b_state.contains("\"spend\""));
+        assert!(b_state.contains("\"pending_approvals\""));
+
+        // 5. Cookie-authenticated mutating POST without X-Fylgia-Ui: 1 is rejected (403 CSRF)
+        let approval_id = router
+            .spend_approvals()
+            .insert_with_context(
+                "admin",
+                "confirm test",
+                0.0,
+                "tool_firewall",
+                vec!["approve_once".to_string(), "deny".to_string()],
+                Some("fp-test".to_string()),
+                Some("bash".to_string()),
+                Some("rm -rf /tmp/x".to_string()),
+            )
+            .await
+            .id;
+        let act_body = r#"{"action":"approve_once"}"#;
+        let (s_csrf, _, _) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/approvals/{approval_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie_pair}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                act_body.len(),
+                act_body
+            ),
+        )
+        .await;
+        assert_eq!(s_csrf, 403);
+
+        // 6. With X-Fylgia-Requested-With: cockpit, approval succeeds and issues single-use tool grant
+        let (s_ok, _, b_ok) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/approvals/{approval_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Fylgia-Requested-With: cockpit\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                act_body.len(),
+                act_body
+            ),
+        )
+        .await;
+        assert_eq!(s_ok, 200, "approval failed: {b_ok}");
+        assert!(router
+            .tool_approval_grants()
+            .consume_grant("admin", "fp-test"));
+
+        // 7. POST /api/v1/reload hot-reloads ToolFirewall from config.toml without restart
+        let (s_rel, _, b_rel) = send_raw_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Fylgia-Requested-With: cockpit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(s_rel, 200, "reload failed: {b_rel}");
+        let fw_after = fw_handle.read().unwrap().clone();
+        assert_eq!(
+            fw_after
+                .evaluate(&[crate::policy::ExtractedToolCall {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: r#"{"command":"rm -rf /"}"#.to_string(),
+                }])
+                .action,
+            ToolFirewallAction::Block
+        );
+
+        join.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sprint4_http_keep_alive_connection_reuse() {
+        let cfg = MycelConfig::default();
+        let router = crate::ai::AiRouter::cloud_only(&cfg).await.unwrap();
+        let proxy_cfg = ProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_non_loopback: false,
+            clients: vec![ProxyClientConfig {
+                name: "ka-client".to_string(),
+                key: "tok-ka-123".to_string(),
+                ..Default::default()
+            }],
+            ..ProxyConfig::default()
+        };
+        let server = Arc::new(ProxyServer::bind(proxy_cfg, router).await.unwrap());
+        let addr = server.local_addr();
+        let st = Arc::clone(&server);
+        let join = tokio::spawn(async move {
+            let _ = st.run().await;
+        });
+
+        // Open ONE TCP socket and issue TWO sequential HTTP/1.1 requests over it!
+        let mut sock = TcpStream::connect(addr).await.expect("connect proxy");
+        let req1 = "GET /.well-known/fylgia.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+        sock.write_all(req1.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        // Read response 1 using Content-Length without EOF
+        let resp1_body = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF on keep-alive response 1");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .expect("Content-Length missing on response 1");
+                if buf.len() >= pos + 4 + cl {
+                    assert!(
+                        head.to_ascii_lowercase().contains("connection: keep-alive"),
+                        "expected Connection: keep-alive, got: {head}"
+                    );
+                    let body = String::from_utf8_lossy(&buf[pos + 4..pos + 4 + cl]).to_string();
+                    buf.drain(..pos + 4 + cl);
+                    break body;
+                }
+            }
+        };
+        assert!(
+            resp1_body.contains("\"version\"") || resp1_body.contains("\"endpoints\""),
+            "unexpected discovery body: {resp1_body}"
+        );
+
+        // Reuse the SAME TCP socket for Request #2 (with Connection: close)
+        let req2 = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-ka-123\r\nConnection: close\r\n\r\n";
+        sock.write_all(req2.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+        let mut rest = buf;
+        sock.read_to_end(&mut rest).await.unwrap();
+        let resp2 = String::from_utf8_lossy(&rest).to_string();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "resp2: {resp2}");
+        assert!(resp2.contains("fylgia/auto"), "resp2: {resp2}");
+
+        join.abort();
     }
 }

@@ -466,6 +466,10 @@ pub struct MycelConfig {
     /// `[gateway]` section (optional, disabled-by-default upstream enterprise gateway sidecar client)
     #[serde(default)]
     pub gateway: crate::proxy::gateway::UpstreamGatewayConfig,
+
+    /// `[pricing]` section (optional per-model USD/1M token pricing overrides)
+    #[serde(default)]
+    pub pricing: crate::ai::spend::PricingConfig,
 }
 
 /// Raw deserialization target for `MycelConfig` with `deny_unknown_fields`
@@ -545,6 +549,8 @@ struct MycelConfigRaw {
     otlp: crate::audit::OtlpConfig,
     #[serde(default)]
     gateway: crate::proxy::gateway::UpstreamGatewayConfig,
+    #[serde(default)]
+    pricing: crate::ai::spend::PricingConfig,
 }
 
 impl From<MycelConfigRaw> for MycelConfig {
@@ -584,6 +590,7 @@ impl From<MycelConfigRaw> for MycelConfig {
             policy: raw.policy,
             otlp: raw.otlp,
             gateway: raw.gateway,
+            pricing: raw.pricing,
         };
         cfg.sync_ai_section();
         cfg
@@ -830,6 +837,26 @@ pub struct MeshConfig {
     /// Strictly opt-in Nostr identity and encrypted relay mailbox config
     #[serde(default)]
     pub nostr: crate::sync::nostr::NostrSyncConfig,
+
+    /// Opt-in: advertise this host's local GPU inference server to trusted mesh peers via signed `InferenceLease` heartbeats
+    #[serde(default)]
+    pub share_local_inference: bool,
+
+    /// Optional explicit port (>= 1024) advertised in `InferenceLease` heartbeats (defaults to local Ollama/llama.cpp port)
+    #[serde(default)]
+    pub inference_lease_port: Option<u16>,
+
+    /// Optional explicit model IDs advertised in `InferenceLease` heartbeats (defaults to `[local_model]`)
+    #[serde(default)]
+    pub inference_lease_models: Vec<String>,
+
+    /// Context window advertised in `InferenceLease` heartbeats
+    #[serde(default = "default_inference_lease_ctx")]
+    pub inference_lease_context_window: u32,
+}
+
+fn default_inference_lease_ctx() -> u32 {
+    32768
 }
 
 impl Default for MeshConfig {
@@ -853,6 +880,10 @@ impl Default for MeshConfig {
             relay_server_enabled: false,
             relay_listen_addr: None,
             nostr: crate::sync::nostr::NostrSyncConfig::default(),
+            share_local_inference: false,
+            inference_lease_port: None,
+            inference_lease_models: Vec::new(),
+            inference_lease_context_window: default_inference_lease_ctx(),
         }
     }
 }
@@ -1056,6 +1087,7 @@ impl Default for MycelConfig {
             policy: OrgPolicyConfig::default(),
             otlp: crate::audit::OtlpConfig::default(),
             gateway: crate::proxy::gateway::UpstreamGatewayConfig::default(),
+            pricing: crate::ai::spend::PricingConfig::default(),
         }
     }
 }
@@ -1171,6 +1203,7 @@ impl MycelConfig {
             }
         }
 
+        crate::ai::spend::set_pricing_overrides(&config.pricing);
         Ok(config)
     }
 
@@ -1638,6 +1671,9 @@ allow_network = false
             allowed_providers: Some(vec!["anthropic".to_string()]),
             denied_models: vec!["gpt-3.5-turbo".to_string()],
             denied_commands: vec!["rm -rf /".to_string()],
+            forbid_non_loopback: false,
+            forbid_dlp_rehydrate: false,
+            min_tool_firewall_action: None,
         };
         let signed = crate::policy::sign_bundle(&bundle, &key_bytes, "org-k1").unwrap();
         std::fs::write(&bundle_path, serde_json::to_string(&signed).unwrap()).unwrap();

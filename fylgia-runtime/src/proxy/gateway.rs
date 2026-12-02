@@ -55,7 +55,7 @@ pub enum UpstreamAuthMode {
 /// Configuration for forwarding inference and redacted audit events to a
 /// central enterprise Mycel gateway (disabled by default).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UpstreamGatewayConfig {
     pub enabled: bool,
     pub url: Option<String>,

@@ -118,10 +118,17 @@ pub struct ToolFirewallConfig {
     /// Consecutive identical failing tool-call turns before tripping HTTP 402 (`0` = disabled).
     #[serde(default = "default_max_semantic_loop_repeats")]
     pub max_semantic_loop_repeats: u32,
+    /// Action taken when a write/edit tool call targets a path locked by another agent on `AgentBus` (default: `warn`).
+    #[serde(default = "default_workspace_lock_action")]
+    pub workspace_lock_action: ToolFirewallAction,
 }
 
 fn default_critical_action() -> ToolFirewallAction {
     ToolFirewallAction::Block
+}
+
+fn default_workspace_lock_action() -> ToolFirewallAction {
+    ToolFirewallAction::Warn
 }
 
 impl Default for ToolFirewallConfig {
@@ -134,6 +141,7 @@ impl Default for ToolFirewallConfig {
             denied_patterns: Vec::new(),
             allowed_patterns: Vec::new(),
             max_semantic_loop_repeats: DEFAULT_MAX_SEMANTIC_LOOP_REPEATS,
+            workspace_lock_action: default_workspace_lock_action(),
         }
     }
 }
@@ -426,6 +434,265 @@ impl ToolFirewall {
             tool_names,
             hits,
         }
+    }
+
+    /// Configured action when a tool call conflicts with another agent's active workspace lock.
+    pub fn workspace_lock_action(&self) -> ToolFirewallAction {
+        self.config.workspace_lock_action
+    }
+
+    /// Inspect `calls` for write/edit operations targeting a path covered by an active
+    /// `WorkspaceLock` held by a *different* agent.
+    pub fn evaluate_workspace_locks(
+        &self,
+        calls: &[ExtractedToolCall],
+        caller_agent: &str,
+        active_locks: &[crate::agent_bus::WorkspaceLock],
+    ) -> Option<ToolFirewallVerdict> {
+        if !self.config.enabled || active_locks.is_empty() || calls.is_empty() {
+            return None;
+        }
+        let caller_norm = caller_agent.trim();
+        let mut hits = Vec::new();
+        let mut tool_names = Vec::new();
+
+        for call in calls {
+            let paths = extract_write_target_paths(&call.name, &call.arguments);
+            if paths.is_empty() {
+                continue;
+            }
+            for lock in active_locks {
+                if !caller_norm.is_empty() && lock.owner_agent_id.eq_ignore_ascii_case(caller_norm)
+                {
+                    continue;
+                }
+                for target in &paths {
+                    if path_matches_lock(target, &lock.resource) {
+                        tool_names.push(call.name.clone());
+                        hits.push(ToolFirewallHit {
+                            rule_id: "workspace_lock_conflict".to_string(),
+                            severity: ToolRuleSeverity::High,
+                            tool_name: call.name.clone(),
+                            reason: format!(
+                                "Write target '{}' conflicts with active lock '{}' held by '{}'",
+                                target, lock.resource, lock.owner_agent_id
+                            ),
+                            org_enforced: false,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if hits.is_empty() {
+            None
+        } else {
+            Some(ToolFirewallVerdict {
+                action: self.config.workspace_lock_action,
+                tool_count: calls.len(),
+                tool_names,
+                hits,
+            })
+        }
+    }
+}
+
+static WRITE_TOOL_NAME_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:write|edit|patch|create|delete|remove|rename|move|append|modify|save|replace|str_replace|apply_diff|fs_write)")
+        .expect("valid write tool regex")
+});
+
+/// Extract probable file/directory write targets from a tool invocation's arguments.
+pub fn extract_write_target_paths(tool_name: &str, arguments: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_write_tool = WRITE_TOOL_NAME_RE.is_match(tool_name);
+    let is_shell_tool = SHELL_OR_EXEC_TOOL_RE.is_match(tool_name);
+    if !is_write_tool && !is_shell_tool {
+        return out;
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(arguments) {
+        if let Some(obj) = val.as_object() {
+            if is_write_tool {
+                for key in [
+                    "path",
+                    "file_path",
+                    "target_file",
+                    "target_path",
+                    "filename",
+                    "file",
+                    "destination",
+                    "dest",
+                    "Path",
+                ] {
+                    if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            if is_shell_tool {
+                for key in ["command", "cmd", "script", "CommandLine"] {
+                    if let Some(cmd) = obj.get(key).and_then(|v| v.as_str()) {
+                        extract_shell_write_targets(cmd, &mut out);
+                    }
+                }
+            }
+        }
+    } else if is_shell_tool {
+        extract_shell_write_targets(arguments, &mut out);
+    }
+    out
+}
+
+fn extract_shell_write_targets(cmd: &str, out: &mut Vec<String>) {
+    // Capture simple output redirections (`> path` / `>> path`) or `tee path`.
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        if (*tok == ">" || *tok == ">>" || *tok == "tee") && i + 1 < tokens.len() {
+            let next = tokens[i + 1].trim_matches(|c| c == '"' || c == '\'' || c == ';');
+            if !next.is_empty() && !next.starts_with('-') {
+                out.push(next.to_string());
+            }
+        }
+    }
+}
+
+fn normalize_lock_path(raw: &str) -> String {
+    let stripped = raw.trim().replace('\\', "/");
+    let stripped = stripped.strip_prefix("./").unwrap_or(&stripped);
+    stripped.trim_end_matches('/').to_string()
+}
+
+/// Match a target file path against a workspace lock resource (exact, directory prefix, or `/**` glob).
+pub fn path_matches_lock(target: &str, lock_resource: &str) -> bool {
+    let t = normalize_lock_path(target);
+    let mut l = normalize_lock_path(lock_resource);
+    if t.is_empty() || l.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = l.strip_suffix("/**") {
+        l = prefix.trim_end_matches('/').to_string();
+    } else if let Some(prefix) = l.strip_suffix("/*") {
+        l = prefix.trim_end_matches('/').to_string();
+    }
+    if t == l {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix(&l) {
+        if rest.starts_with('/') {
+            return true;
+        }
+    }
+    // Also match relative suffix when agent provides absolute path `/repo/src/auth.rs` vs lock `src/auth.rs`.
+    if t.ends_with(&format!("/{l}")) || t.contains(&format!("/{l}/")) {
+        return true;
+    }
+    false
+}
+
+/// Compute a deterministic SHA-256 fingerprint for a tool invocation (name + normalized arguments),
+/// used to bind single-use `ToolFirewallAction::Confirm` approval grants to the exact approved call.
+pub fn tool_call_fingerprint(tool_name: &str, arguments: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"fylgia-tool-grant-v1:");
+    hasher.update(tool_name.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    // Normalize whitespace/JSON formatting if possible so harmless re-serialization matches.
+    let normalized = serde_json::from_str::<Value>(arguments)
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| arguments.trim().to_string());
+    hasher.update(normalized.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Compute a combined fingerprint across all flagged tool calls in a response.
+pub fn tool_calls_fingerprint(calls: &[ExtractedToolCall]) -> String {
+    let mut fps: Vec<String> = calls
+        .iter()
+        .map(|c| tool_call_fingerprint(&c.name, &c.arguments))
+        .collect();
+    fps.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"fylgia-tool-batch-v1:");
+    for fp in &fps {
+        hasher.update(fp.as_bytes());
+        hasher.update(b"|");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct ToolGrantEntry {
+    expires_at: Instant,
+}
+
+/// Bounded, TTL-enforcing, single-use grant store for `ToolFirewallAction::Confirm` approvals.
+#[derive(Debug, Clone, Default)]
+pub struct ToolApprovalGrantStore {
+    inner: Arc<Mutex<HashMap<(String, String), ToolGrantEntry>>>,
+}
+
+impl ToolApprovalGrantStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a single-use grant for `(client_id, fingerprint)` valid for `ttl`.
+    pub fn grant_once(&self, client_id: &str, fingerprint: &str, ttl: Duration) {
+        let now = Instant::now();
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= 256 {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        let norm_client = crate::ai::spend::normalize_client_id(client_id);
+        map.insert(
+            (norm_client, fingerprint.to_string()),
+            ToolGrantEntry {
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    /// Consume a valid single-use grant if one exists for `(client_id, fingerprint)` or wildcard `*`.
+    pub fn consume_grant(&self, client_id: &str, fingerprint: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        let norm_client = crate::ai::spend::normalize_client_id(client_id);
+        if map
+            .remove(&(norm_client, fingerprint.to_string()))
+            .is_some()
+        {
+            return true;
+        }
+        map.remove(&("*".to_string(), fingerprint.to_string()))
+            .is_some()
     }
 }
 

@@ -823,11 +823,104 @@ impl AgentBus {
         let line = serde_json::to_string(entry)
             .map_err(|e| AgentBusError::Persistence(format!("serialize failed: {e}")))?;
         let mut file = open_append_0600(path)?;
+        let _lock = BusFileLock::exclusive(path)?;
         writeln!(file, "{line}")
             .map_err(|e| AgentBusError::Persistence(format!("write failed: {e}")))?;
         file.sync_data()
             .map_err(|e| AgentBusError::Persistence(format!("sync failed: {e}")))?;
         Ok(())
+    }
+
+    /// Reload live state from `agent_bus.jsonl` under a shared `flock` (multi-process coherence).
+    pub fn reload_from_disk(&self) -> Result<(), AgentBusError> {
+        let Some(path) = &self.persistence_path else {
+            return Ok(());
+        };
+        let _lock = BusFileLock::shared(path)?;
+        let mut fresh = AgentBusState::default();
+        let now_ms = Utc::now().timestamp_millis();
+        if let Ok(file) = File::open(path) {
+            let reader = BufReader::new(file);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<BusJournalEntry>(trimmed) {
+                    fresh.apply_journal_entry(entry, now_ms);
+                }
+            }
+        }
+        fresh.prune_expired_locks(now_ms);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = fresh;
+        Ok(())
+    }
+
+    /// Atomically compact `agent_bus.jsonl` to only current live agents, unread inbox messages,
+    /// non-expired locks, and live blackboard entries under an exclusive `flock` (`0600` perms).
+    pub fn compact(&self) -> Result<usize, AgentBusError> {
+        let Some(path) = &self.persistence_path else {
+            return Ok(0);
+        };
+        let _lock = BusFileLock::exclusive(path)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let entries = {
+            let mut state = self
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.prune_expired_locks(now_ms);
+            let mut out = Vec::new();
+            for agent in state.agents.values() {
+                out.push(BusJournalEntry::Register(agent.clone()));
+            }
+            for (agent_id, queue) in &state.inboxes {
+                for msg in queue {
+                    out.push(BusJournalEntry::MessageSent {
+                        message: msg.clone(),
+                        delivered_to: vec![agent_id.clone()],
+                    });
+                }
+            }
+            for lock in state.locks.values() {
+                out.push(BusJournalEntry::LockAcquired(lock.clone()));
+            }
+            for bb in state.blackboard.values() {
+                out.push(BusJournalEntry::BlackboardSet(bb.clone()));
+            }
+            out
+        };
+
+        let tmp = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
+        {
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp).map_err(|e| {
+                AgentBusError::Persistence(format!("compact open {} failed: {e}", tmp.display()))
+            })?;
+            for entry in &entries {
+                let line = serde_json::to_string(entry)
+                    .map_err(|e| AgentBusError::Persistence(format!("serialize failed: {e}")))?;
+                writeln!(f, "{line}")
+                    .map_err(|e| AgentBusError::Persistence(format!("write failed: {e}")))?;
+            }
+            f.sync_data()
+                .map_err(|e| AgentBusError::Persistence(format!("sync failed: {e}")))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            AgentBusError::Persistence(format!("compact rename failed: {e}"))
+        })?;
+        Ok(entries.len())
     }
 
     fn record_audit(&self, event_type: &str, client_id: &str, hits: &[DlpHit], outcome: &str) {
@@ -838,6 +931,70 @@ impl AgentBus {
         ev.client_id = client_id.to_string();
         ev.dlp_hits = hits.iter().map(|h| h.kind.as_str().to_string()).collect();
         let _ = audit.log(ev);
+    }
+}
+
+struct BusFileLock {
+    #[cfg(unix)]
+    file: File,
+}
+
+impl BusFileLock {
+    fn lock_path(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    fn exclusive(path: &Path) -> Result<Self, AgentBusError> {
+        Self::acquire(path, true)
+    }
+
+    fn shared(path: &Path) -> Result<Self, AgentBusError> {
+        Self::acquire(path, false)
+    }
+
+    fn acquire(path: &Path, exclusive: bool) -> Result<Self, AgentBusError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let lock_p = Self::lock_path(path);
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(&lock_p)
+                .map_err(|e| {
+                    AgentBusError::Persistence(format!(
+                        "failed to open lock {}: {e}",
+                        lock_p.display()
+                    ))
+                })?;
+            let arg = if exclusive {
+                nix::fcntl::FlockArg::LockExclusive
+            } else {
+                nix::fcntl::FlockArg::LockShared
+            };
+            nix::fcntl::flock(file.as_raw_fd(), arg)
+                .map_err(|e| AgentBusError::Persistence(format!("flock failed: {e}")))?;
+            Ok(Self { file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, exclusive);
+            Ok(Self {})
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BusFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        let _ = nix::fcntl::flock(self.file.as_raw_fd(), nix::fcntl::FlockArg::Unlock);
     }
 }
 

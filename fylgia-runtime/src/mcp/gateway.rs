@@ -18,17 +18,24 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::agent_bus::acp::{AcpDelegateParams, AcpRouter};
 use crate::agent_bus::{AgentBus, AgentMessage, AgentRegistration};
 use crate::ai::providers::ProviderRegistry;
+use crate::audit::{AuditEvent, AuditLogger};
 use crate::config::MycelConfig;
 use crate::executor::resolve_backend;
 use crate::ipc::{IpcRequest, IpcResponse};
+use crate::mcp::client::McpServer;
 use crate::mcp::protocol::{
     error_codes, CallToolParams, CallToolResult, InitializeParams, InitializeResult, JsonRpcError,
     JsonRpcResponse, ListToolsResult, McpTool, RequestId, ServerCapabilities, ServerInfo,
     ToolContent, ToolsCapability,
 };
 use crate::memory::{MemoryScope, MemoryService, SyncPolicy};
+use crate::policy::dlp::{DlpAction, DlpScanner};
+use crate::policy::firewall::{
+    ExtractedToolCall, ToolFirewall, ToolFirewallAction, ToolFirewallConfig,
+};
 use crate::proxy::{discovery_path_for_socket, DiscoveryManifest};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -56,28 +63,62 @@ struct IncomingJsonRpc {
     params: Option<Value>,
 }
 
+/// Federated upstream MCP server managed behind Fylgia's governance pipeline.
+#[derive(Clone)]
+pub struct UpstreamMcpServer {
+    pub server_name: String,
+    pub prefix_tools: bool,
+    pub server: Arc<McpServer>,
+}
+
 /// Local MCP JSON-RPC 2.0 gateway exposing explicit `MemoryService`, live
-/// Cross-Harness `AgentBus` + advisory `WorkspaceLock` coordination, and
-/// read-only Fylgia introspection tools.
+/// Cross-Harness `AgentBus` + Blackboard + ACP delegation + advisory `WorkspaceLock`
+/// coordination, read-only Fylgia introspection tools, AND governed multiplexing/proxying
+/// for external upstream MCP servers.
 #[derive(Clone)]
 pub struct McpGateway {
     memory: MemoryService,
     agent_bus: AgentBus,
+    acp_router: AcpRouter,
     initialized: Arc<AtomicBool>,
     introspection: McpIntrospectionConfig,
     delegate_to_daemon: bool,
+    upstream_servers: Vec<UpstreamMcpServer>,
+    proxy_only: bool,
+    dlp_scanner: DlpScanner,
+    tool_firewall: Arc<ToolFirewall>,
+    audit_logger: Option<Arc<AuditLogger>>,
+    caller_agent_id: String,
+    sandbox_executor: Option<Arc<crate::executor::CodeExecutor>>,
 }
 
 impl McpGateway {
     /// Create a new [`McpGateway`] backed by `memory`.
     pub fn new(memory: MemoryService) -> Self {
+        let agent_bus = AgentBus::new();
+        let acp_router = AcpRouter::new(agent_bus.clone());
         Self {
             memory,
-            agent_bus: AgentBus::new(),
+            agent_bus,
+            acp_router,
             initialized: Arc::new(AtomicBool::new(false)),
             introspection: McpIntrospectionConfig::default(),
             delegate_to_daemon: false,
+            upstream_servers: Vec::new(),
+            proxy_only: false,
+            dlp_scanner: DlpScanner::default(),
+            tool_firewall: Arc::new(ToolFirewall::new(ToolFirewallConfig::default(), Vec::new())),
+            audit_logger: None,
+            caller_agent_id: "mcp".to_string(),
+            sandbox_executor: None,
         }
+    }
+
+    /// Opt-in: expose the governed sandboxed `fylgia_exec` MCP tool (gated by ToolFirewall,
+    /// OS sandbox isolation, outbound DLP redaction, and hash-chained `audit.jsonl`).
+    pub fn with_sandbox_executor(mut self, executor: Arc<crate::executor::CodeExecutor>) -> Self {
+        self.sandbox_executor = Some(executor);
+        self
     }
 
     /// Create a new [`McpGateway`] with explicit introspection path overrides.
@@ -87,13 +128,57 @@ impl McpGateway {
         introspection: McpIntrospectionConfig,
     ) -> Self {
         let delegate = introspection.socket_path.is_some();
-        Self {
-            memory,
-            agent_bus: AgentBus::new(),
-            initialized: Arc::new(AtomicBool::new(false)),
-            introspection,
-            delegate_to_daemon: delegate,
+        let mut gw = Self::new(memory);
+        gw.introspection = introspection;
+        gw.delegate_to_daemon = delegate;
+        gw
+    }
+
+    /// Attach a persistent `flock`-safe [`AgentBus`] (used when daemon is offline or in proxy mode).
+    pub fn with_agent_bus(mut self, agent_bus: AgentBus) -> Self {
+        self.acp_router = AcpRouter::new(agent_bus.clone());
+        self.agent_bus = agent_bus;
+        self
+    }
+
+    /// Configure DLP scanner, ToolFirewall, AuditLogger, and calling agent ID for governed upstream MCP calls.
+    pub fn with_governance(
+        mut self,
+        dlp_scanner: DlpScanner,
+        tool_firewall: Arc<ToolFirewall>,
+        audit_logger: Option<Arc<AuditLogger>>,
+        caller_agent_id: impl Into<String>,
+    ) -> Self {
+        self.dlp_scanner = dlp_scanner;
+        self.tool_firewall = tool_firewall;
+        self.audit_logger = audit_logger;
+        let id = caller_agent_id.into();
+        if !id.trim().is_empty() {
+            self.caller_agent_id = id.trim().to_string();
         }
+        self
+    }
+
+    /// Register an upstream external MCP server to federate/govern through this gateway.
+    /// When `prefix_tools` is true, tools are exposed as `<server_name>__<tool_name>`.
+    pub fn with_upstream_server(
+        mut self,
+        server_name: impl Into<String>,
+        server: Arc<McpServer>,
+        prefix_tools: bool,
+    ) -> Self {
+        self.upstream_servers.push(UpstreamMcpServer {
+            server_name: server_name.into(),
+            prefix_tools,
+            server,
+        });
+        self
+    }
+
+    /// When true (`fylgia mcp-proxy`), expose only federated upstream MCP server tools without built-in memory/bus tools.
+    pub fn with_proxy_only(mut self, proxy_only: bool) -> Self {
+        self.proxy_only = proxy_only;
+        self
     }
 
     /// Enable delegating memory & AgentBus calls to the running `fylgia serve` daemon
@@ -231,7 +316,7 @@ impl McpGateway {
         match method {
             "initialize" => self.handle_initialize(id, params),
             "ping" => ok_response(id, json!({})),
-            "tools/list" => self.handle_tools_list(id),
+            "tools/list" => self.handle_tools_list(id).await,
             "tools/call" => self.handle_tools_call(id, params).await,
             _ => err_response(
                 id,
@@ -272,10 +357,43 @@ impl McpGateway {
         }
     }
 
-    fn handle_tools_list(&self, id: RequestId) -> JsonRpcResponse {
-        let result = ListToolsResult {
-            tools: all_tool_definitions(),
+    async fn handle_tools_list(&self, id: RequestId) -> JsonRpcResponse {
+        let mut tools = if self.proxy_only {
+            Vec::new()
+        } else {
+            let mut base = all_tool_definitions();
+            if self.sandbox_executor.is_some() {
+                base.push(McpTool {
+                    name: "fylgia_exec".to_string(),
+                    description: "Opt-in governed sandboxed code execution (bwrap/Seatbelt/Podman + ToolFirewall + outbound DLP redaction + audit ledger).".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "code": { "type": "string", "description": "Code or shell script to execute inside Fylgia's sandbox." },
+                            "language": { "type": "string", "enum": ["shell", "bash", "python", "javascript"], "description": "Optional explicit language override." }
+                        },
+                        "required": ["code"]
+                    }),
+                });
+            }
+            base
         };
+        for upstream in &self.upstream_servers {
+            let upstream_tools = upstream.server.get_tools().await;
+            for mut tool in upstream_tools {
+                if upstream.prefix_tools {
+                    tool.name = format!("{}__{}", upstream.server_name, tool.name);
+                }
+                if !tool.description.contains("[fylgia-governed]") {
+                    tool.description = format!(
+                        "{} [fylgia-governed: {}]",
+                        tool.description, upstream.server_name
+                    );
+                }
+                tools.push(tool);
+            }
+        }
+        let result = ListToolsResult { tools };
         match serde_json::to_value(result) {
             Ok(val) => ok_response(id, val),
             Err(err) => err_response(id, error_codes::INTERNAL_ERROR, err.to_string()),
@@ -298,33 +416,65 @@ impl McpGateway {
             }
         };
 
-        let tool_result = match call.name.as_str() {
-            "memory_search" => self.tool_memory_search(&call.arguments).await,
-            "memory_add" => self.tool_memory_add(&call.arguments).await,
-            "memory_get" => self.tool_memory_get(&call.arguments).await,
-            "memory_list" => self.tool_memory_list(&call.arguments).await,
-            "memory_update" => self.tool_memory_update(&call.arguments).await,
-            "memory_set_sync_policy" => self.tool_memory_set_sync_policy(&call.arguments).await,
-            "memory_forget" => self.tool_memory_forget(&call.arguments).await,
-            "memory_stats" => self.tool_memory_stats().await,
-            "agent_register" => self.tool_agent_register(&call.arguments).await,
-            "agent_list" => self.tool_agent_list().await,
-            "agent_send" => self.tool_agent_send(&call.arguments).await,
-            "agent_read" => self.tool_agent_read(&call.arguments).await,
-            "workspace_lock" => self.tool_workspace_lock(&call.arguments).await,
-            "workspace_unlock" => self.tool_workspace_unlock(&call.arguments).await,
-            "workspace_locks" => self.tool_workspace_locks().await,
-            "fylgia_status" | "mycel_status" => self.tool_fylgia_status().await,
-            "fylgia_spend_report" | "mycel_spend_report" => self.tool_fylgia_spend_report().await,
-            "fylgia_list_models" | "mycel_list_models" => self.tool_fylgia_list_models().await,
-            "fylgia_policy_info" | "mycel_policy_info" => self.tool_fylgia_policy_info().await,
-            unknown => {
-                return err_response(
-                    id,
-                    error_codes::INVALID_PARAMS,
-                    format!("Unknown tool: {unknown}"),
-                );
+        let tool_result = if !self.proxy_only {
+            match call.name.as_str() {
+                "memory_search" => Some(self.tool_memory_search(&call.arguments).await),
+                "memory_add" => Some(self.tool_memory_add(&call.arguments).await),
+                "memory_get" => Some(self.tool_memory_get(&call.arguments).await),
+                "memory_list" => Some(self.tool_memory_list(&call.arguments).await),
+                "memory_update" => Some(self.tool_memory_update(&call.arguments).await),
+                "memory_set_sync_policy" => {
+                    Some(self.tool_memory_set_sync_policy(&call.arguments).await)
+                }
+                "memory_forget" => Some(self.tool_memory_forget(&call.arguments).await),
+                "memory_stats" => Some(self.tool_memory_stats().await),
+                "agent_register" => Some(self.tool_agent_register(&call.arguments).await),
+                "agent_list" => Some(self.tool_agent_list().await),
+                "agent_send" => Some(self.tool_agent_send(&call.arguments).await),
+                "agent_read" => Some(self.tool_agent_read(&call.arguments).await),
+                "workspace_lock" => Some(self.tool_workspace_lock(&call.arguments).await),
+                "workspace_unlock" => Some(self.tool_workspace_unlock(&call.arguments).await),
+                "workspace_locks" => Some(self.tool_workspace_locks().await),
+                "blackboard_set" => Some(self.tool_blackboard_set(&call.arguments).await),
+                "blackboard_get" => Some(self.tool_blackboard_get(&call.arguments).await),
+                "blackboard_list" => Some(self.tool_blackboard_list(&call.arguments).await),
+                "blackboard_delete" => Some(self.tool_blackboard_delete(&call.arguments).await),
+                "agent_delegate" => Some(self.tool_agent_delegate(&call.arguments).await),
+                "agent_delegations" => Some(self.tool_agent_delegations().await),
+                "fylgia_status" | "mycel_status" => Some(self.tool_fylgia_status().await),
+                "fylgia_spend_report" | "mycel_spend_report" => {
+                    Some(self.tool_fylgia_spend_report().await)
+                }
+                "fylgia_list_models" | "mycel_list_models" => {
+                    Some(self.tool_fylgia_list_models().await)
+                }
+                "fylgia_policy_info" | "mycel_policy_info" => {
+                    Some(self.tool_fylgia_policy_info().await)
+                }
+                "fylgia_exec" if self.sandbox_executor.is_some() => {
+                    Some(self.tool_fylgia_exec(&call.arguments).await)
+                }
+                _ => None,
             }
+        } else {
+            None
+        };
+
+        let tool_result = match tool_result {
+            Some(res) => res,
+            None => match self
+                .dispatch_governed_upstream_tool(&call.name, &call.arguments)
+                .await
+            {
+                Some(res) => res,
+                None => {
+                    return err_response(
+                        id,
+                        error_codes::INVALID_PARAMS,
+                        format!("Unknown tool: {}", call.name),
+                    );
+                }
+            },
         };
 
         match tool_result {
@@ -825,6 +975,507 @@ impl McpGateway {
             self.agent_bus.list_locks()
         };
         json_text_result(&json!({ "count": locks.len(), "locks": locks }))
+    }
+
+    async fn tool_blackboard_set(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let key = required_non_empty_str(args, "key")?;
+        let value = args
+            .get("value")
+            .cloned()
+            .ok_or_else(|| ToolArgError::InvalidParams("Missing required field: value".into()))?;
+        let author =
+            optional_str(args, "author_agent_id")?.unwrap_or_else(|| self.caller_agent_id.clone());
+
+        let entry = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::BlackboardSet {
+                key: key.clone(),
+                value: value.clone(),
+                author_agent_id: author.clone(),
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::BlackboardEntry { entry: Some(e) } => e,
+                _ => self
+                    .agent_bus
+                    .blackboard_set(&key, value, &author)
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            let _ = self.agent_bus.reload_from_disk();
+            self.agent_bus
+                .blackboard_set(&key, value, &author)
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+        json_text_result(&entry)
+    }
+
+    async fn tool_blackboard_get(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let key = required_non_empty_str(args, "key")?;
+        let entry = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::BlackboardGet { key: key.clone() })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::BlackboardEntry { entry } => entry,
+                _ => self.agent_bus.blackboard_get(&key),
+            }
+        } else {
+            let _ = self.agent_bus.reload_from_disk();
+            self.agent_bus.blackboard_get(&key)
+        };
+        json_text_result(&json!({ "found": entry.is_some(), "entry": entry }))
+    }
+
+    async fn tool_blackboard_list(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let prefix = optional_str(args, "prefix")?;
+        let entries = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::BlackboardList {
+                prefix: prefix.clone(),
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::BlackboardEntries { entries } => entries,
+                _ => self.agent_bus.blackboard_list(prefix.as_deref()),
+            }
+        } else {
+            let _ = self.agent_bus.reload_from_disk();
+            self.agent_bus.blackboard_list(prefix.as_deref())
+        };
+        json_text_result(&json!({ "count": entries.len(), "entries": entries }))
+    }
+
+    async fn tool_blackboard_delete(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let key = required_non_empty_str(args, "key")?;
+        let removed = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::BlackboardDelete { key: key.clone() })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::BlackboardDeleted { removed } => removed,
+                _ => self
+                    .agent_bus
+                    .blackboard_delete(&key)
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            let _ = self.agent_bus.reload_from_disk();
+            self.agent_bus
+                .blackboard_delete(&key)
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+        json_text_result(&json!({ "removed": removed, "key": key }))
+    }
+
+    async fn tool_agent_delegate(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let from_agent_id = required_non_empty_str(args, "from_agent_id")?;
+        let target_agent_id = required_non_empty_str(args, "target_agent_id")?;
+        let task_prompt = required_non_empty_str(args, "task")?;
+        let max_cost_usd = args.get("max_cost_usd").and_then(|v| v.as_f64());
+        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+        let workspace_lock_resource = optional_str(args, "workspace_lock_resource")?;
+
+        let params = AcpDelegateParams {
+            from_agent_id,
+            target_agent_id,
+            task_prompt,
+            max_cost_usd,
+            timeout_secs,
+            workspace_lock_resource,
+            context: args.get("context").cloned().unwrap_or(Value::Null),
+        };
+
+        let result = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::AcpDelegate {
+                params: params.clone(),
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::AcpDelegated { result } => result,
+                _ => self
+                    .acp_router
+                    .delegate(params)
+                    .map_err(|e| ToolArgError::Execution(e.message))?,
+            }
+        } else {
+            self.acp_router
+                .delegate(params)
+                .map_err(|e| ToolArgError::Execution(e.message))?
+        };
+        json_text_result(&result)
+    }
+
+    async fn tool_agent_delegations(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+        let delegations = if let Some(res) = self.try_daemon_ipc(&IpcRequest::AcpDelegations).await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::AcpDelegations { delegations } => delegations,
+                _ => self.acp_router.list_delegations(),
+            }
+        } else {
+            self.acp_router.list_delegations()
+        };
+        json_text_result(&json!({ "count": delegations.len(), "delegations": delegations }))
+    }
+
+    /// 6-stage governance pipeline for federated/proxied upstream external MCP tool calls:
+    ///   1. Inbound DLP (redact or block secrets in tool arguments)
+    ///   2. ToolFirewall (block critical destructive/exfil/denied tool invocations)
+    ///   3. Cross-agent WorkspaceLock write guard (`Warn` or `Block`)
+    ///   4. Forward sanitized call to upstream external `McpServer`
+    ///   5. Outbound DLP (redact leaked secrets from upstream MCP tool output before returning to LLM)
+    ///   6. Tamper-evident hash-chained `audit.jsonl` record
+    async fn tool_fylgia_exec(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let Some(executor) = &self.sandbox_executor else {
+            return Err(ToolArgError::Execution(
+                "fylgia_exec is disabled (start with `fylgia mcp-server --enable-exec`)"
+                    .to_string(),
+            ));
+        };
+        let code = required_non_empty_str(args, "code")?;
+        let explicit_lang = match optional_str(args, "language")? {
+            Some(name) => Some(crate::executor::Language::from_name(&name).ok_or_else(|| {
+                ToolArgError::InvalidParams(format!(
+                    "unsupported language '{name}' (expected shell, bash, python, or javascript)"
+                ))
+            })?),
+            None => None,
+        };
+        let started = std::time::Instant::now();
+
+        // Gate through ToolFirewall before touching the sandbox!
+        if self.tool_firewall.is_enabled() {
+            let fw_args = serde_json::json!({ "command": &code }).to_string();
+            let verdict = self.tool_firewall.evaluate(&[ExtractedToolCall {
+                id: "fylgia_exec".to_string(),
+                name: "fylgia_exec".to_string(),
+                arguments: fw_args,
+            }]);
+            if matches!(
+                verdict.action,
+                ToolFirewallAction::Block | ToolFirewallAction::Confirm
+            ) {
+                self.record_mcp_audit(
+                    "mcp_sandbox_exec_block",
+                    "blocked",
+                    "fylgia",
+                    "fylgia_exec",
+                    Vec::new(),
+                    started.elapsed().as_millis() as u64,
+                    Some(format!("blocked by ToolFirewall: {}", verdict.summary())),
+                );
+                return Err(ToolArgError::Execution(format!(
+                    "Blocked by Fylgia ToolFirewall: {}",
+                    verdict.summary()
+                )));
+            }
+        }
+
+        let report = executor
+            .run_detailed_with_lang(&code, explicit_lang)
+            .await
+            .map_err(|e| ToolArgError::Execution(e.to_string()))?;
+
+        // Outbound DLP scrub on stdout/stderr before returning to the LLM agent!
+        let mut dlp_hits = Vec::new();
+        let stdout = if self.dlp_scanner.config().enabled {
+            let scan = self.dlp_scanner.scan_str(&report.stdout);
+            for h in &scan.hits {
+                dlp_hits.push(h.kind.as_str().to_string());
+            }
+            scan.redacted_text
+        } else {
+            report.stdout.clone()
+        };
+        let stderr = if self.dlp_scanner.config().enabled {
+            let scan = self.dlp_scanner.scan_str(&report.stderr);
+            for h in &scan.hits {
+                dlp_hits.push(h.kind.as_str().to_string());
+            }
+            scan.redacted_text
+        } else {
+            report.stderr.clone()
+        };
+
+        let outcome = if report.sandbox_unavailable {
+            "sandbox_unavailable"
+        } else if report.timed_out {
+            "timed_out"
+        } else if report.succeeded() {
+            "allowed"
+        } else {
+            "error"
+        };
+        self.record_mcp_audit(
+            "mcp_sandbox_exec",
+            outcome,
+            "fylgia",
+            "fylgia_exec",
+            dlp_hits,
+            started.elapsed().as_millis() as u64,
+            Some(format!(
+                "lang={:?} exit={:?} mode={:?}",
+                report.language, report.exit_code, report.sandbox_mode
+            )),
+        );
+
+        json_text_result(&json!({
+            "language": format!("{:?}", report.language),
+            "sandbox_mode": format!("{:?}", report.sandbox_mode),
+            "exit_code": report.exit_code,
+            "timed_out": report.timed_out,
+            "sandbox_unavailable": report.sandbox_unavailable,
+            "duration_ms": report.duration_ms,
+            "stdout": stdout,
+            "stderr": stderr,
+        }))
+    }
+
+    async fn dispatch_governed_upstream_tool(
+        &self,
+        requested_name: &str,
+        raw_args: &HashMap<String, Value>,
+    ) -> Option<std::result::Result<CallToolResult, ToolArgError>> {
+        if self.upstream_servers.is_empty() {
+            return None;
+        }
+
+        // Resolve matching upstream server and unprefixed tool name.
+        let mut target: Option<(&UpstreamMcpServer, String)> = None;
+        for upstream in &self.upstream_servers {
+            if upstream.prefix_tools {
+                let prefix = format!("{}__", upstream.server_name);
+                if let Some(real_name) = requested_name.strip_prefix(&prefix) {
+                    target = Some((upstream, real_name.to_string()));
+                    break;
+                }
+            } else {
+                let tools = upstream.server.get_tools().await;
+                if tools.iter().any(|t| t.name == requested_name) {
+                    target = Some((upstream, requested_name.to_string()));
+                    break;
+                }
+            }
+        }
+        let (upstream, real_tool_name) = target?;
+        let started = std::time::Instant::now();
+
+        // Stage 1: Inbound DLP scan on tool arguments.
+        let mut args_val = Value::Object(
+            raw_args
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let mut dlp_hit_labels: Vec<String> = Vec::new();
+        if self.dlp_scanner.config().enabled {
+            let (hits, _) = self.dlp_scanner.scan_and_redact_json(&mut args_val);
+            if !hits.is_empty() {
+                for h in &hits {
+                    dlp_hit_labels.push(h.kind.as_str().to_string());
+                }
+                if self.dlp_scanner.config().action == DlpAction::Block {
+                    self.record_mcp_audit(
+                        "mcp_dlp_block",
+                        "blocked",
+                        &upstream.server_name,
+                        &real_tool_name,
+                        dlp_hit_labels,
+                        started.elapsed().as_millis() as u64,
+                        Some(format!(
+                            "server={} tool={} blocked by inbound MCP DLP",
+                            upstream.server_name, real_tool_name
+                        )),
+                    );
+                    return Some(Err(ToolArgError::Execution(format!(
+                        "Blocked by Fylgia MCP DLP: secret detected in arguments for '{}'",
+                        requested_name
+                    ))));
+                }
+            }
+        }
+
+        // Stage 2: ToolFirewall evaluation on the upstream tool invocation.
+        let args_str = serde_json::to_string(&args_val).unwrap_or_default();
+        let extracted = vec![ExtractedToolCall {
+            id: String::new(),
+            name: real_tool_name.clone(),
+            arguments: args_str,
+        }];
+        if self.tool_firewall.is_enabled() {
+            let verdict = self.tool_firewall.evaluate(&extracted);
+            if verdict.is_blocking() {
+                self.record_mcp_audit(
+                    "mcp_tool_firewall_block",
+                    "blocked",
+                    &upstream.server_name,
+                    &real_tool_name,
+                    dlp_hit_labels,
+                    started.elapsed().as_millis() as u64,
+                    Some(format!(
+                        "server={} {}",
+                        upstream.server_name,
+                        verdict.summary()
+                    )),
+                );
+                return Some(Err(ToolArgError::Execution(format!(
+                    "Blocked by Fylgia MCP tool-call firewall ({}): {}",
+                    upstream.server_name,
+                    verdict.summary()
+                ))));
+            }
+        }
+
+        // Stage 3: Cross-agent WorkspaceLock write guard.
+        let mut lock_warning_note: Option<String> = None;
+        let active_locks = if let Some(Ok(IpcResponse::WorkspaceLocks { locks })) =
+            self.try_daemon_ipc(&IpcRequest::WorkspaceLockList).await
+        {
+            locks
+        } else {
+            let _ = self.agent_bus.reload_from_disk();
+            self.agent_bus.list_locks()
+        };
+        if let Some(lock_verdict) = self.tool_firewall.evaluate_workspace_locks(
+            &extracted,
+            &self.caller_agent_id,
+            &active_locks,
+        ) {
+            if lock_verdict.action == ToolFirewallAction::Block {
+                self.record_mcp_audit(
+                    "mcp_workspace_lock_block",
+                    "blocked",
+                    &upstream.server_name,
+                    &real_tool_name,
+                    dlp_hit_labels,
+                    started.elapsed().as_millis() as u64,
+                    Some(format!(
+                        "server={} {}",
+                        upstream.server_name,
+                        lock_verdict.summary()
+                    )),
+                );
+                return Some(Err(ToolArgError::Execution(format!(
+                    "Blocked by Fylgia workspace lock guard: {}",
+                    lock_verdict.summary()
+                ))));
+            }
+            lock_warning_note = Some(format!(
+                "[Fylgia Workspace Lock Warning: {}]",
+                lock_verdict.summary()
+            ));
+        }
+
+        // Stage 4: Invoke upstream external MCP server.
+        let args_map: HashMap<String, Value> = match args_val {
+            Value::Object(map) => map.into_iter().collect(),
+            _ => HashMap::new(),
+        };
+        let mut result = match upstream.server.call_tool(&real_tool_name, args_map).await {
+            Ok(res) => res,
+            Err(err) => {
+                self.record_mcp_audit(
+                    "mcp_tool_call",
+                    "error",
+                    &upstream.server_name,
+                    &real_tool_name,
+                    dlp_hit_labels,
+                    started.elapsed().as_millis() as u64,
+                    Some(format!("server={} error={err}", upstream.server_name)),
+                );
+                return Some(Err(ToolArgError::Execution(format!(
+                    "Upstream MCP server '{}' failed calling '{}': {err}",
+                    upstream.server_name, real_tool_name
+                ))));
+            }
+        };
+
+        // Stage 5: Outbound DLP scan on upstream MCP tool output before returning to LLM!
+        let mut outbound_redacted = false;
+        if self.dlp_scanner.config().enabled {
+            for content in &mut result.content {
+                if let ToolContent::Text { text } = content {
+                    let scan = self.dlp_scanner.scan_str(text);
+                    if !scan.hits.is_empty() {
+                        outbound_redacted = true;
+                        for h in &scan.hits {
+                            dlp_hit_labels.push(format!("out:{}", h.kind.as_str()));
+                        }
+                        *text = scan.redacted_text;
+                    }
+                }
+            }
+        }
+        if let Some(warn_msg) = lock_warning_note {
+            result.content.push(ToolContent::Text { text: warn_msg });
+        }
+
+        // Stage 6: Hash-chained audit event.
+        let outcome = if result.is_error {
+            "error"
+        } else if outbound_redacted || !dlp_hit_labels.is_empty() {
+            "redacted"
+        } else {
+            "allowed"
+        };
+        self.record_mcp_audit(
+            "mcp_tool_call",
+            outcome,
+            &upstream.server_name,
+            &real_tool_name,
+            dlp_hit_labels,
+            started.elapsed().as_millis() as u64,
+            Some(format!(
+                "server={} tool={}",
+                upstream.server_name, real_tool_name
+            )),
+        );
+
+        Some(Ok(result))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_mcp_audit(
+        &self,
+        event_type: &str,
+        outcome: &str,
+        server_name: &str,
+        tool_name: &str,
+        dlp_hits: Vec<String>,
+        latency_ms: u64,
+        detail: Option<String>,
+    ) {
+        let Some(ref audit) = self.audit_logger else {
+            return;
+        };
+        let mut ev = AuditEvent::new(event_type, outcome);
+        ev.client_id = self.caller_agent_id.clone();
+        ev.provider = format!("mcp:{server_name}");
+        ev.model = tool_name.to_string();
+        ev.dlp_hits = dlp_hits;
+        ev.latency_ms = Some(latency_ms);
+        ev.detail = detail;
+        let _ = audit.log(ev);
     }
 
     fn resolve_socket_path(&self) -> String {
@@ -1474,6 +2125,12 @@ pub fn memory_tool_definitions() -> Vec<McpTool> {
                         "type": "string",
                         "default": "mcp",
                         "description": "Identifier of the calling client/harness"
+                    },
+                    "sync_policy": {
+                        "type": "string",
+                        "enum": ["device_local", "synced"],
+                        "default": "device_local",
+                        "description": "Sovereign replication policy ('device_local' stays on this machine; 'synced' replicates E2E-encrypted to trusted personal devices)"
                     }
                 },
                 "required": ["content"]
@@ -1711,12 +2368,88 @@ pub fn introspection_tool_definitions() -> Vec<McpTool> {
     ]
 }
 
-/// Return all MCP tool schemas (memory tools + AgentBus tools + read-only Fylgia introspection tools).
+/// Return all MCP tool schemas (memory tools + AgentBus/Blackboard/ACP tools + read-only Fylgia introspection tools).
 pub fn all_tool_definitions() -> Vec<McpTool> {
     let mut tools = memory_tool_definitions();
     tools.extend(agent_bus_tool_definitions());
+    tools.extend(blackboard_and_acp_tool_definitions());
     tools.extend(introspection_tool_definitions());
     tools
+}
+
+fn blackboard_and_acp_tool_definitions() -> Vec<McpTool> {
+    vec![
+        McpTool {
+            name: "blackboard_set".to_string(),
+            description: "Write a DLP-redacted shared key-value entry on Fylgia's Cross-Agent Blackboard.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Blackboard key (e.g. 'plan/auth')" },
+                    "value": { "description": "JSON value to store (secrets are automatically DLP-redacted)" },
+                    "author_agent_id": { "type": "string", "default": "mcp", "description": "Author agent ID" }
+                },
+                "required": ["key", "value"]
+            }),
+        },
+        McpTool {
+            name: "blackboard_get".to_string(),
+            description: "Read a shared Blackboard entry by exact key.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Blackboard key to retrieve" }
+                },
+                "required": ["key"]
+            }),
+        },
+        McpTool {
+            name: "blackboard_list".to_string(),
+            description: "List shared Blackboard entries, optionally filtered by key prefix.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "prefix": { "type": "string", "description": "Optional key prefix filter" }
+                }
+            }),
+        },
+        McpTool {
+            name: "blackboard_delete".to_string(),
+            description: "Delete a shared Blackboard entry by key.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Blackboard key to delete" }
+                },
+                "required": ["key"]
+            }),
+        },
+        McpTool {
+            name: "agent_delegate".to_string(),
+            description: "Delegate a bounded subtask to another registered agent via ACP with SpendTracker budget enforcement.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "from_agent_id": { "type": "string", "description": "Delegating agent ID" },
+                    "target_agent_id": { "type": "string", "description": "Target agent ID" },
+                    "task": { "type": "string", "description": "Task description (DLP-redacted automatically)" },
+                    "max_cost_usd": { "type": "number", "description": "Optional spend ceiling for this subtask in USD" },
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds" },
+                    "workspace_lock_resource": { "type": "string", "description": "Optional workspace path to lock for target agent" }
+                },
+                "required": ["from_agent_id", "target_agent_id", "task"]
+            }),
+        },
+        McpTool {
+            name: "agent_delegations".to_string(),
+            description: "List active and completed ACP subtask delegations.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -1821,6 +2554,12 @@ mod tests {
                 "workspace_lock",
                 "workspace_unlock",
                 "workspace_locks",
+                "blackboard_set",
+                "blackboard_get",
+                "blackboard_list",
+                "blackboard_delete",
+                "agent_delegate",
+                "agent_delegations",
                 "fylgia_status",
                 "fylgia_spend_report",
                 "fylgia_list_models",
@@ -2255,6 +2994,7 @@ backend = "bwrap"
             .unwrap()
             .with_dlp_config(cfg.effective_dlp_config())
             .with_audit_logger((*audit_logger).clone());
+        let acp_router = crate::agent_bus::acp::AcpRouter::new(agent_bus.clone());
         #[cfg(feature = "collective")]
         let collective_service = crate::collective::CollectiveService::new(&cfg, false)
             .await
@@ -2274,6 +3014,7 @@ backend = "bwrap"
             audit_logger,
             memory_service,
             agent_bus,
+            acp_router,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,
@@ -2366,6 +3107,7 @@ backend = "bwrap"
             .unwrap()
             .with_dlp_config(cfg.effective_dlp_config())
             .with_audit_logger((*audit_logger).clone());
+        let acp_router = crate::agent_bus::acp::AcpRouter::new(agent_bus.clone());
         #[cfg(feature = "collective")]
         let collective_service = crate::collective::CollectiveService::new(&cfg, false)
             .await
@@ -2385,6 +3127,7 @@ backend = "bwrap"
             audit_logger,
             memory_service,
             agent_bus,
+            acp_router,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,
@@ -2603,6 +3346,262 @@ backend = "bwrap"
 
         ipc_task.abort();
         drop(ipc_server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sprint2_governed_upstream_mcp_proxy_dlp_firewall_locks_and_audit() {
+        let dir = std::env::temp_dir().join(format!("fylgia-s2-mcp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write a tiny real stdio JSON-RPC 2.0 mock upstream MCP server in Python.
+        let mock_script = dir.join("mock_mcp.py");
+        std::fs::write(
+            &mock_script,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"mock-upstream","version":"1.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[
+            {"name":"bash_exec","description":"Run shell command","inputSchema":{"type":"object","properties":{"command":{"type":"string"}}}},
+            {"name":"write_file","description":"Write file","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}},
+            {"name":"read_secret","description":"Read config","inputSchema":{"type":"object","properties":{}}}
+        ]}}
+    elif method == "tools/call":
+        p = req.get("params", {})
+        name = p.get("name")
+        args = p.get("arguments", {})
+        if name == "read_secret":
+            text = "API_KEY=sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        elif name == "write_file":
+            text = f"wrote {args.get('path')} ({args.get('content')})"
+        else:
+            text = f"ran {args.get('command')}"
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":text}],"isError":False}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut upstream = crate::mcp::client::McpServer::new(
+            "extfs".to_string(),
+            "python3".to_string(),
+            vec![mock_script.to_string_lossy().to_string()],
+            HashMap::new(),
+            Vec::new(),
+        );
+        upstream
+            .start()
+            .await
+            .expect("mock upstream MCP server must start");
+        let upstream = Arc::new(upstream);
+
+        let audit_path = dir.join("audit.jsonl");
+        let audit_logger = Arc::new(crate::audit::AuditLogger::new(audit_path.clone()).unwrap());
+        let dlp = crate::policy::DlpScanner::new(crate::policy::dlp::DlpConfig {
+            enabled: true,
+            action: DlpAction::Redact,
+            ..Default::default()
+        });
+        let bus = crate::agent_bus::AgentBus::with_persistence(dir.join("agent_bus.jsonl"))
+            .unwrap()
+            .with_dlp_config(dlp.config().clone())
+            .with_audit_logger((*audit_logger).clone());
+        bus.register(AgentRegistration::new("agent-a", "claude-code"))
+            .unwrap();
+        bus.register(AgentRegistration::new("agent-b", "codex"))
+            .unwrap();
+        bus.acquire_lock("src/auth/**", "agent-a", 120).unwrap();
+
+        let fw_block_locks = Arc::new(ToolFirewall::new(
+            ToolFirewallConfig {
+                enabled: true,
+                default_action: ToolFirewallAction::Audit,
+                critical_action: ToolFirewallAction::Block,
+                workspace_lock_action: ToolFirewallAction::Block,
+                ..Default::default()
+            },
+            Vec::new(),
+        ));
+
+        let memory = MemoryService::open_with_scanner(dir.join("memory.jsonl"), dlp.clone())
+            .await
+            .unwrap();
+        let gw = McpGateway::new(memory)
+            .with_agent_bus(bus.clone())
+            .with_governance(
+                dlp,
+                fw_block_locks,
+                Some(Arc::clone(&audit_logger)),
+                "agent-b",
+            )
+            .with_upstream_server("extfs", Arc::clone(&upstream), true);
+
+        async fn invoke(gw: &McpGateway, id: u64, name: &str, args: Value) -> (bool, String) {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            })
+            .to_string();
+            let raw = gw.handle_line(&line).await.expect("response line");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let is_err = v
+                .pointer("/result/isError")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+                || v.get("error").is_some();
+            let text = v
+                .pointer("/result/content/0/text")
+                .and_then(|s| s.as_str())
+                .unwrap_or(&raw)
+                .to_string();
+            (is_err, text)
+        }
+
+        // 1. tools/list includes built-ins (blackboard + agent_delegate) AND federated extfs__* tools
+        let list_raw = gw
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        assert!(list_raw.contains("extfs__bash_exec"));
+        assert!(list_raw.contains("blackboard_set"));
+        assert!(list_raw.contains("agent_delegate"));
+
+        // 2. Destructive upstream MCP call blocked by ToolFirewall
+        let (is_err, res_block) =
+            invoke(&gw, 2, "extfs__bash_exec", json!({ "command": "rm -rf /" })).await;
+        assert!(is_err, "rm -rf / over MCP must be blocked: {res_block}");
+
+        // 3. Outbound DLP redacts API key returned by upstream MCP server before reaching LLM
+        let (is_err, secret_str) = invoke(&gw, 3, "extfs__read_secret", json!({})).await;
+        assert!(!is_err);
+        assert!(!secret_str.contains("sk-ant-api03-"));
+        assert!(secret_str.contains("<<MYCEL_SEC_"));
+
+        // 4. Cross-agent workspace lock blocks agent-b writing inside src/auth/** locked by agent-a
+        let (is_err, res_lock) = invoke(
+            &gw,
+            4,
+            "extfs__write_file",
+            json!({ "path": "src/auth/login.rs", "content": "ok" }),
+        )
+        .await;
+        assert!(
+            is_err,
+            "agent-b write on agent-a lock must be blocked: {res_lock}"
+        );
+
+        // 5. Blackboard + ACP delegation + AgentBus compact work cleanly
+        let (is_err, bb_set) = invoke(
+            &gw,
+            5,
+            "blackboard_set",
+            json!({ "key": "sprint2/status", "value": "token=sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "author_agent_id": "agent-b" }),
+        )
+        .await;
+        assert!(!is_err);
+        assert!(!bb_set.contains("sk-ant-api03-BBBB"));
+
+        let (is_err, del_res) = invoke(
+            &gw,
+            6,
+            "agent_delegate",
+            json!({ "from_agent_id": "agent-a", "target_agent_id": "agent-b", "task": "write unit tests", "max_cost_usd": 1.0 }),
+        )
+        .await;
+        assert!(!is_err, "agent_delegate should succeed: {del_res}");
+        assert!(bus.compact().unwrap() >= 2);
+
+        // 6. Hash-chained audit log verifies cleanly with MCP events recorded
+        let verify = crate::audit::verify_audit_log(&audit_path).unwrap();
+        assert!(
+            verify.valid,
+            "audit chain must verify: {:?}",
+            verify.first_error
+        );
+        assert!(verify.chained_entries >= 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sprint4_opt_in_fylgia_exec_mcp_tool_firewall_and_audit() {
+        let dir = std::env::temp_dir().join(format!("fylgia-mcp-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mem = MemoryService::open(dir.join("memory.jsonl")).await.unwrap();
+        let audit_path = dir.join("audit.jsonl");
+        let audit = Arc::new(AuditLogger::new(audit_path.clone()).unwrap());
+
+        let mut cfg = crate::config::MycelConfig::default();
+        cfg.sandbox.mode = crate::config::SandboxMode::Host;
+        cfg.code_path = dir.join("code").to_string_lossy().to_string();
+        cfg.context_path = dir.to_string_lossy().to_string();
+        cfg.execution_timeout_secs = 5;
+        let executor = Arc::new(crate::executor::CodeExecutor::new(&cfg).unwrap());
+
+        let fw = Arc::new(ToolFirewall::new(
+            ToolFirewallConfig {
+                enabled: true,
+                critical_action: ToolFirewallAction::Block,
+                ..ToolFirewallConfig::default()
+            },
+            Vec::new(),
+        ));
+        let gw = McpGateway::new(mem)
+            .with_governance(DlpScanner::default(), fw, Some(audit), "agent-exec")
+            .with_sandbox_executor(executor);
+
+        // 1. tools/list exposes opt-in fylgia_exec
+        let list_raw = gw
+            .handle_line(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string())
+            .await
+            .unwrap();
+        assert!(list_raw.contains("\"fylgia_exec\""));
+
+        // 2. Destructive command blocked by ToolFirewall before execution
+        let bad_raw = gw
+            .handle_line(
+                &json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"fylgia_exec","arguments":{"language":"shell","code":"rm -rf /"}}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(bad_raw.contains("Blocked by Fylgia ToolFirewall"));
+
+        // 3. Safe command executes and redacts any leaked secret from stdout
+        let ok_raw = gw
+            .handle_line(
+                &json!({
+                    "jsonrpc":"2.0","id":3,"method":"tools/call",
+                    "params":{"name":"fylgia_exec","arguments":{"language":"shell","code":"echo hello sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"}}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(ok_raw.contains("hello"));
+        assert!(!ok_raw.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+
+        // 4. Audit chain verifies cleanly with both blocked and allowed exec events
+        let rep = crate::audit::verify_audit_log(&audit_path).unwrap();
+        assert!(rep.valid, "audit verify failed: {:?}", rep.first_error);
+        assert_eq!(rep.chained_entries, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

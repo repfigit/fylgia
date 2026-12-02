@@ -185,6 +185,10 @@ pub struct SyncConfig {
     pub relay_addr: Option<String>,
     pub relay_server_enabled: bool,
     pub relay_listen_addr: Option<String>,
+    pub share_local_inference: bool,
+    pub inference_lease_port: u16,
+    pub inference_lease_models: Vec<String>,
+    pub inference_lease_context_window: u32,
 }
 
 impl Default for SyncConfig {
@@ -210,6 +214,10 @@ impl Default for SyncConfig {
             relay_addr: None,
             relay_server_enabled: false,
             relay_listen_addr: None,
+            share_local_inference: false,
+            inference_lease_port: 11434,
+            inference_lease_models: Vec::new(),
+            inference_lease_context_window: 32768,
         }
     }
 }
@@ -863,6 +871,17 @@ fn format_short_peer_name(peer_id: &str) -> String {
     format!("peer-{short}")
 }
 
+fn extract_port_from_url(url: &str) -> Option<u16> {
+    let without_scheme = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let host_port = without_scheme.split('/').next()?;
+    let port_str = host_port.rsplit_once(':')?.1;
+    port_str.parse::<u16>().ok()
+}
+
 #[derive(Clone)]
 pub struct SyncService {
     sync_config: SyncConfig,
@@ -986,6 +1005,30 @@ impl SyncService {
             );
         }
 
+        let default_lease_port = match config.local_backend {
+            crate::config::LocalBackend::Ollama | crate::config::LocalBackend::Auto => {
+                extract_port_from_url(&config.ollama_url)
+                    .filter(|p| *p >= 1024)
+                    .unwrap_or(11434)
+            }
+            crate::config::LocalBackend::LlamaCpp => extract_port_from_url(&config.llama_cpp_url)
+                .filter(|p| *p >= 1024)
+                .unwrap_or(8080),
+        };
+        let lease_port = mesh
+            .inference_lease_port
+            .filter(|p| *p >= 1024)
+            .unwrap_or(default_lease_port);
+        let lease_models = if mesh.inference_lease_models.is_empty() {
+            if config.local_model.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![config.local_model.clone()]
+            }
+        } else {
+            mesh.inference_lease_models.clone()
+        };
+
         let sync_config = SyncConfig {
             enabled: mesh.enabled,
             mesh_port: mesh.listen_port,
@@ -1007,6 +1050,10 @@ impl SyncService {
             relay_addr: mesh.relay_addr.clone(),
             relay_server_enabled: mesh.relay_server_enabled,
             relay_listen_addr: mesh.relay_listen_addr.clone(),
+            share_local_inference: mesh.share_local_inference,
+            inference_lease_port: lease_port,
+            inference_lease_models: lease_models,
+            inference_lease_context_window: mesh.inference_lease_context_window.max(2048),
         };
 
         // Do NOT bind UDP mesh_port here when transport is WireGuard or Auto,
@@ -2788,6 +2835,34 @@ impl SyncService {
         Ok(applied_total)
     }
 
+    /// Probe local loopback inference port and emit a signed `InferenceLease` heartbeat
+    /// to trusted peers if `[mesh] share_local_inference = true` and the server is healthy.
+    pub async fn emit_local_inference_lease_if_healthy(&self) -> Result<usize> {
+        if !self.sync_config.enabled || !self.sync_config.share_local_inference {
+            return Ok(0);
+        }
+        let port = self.sync_config.inference_lease_port;
+        if port < 1024 || self.sync_config.inference_lease_models.is_empty() {
+            return Ok(0);
+        }
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let reachable =
+            tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(local_addr))
+                .await
+                .is_ok_and(|res| res.is_ok());
+        if !reachable {
+            return Ok(0);
+        }
+        self.announce_inference_lease(
+            port,
+            self.sync_config.inference_lease_models.clone(),
+            self.sync_config.inference_lease_context_window,
+            0.25,
+            90,
+        )
+        .await
+    }
+
     pub async fn sync_all_peers(&self) -> usize {
         let peer_ids: Vec<String> = {
             let state = self.state.read().await;
@@ -2795,18 +2870,35 @@ impl SyncService {
         };
 
         let mut total = 0usize;
-        for peer_id in peer_ids {
-            match self.sync_with_peer(&peer_id).await {
+        for peer_id in &peer_ids {
+            match self.sync_with_peer(peer_id).await {
                 Ok(n) => total += n,
                 Err(e) => {
                     debug!(peer = %peer_id, error = %e, "Peer sync skipped or failed");
                 }
             }
-            if let Ok(summary) = self.sync_fleet_state_with_peer(&peer_id).await {
+            if let Ok(summary) = self.sync_fleet_state_with_peer(peer_id).await {
                 total += summary.memory_upserts_applied + summary.memory_tombstones_applied;
             }
         }
+        if self.sync_config.share_local_inference {
+            let _ = self.emit_local_inference_lease_if_healthy().await;
+        }
         if self.nostr_config.is_active() {
+            if let Some(memory) = self.memory_service.read().await.clone() {
+                let empty_digest = crate::memory::MemorySyncDigest {
+                    device_id: self.keys.id(),
+                    versions: BTreeMap::new(),
+                };
+                let delta = memory.diff_for_peer(&empty_digest).await;
+                if !delta.upserts.is_empty() || !delta.tombstones.is_empty() {
+                    for peer_id in &peer_ids {
+                        let _ = self
+                            .publish_nostr_memory_delta_for_peer(peer_id, &delta)
+                            .await;
+                    }
+                }
+            }
             if let Ok(n) = self.poll_nostr_mailbox().await {
                 total += n;
             }

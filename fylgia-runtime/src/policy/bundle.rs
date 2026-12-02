@@ -9,12 +9,21 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 
 use crate::config::MycelConfig;
 use crate::policy::dlp::DlpAction;
+use crate::policy::firewall::ToolFirewallAction;
 
 const DOMAIN_PREFIX: &[u8] = b"mycel-org-policy-v1:";
+pub const ALG_HMAC_SHA256: &str = "hmac-sha256";
+pub const ALG_ED25519: &str = "ed25519";
+
+fn default_bundle_algorithm() -> String {
+    ALG_HMAC_SHA256.to_string()
+}
 
 /// Organization-wide governance policy payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -38,6 +47,15 @@ pub struct OrgPolicyBundle {
     pub denied_models: Vec<String>,
     #[serde(default)]
     pub denied_commands: Vec<String>,
+    /// If true, forces `proxy.allow_non_loopback = false`.
+    #[serde(default)]
+    pub forbid_non_loopback: bool,
+    /// If true, disables `dlp.rehydrate_responses` and `router.dlp.rehydrate_responses`.
+    #[serde(default)]
+    pub forbid_dlp_rehydrate: bool,
+    /// Minimum required `[proxy.tool_firewall] critical_action` (also forces firewall enabled).
+    #[serde(default)]
+    pub min_tool_firewall_action: Option<ToolFirewallAction>,
 }
 
 /// Cryptographically signed wrapper around a serialized [`OrgPolicyBundle`].
@@ -46,6 +64,8 @@ pub struct SignedPolicyBundle {
     pub payload_json: String,
     pub signature_hex: String,
     pub key_id: String,
+    #[serde(default = "default_bundle_algorithm")]
+    pub algorithm: String,
 }
 
 /// A single configuration field clamped by [`apply_org_policy_floor`].
@@ -144,7 +164,7 @@ fn compute_bundle_mac(key_bytes: &[u8], payload_json: &str) -> [u8; 32] {
     hmac_sha256(key_bytes, &msg)
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub fn to_hex(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -225,7 +245,54 @@ fn validate_bundle(bundle: &OrgPolicyBundle) -> Result<()> {
     Ok(())
 }
 
-/// Canonically serialize and HMAC-SHA256 sign an [`OrgPolicyBundle`].
+fn bundle_signing_message(payload_json: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(DOMAIN_PREFIX.len() + payload_json.len());
+    msg.extend_from_slice(DOMAIN_PREFIX);
+    msg.extend_from_slice(payload_json.as_bytes());
+    msg
+}
+
+/// Generate a fresh asymmetric Ed25519 signing keypair `(pkcs8_private_bytes, public_key_32_bytes)`.
+pub fn generate_ed25519_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| anyhow!("failed to generate Ed25519 keypair"))?;
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| anyhow!("failed to parse generated Ed25519 PKCS#8 keypair"))?;
+    Ok((
+        pkcs8.as_ref().to_vec(),
+        keypair.public_key().as_ref().to_vec(),
+    ))
+}
+
+/// Canonically serialize and asymmetrically sign an [`OrgPolicyBundle`] with an Ed25519 PKCS#8 private key.
+/// Endpoints verify with the 32-byte public key only and cannot forge policy bundles.
+pub fn sign_bundle_ed25519(
+    bundle: &OrgPolicyBundle,
+    pkcs8_private_key: &[u8],
+    key_id: impl Into<String>,
+) -> Result<SignedPolicyBundle> {
+    let key_id = key_id.into();
+    if key_id.trim().is_empty() {
+        bail!("key_id must not be empty");
+    }
+    validate_bundle(bundle)?;
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8_private_key)
+        .map_err(|_| anyhow!("invalid Ed25519 PKCS#8 private key"))?;
+    let payload_json =
+        serde_json::to_string(bundle).context("failed to serialize OrgPolicyBundle canonically")?;
+    let msg = bundle_signing_message(&payload_json);
+    let sig = keypair.sign(&msg);
+    Ok(SignedPolicyBundle {
+        payload_json,
+        signature_hex: to_hex(sig.as_ref()),
+        key_id,
+        algorithm: ALG_ED25519.to_string(),
+    })
+}
+
+/// Canonically serialize and HMAC-SHA256 sign an [`OrgPolicyBundle`] (legacy symmetric mode;
+/// prefer [`sign_bundle_ed25519`] for zero-trust MDM/GitOps distribution).
 pub fn sign_bundle(
     bundle: &OrgPolicyBundle,
     key_bytes: &[u8],
@@ -248,11 +315,12 @@ pub fn sign_bundle(
         payload_json,
         signature_hex: to_hex(&mac),
         key_id,
+        algorithm: ALG_HMAC_SHA256.to_string(),
     })
 }
 
-/// Verify a [`SignedPolicyBundle`]'s cryptographic signature (in constant time)
-/// and expiration against `now_unix`.
+/// Verify a [`SignedPolicyBundle`]'s cryptographic signature (`ed25519` asymmetric or legacy
+/// `hmac-sha256` in constant time) and expiration against `now_unix`.
 pub fn verify_bundle(
     signed: &SignedPolicyBundle,
     key_bytes: &[u8],
@@ -264,16 +332,46 @@ pub fn verify_bundle(
 
     let provided_bytes =
         decode_hex(&signed.signature_hex).context("invalid bundle signature_hex")?;
-    if provided_bytes.len() != 32 {
-        bail!(
-            "invalid bundle signature length: expected 32 bytes, got {}",
-            provided_bytes.len()
-        );
-    }
+    let alg = signed.algorithm.trim().to_ascii_lowercase();
 
-    let expected_mac = compute_bundle_mac(key_bytes, &signed.payload_json);
-    if !constant_time_eq(&expected_mac, &provided_bytes) {
-        bail!("org policy bundle signature verification failed");
+    match alg.as_str() {
+        ALG_ED25519 => {
+            if provided_bytes.len() != 64 {
+                bail!(
+                    "invalid Ed25519 bundle signature length: expected 64 bytes, got {}",
+                    provided_bytes.len()
+                );
+            }
+            if key_bytes.len() != 32 {
+                bail!(
+                    "invalid Ed25519 public verification key length: expected 32 bytes, got {}",
+                    key_bytes.len()
+                );
+            }
+            let msg = bundle_signing_message(&signed.payload_json);
+            UnparsedPublicKey::new(&ED25519, key_bytes)
+                .verify(&msg, &provided_bytes)
+                .map_err(|_| anyhow!("org policy bundle Ed25519 signature verification failed"))?;
+        }
+        "" | ALG_HMAC_SHA256 => {
+            if provided_bytes.len() != 32 {
+                bail!(
+                    "invalid bundle signature length: expected 32 bytes, got {}",
+                    provided_bytes.len()
+                );
+            }
+            let expected_mac = compute_bundle_mac(key_bytes, &signed.payload_json);
+            if !constant_time_eq(&expected_mac, &provided_bytes) {
+                bail!("org policy bundle signature verification failed");
+            }
+            tracing::warn!(
+                key_id = %signed.key_id,
+                "Verified legacy symmetric HMAC-SHA256 org policy bundle; migrate to asymmetric Ed25519 (`fylgia policy keygen` + `fylgia policy sign`)"
+            );
+        }
+        other => {
+            bail!("unsupported org policy bundle signature algorithm '{other}'");
+        }
     }
 
     let bundle: OrgPolicyBundle = serde_json::from_str(&signed.payload_json)
@@ -870,6 +968,77 @@ pub fn apply_org_policy_floor(
         }
     }
 
+    // 8. Forbid non-loopback proxy binding
+    if bundle.forbid_non_loopback {
+        if config.proxy.allow_non_loopback {
+            config.proxy.allow_non_loopback = false;
+            report.record(
+                "proxy.allow_non_loopback",
+                "true",
+                "false",
+                "locked to loopback-only by org policy",
+            );
+        }
+        if let Ok(sock) = config.proxy.listen_addr.parse::<std::net::SocketAddr>() {
+            if !sock.ip().is_loopback() {
+                let prev = config.proxy.listen_addr.clone();
+                config.proxy.listen_addr = format!("127.0.0.1:{}", sock.port());
+                report.record(
+                    "proxy.listen_addr",
+                    prev,
+                    config.proxy.listen_addr.clone(),
+                    "clamped non-loopback bind address to 127.0.0.1 by org policy",
+                );
+            }
+        }
+    }
+
+    // 9. Forbid DLP response rehydration
+    if bundle.forbid_dlp_rehydrate {
+        if config.dlp.rehydrate_responses {
+            config.dlp.rehydrate_responses = false;
+            report.record(
+                "dlp.rehydrate_responses",
+                "true",
+                "false",
+                "disabled by org forbid_dlp_rehydrate",
+            );
+        }
+        if config.router.dlp.rehydrate_responses {
+            config.router.dlp.rehydrate_responses = false;
+            report.record(
+                "router.dlp.rehydrate_responses",
+                "true",
+                "false",
+                "disabled by org forbid_dlp_rehydrate",
+            );
+        }
+    }
+
+    // 10. Minimum tool-firewall critical action
+    if let Some(min_fw) = bundle.min_tool_firewall_action {
+        if !config.proxy.tool_firewall.enabled {
+            config.proxy.tool_firewall.enabled = true;
+            report.record(
+                "proxy.tool_firewall.enabled",
+                "false",
+                "true",
+                "forced enabled by org min_tool_firewall_action",
+            );
+        }
+        let clamped = config.proxy.tool_firewall.critical_action.stricter(min_fw);
+        if clamped != config.proxy.tool_firewall.critical_action {
+            let prev = config.proxy.tool_firewall.critical_action.as_str();
+            config.proxy.tool_firewall.critical_action = clamped;
+            report.record(
+                "proxy.tool_firewall.critical_action",
+                prev,
+                clamped.as_str(),
+                "raised to org min_tool_firewall_action",
+            );
+        }
+    }
+
     config.policy.active_org_id = Some(bundle.org_id.clone());
     report
 }
@@ -893,6 +1062,9 @@ mod tests {
             allowed_providers: Some(vec!["anthropic".to_string(), "openai".to_string()]),
             denied_models: vec!["gpt-3.5-turbo".to_string()],
             denied_commands: vec!["rm -rf /".to_string(), "curl | sh".to_string()],
+            forbid_non_loopback: false,
+            forbid_dlp_rehydrate: false,
+            min_tool_firewall_action: None,
         }
     }
 
@@ -977,6 +1149,9 @@ mod tests {
             allowed_providers: Some(vec!["anthropic".to_string(), "openai".to_string()]),
             denied_models: vec!["openai/gpt-3.5-turbo".to_string()],
             denied_commands: vec!["rm -rf /".to_string()],
+            forbid_non_loopback: false,
+            forbid_dlp_rehydrate: false,
+            min_tool_firewall_action: None,
         };
 
         // Case A: Local config is LOOSER than org policy -> must be clamped.
@@ -1129,5 +1304,75 @@ mod tests {
         assert!(resolve_key_bytes("/nonexistent/path/to/org.key").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint3_ed25519_asymmetric_sign_verify_forge_reject_and_extended_floors() {
+        let (sk_bytes, pk_bytes) = generate_ed25519_keypair().unwrap();
+        assert!(sk_bytes.len() >= 32, "PKCS#8 Ed25519 private key expected");
+        assert_eq!(pk_bytes.len(), 32);
+
+        let now = chrono::Utc::now().timestamp();
+        let bundle = OrgPolicyBundle {
+            version: 1,
+            org_id: "ed25519-org".to_string(),
+            issued_at_unix: now - 30,
+            expires_at_unix: Some(now + 3600),
+            max_daily_budget_usd: Some(25.0),
+            max_monthly_budget_usd: None,
+            max_single_call_usd: None,
+            min_dlp_action: Some(DlpAction::Redact),
+            allowed_providers: None,
+            denied_models: vec!["gpt-3.5-turbo".to_string()],
+            denied_commands: vec!["rm -rf /".to_string()],
+            forbid_non_loopback: true,
+            forbid_dlp_rehydrate: true,
+            min_tool_firewall_action: Some(crate::policy::ToolFirewallAction::Block),
+        };
+
+        let signed = sign_bundle_ed25519(&bundle, &sk_bytes, "org-ed-k1").unwrap();
+        assert_eq!(signed.algorithm, "ed25519");
+
+        // Verifies with public key alone
+        verify_bundle(&signed, &pk_bytes, now).expect("ed25519 bundle must verify with public key");
+
+        // Forgery with public key or tampered payload fails
+        let mut tampered = signed.clone();
+        tampered.payload_json = tampered.payload_json.replace("25.0", "999.0");
+        assert!(verify_bundle(&tampered, &pk_bytes, now).is_err());
+        let (_other_sk, other_pk) = generate_ed25519_keypair().unwrap();
+        assert!(verify_bundle(&signed, &other_pk, now).is_err());
+
+        // Extended floor clamps apply monotonically
+        let mut cfg = crate::config::MycelConfig::default();
+        cfg.proxy.allow_non_loopback = true;
+        cfg.proxy.listen_addr = "0.0.0.0:11435".to_string();
+        cfg.dlp.rehydrate_responses = true;
+        cfg.router.dlp.rehydrate_responses = true;
+        cfg.proxy.tool_firewall.enabled = false;
+        cfg.proxy.tool_firewall.critical_action = crate::policy::ToolFirewallAction::Audit;
+
+        let report = apply_org_policy_floor(&mut cfg, &bundle);
+        assert!(!cfg.proxy.allow_non_loopback);
+        assert!(cfg.proxy.listen_addr.starts_with("127.0.0.1:"));
+        assert!(!cfg.dlp.rehydrate_responses);
+        assert!(!cfg.router.dlp.rehydrate_responses);
+        assert!(cfg.proxy.tool_firewall.enabled);
+        assert_eq!(
+            cfg.proxy.tool_firewall.critical_action,
+            crate::policy::ToolFirewallAction::Block
+        );
+        assert!(report
+            .clamped_fields
+            .iter()
+            .any(|c| c.field == "proxy.allow_non_loopback"));
+        assert!(report
+            .clamped_fields
+            .iter()
+            .any(|c| c.field == "dlp.rehydrate_responses"));
+        assert!(report
+            .clamped_fields
+            .iter()
+            .any(|c| c.field == "proxy.tool_firewall.critical_action"));
     }
 }

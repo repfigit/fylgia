@@ -173,8 +173,10 @@ pub enum Command {
     Memory(MemoryArgs),
     /// Cross-harness Agent Bus & advisory workspace lock commands
     Bus(BusArgs),
-    /// Run the local MCP JSON-RPC 2.0 stdio gateway
+    /// Run the local MCP JSON-RPC 2.0 stdio gateway (memory, bus, introspection, optional upstream federation)
     McpServer(McpServerArgs),
+    /// Wrap any external stdio MCP server behind Fylgia's DLP, ToolFirewall, Workspace Lock, and audit ledger
+    McpProxy(McpProxyArgs),
     /// Manage native OS service installation (systemd, runit, launchd, Windows)
     Service(ServiceArgs),
     /// Inspect and verify signed organization policy bundles
@@ -183,6 +185,10 @@ pub enum Command {
     Audit(AuditArgs),
     /// Live terminal flight recorder for spend, agents, locks, firewall, and audit events
     Watch(WatchArgs),
+    /// Print (or open) the tokenized local Flight Recorder Cockpit URL (`http://127.0.0.1:<port>/ui`)
+    Ui(UiArgs),
+    /// Zero-downtime hot-reload of config.toml (DLP, ToolFirewall, pricing, and org policy bundle)
+    Reload(ReloadArgs),
     /// Run a comprehensive local health and configuration drift check
     Doctor(DoctorArgs),
     /// Export local Fylgia config/memory/spend/audit state into an encrypted archive
@@ -219,6 +225,23 @@ pub struct WatchArgs {
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
+pub struct UiArgs {
+    /// Loopback proxy port [default: 11435]
+    #[arg(long, default_value_t = 11435)]
+    pub port: u16,
+    /// Open the Cockpit URL in the default local browser
+    #[arg(long)]
+    pub open: bool,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct ReloadArgs {
+    /// Optional explicit config.toml path to reload
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
 pub struct DoctorArgs {
     /// Output machine-readable JSON
     #[arg(long)]
@@ -250,6 +273,18 @@ pub enum AuditCommand {
         /// Optional path to audit.jsonl [default: local Fylgia/Mycel data dir]
         #[arg(long, value_name = "PATH")]
         path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay historical audit.jsonl events against a candidate config.toml policy
+    Replay {
+        /// Optional path to audit.jsonl [default: local Fylgia/Mycel data dir]
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Candidate config.toml path to evaluate against historical events
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -369,6 +404,48 @@ pub enum PolicyCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Generate an asymmetric Ed25519 org policy signing keypair (0600 private key + hex public key)
+    Keygen {
+        /// Output path for the PKCS#8 private signing key (0600)
+        #[arg(long, value_name = "PATH")]
+        out_private: PathBuf,
+        /// Output path for the 32-byte hex public verification key
+        #[arg(long, value_name = "PATH")]
+        out_public: PathBuf,
+    },
+    /// Sign an unsigned OrgPolicyBundle JSON file using an Ed25519 PKCS#8 private key
+    Sign {
+        /// Input unsigned OrgPolicyBundle JSON file
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+        /// Path to the Ed25519 PKCS#8 private key file (hex or raw)
+        #[arg(long, value_name = "PATH")]
+        key: String,
+        /// Key identifier embedded in the signed bundle (e.g. org-ed25519-2026)
+        #[arg(long, default_value = "org-ed25519-v1")]
+        key_id: String,
+        /// Destination path for the signed bundle JSON
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+    /// Deterministic dry-run Policy Lab: test DLP & ToolFirewall against a sample text or tool call
+    Test {
+        /// Optional candidate config.toml path
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Optional sample text to run through DlpScanner
+        #[arg(long)]
+        text: Option<String>,
+        /// Optional tool name to run through ToolFirewall
+        #[arg(long)]
+        tool: Option<String>,
+        /// Optional tool arguments JSON string for ToolFirewall evaluation
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -400,6 +477,37 @@ pub struct McpServerArgs {
     /// Optional path override for the backing memory JSONL store
     #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
+    /// Federate upstream MCP servers from `[mcp.servers]` under `<server>__<tool>` governance
+    #[arg(long)]
+    pub federate: bool,
+    /// Optional config.toml path override (used for DLP/ToolFirewall/upstream MCP servers)
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Caller agent ID recorded in audit logs and checked against workspace locks
+    #[arg(long, default_value = "mcp")]
+    pub agent_id: String,
+    /// Opt-in: expose the governed sandboxed `fylgia_exec` MCP execution tool
+    #[arg(long)]
+    pub enable_exec: bool,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct McpProxyArgs {
+    /// Logical name for the wrapped upstream MCP server (used in audit logs & optional prefix)
+    #[arg(long, default_value = "upstream")]
+    pub name: String,
+    /// Prefix upstream tool names as `<name>__<tool>` instead of keeping original tool names
+    #[arg(long)]
+    pub prefix: bool,
+    /// Optional config.toml path override (used for DLP/ToolFirewall/audit settings)
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Caller agent ID recorded in audit logs and checked against workspace locks
+    #[arg(long, default_value = "mcp-proxy")]
+    pub agent_id: String,
+    /// Upstream MCP server command and arguments (after `--`)
+    #[arg(required = true, last = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -492,10 +600,13 @@ pub enum MemoryCommand {
         id: String,
     },
     /// Show memory store statistics
+    /// Show memory store statistics
     Stats,
+    /// Compact memory.jsonl (remove superseded updates and expired tombstones)
+    Compact,
 }
 
-#[derive(Args, Debug, PartialEq, Eq)]
+#[derive(Args, Debug, PartialEq)]
 pub struct BusArgs {
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
@@ -505,10 +616,14 @@ pub struct BusArgs {
     pub action: BusCommand,
 }
 
-#[derive(Subcommand, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Debug, PartialEq)]
 pub enum BusCommand {
-    /// List active agents registered on the live Agent Bus
-    Agents,
+    /// List active agents registered on the live Agent Bus (optionally discovering sibling Herdr panes)
+    Agents {
+        /// Also probe sibling Herdr workspace panes when `HERDR_ENV=1`
+        #[arg(long)]
+        discover: bool,
+    },
     /// Register an agent on the Agent Bus
     Register {
         /// Agent ID
@@ -567,11 +682,60 @@ pub enum BusCommand {
     },
     /// List active advisory workspace locks
     Locks,
+    /// Manage DLP-redacted shared Blackboard key-value entries
+    Blackboard {
+        #[command(subcommand)]
+        action: BlackboardCommand,
+    },
+    /// Delegate a bounded subtask to another registered agent via ACP
+    Delegate {
+        /// Delegating agent ID
+        #[arg(long, default_value = "cli")]
+        from: String,
+        /// Target agent ID
+        #[arg(long)]
+        to: String,
+        /// Optional spend cap for this subtask in USD
+        #[arg(long)]
+        max_cost_usd: Option<f64>,
+        /// Optional workspace path to lock for target agent
+        #[arg(long)]
+        lock: Option<String>,
+        /// Subtask description
+        #[arg(required = true, num_args = 1..)]
+        task: Vec<String>,
+    },
+    /// List active and historical ACP subtask delegations
+    Delegations,
+    /// Compact agent_bus.jsonl to live state only
+    Compact,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BlackboardCommand {
+    /// Write a key-value entry on the shared Blackboard (JSON or string value)
+    Set {
+        key: String,
+        value: String,
+        #[arg(long, default_value = "cli")]
+        author: String,
+    },
+    /// Read a Blackboard entry by key
+    Get { key: String },
+    /// List Blackboard entries, optionally filtered by key prefix
+    List {
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Delete a Blackboard entry by key
+    Delete { key: String },
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpendDecision {
     Bump,
+    #[value(name = "approve-once", alias = "approve_once", alias = "once")]
+    ApproveOnce,
     Cheap,
     Local,
     Deny,
@@ -1004,9 +1168,11 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         }
         Command::Memory(args) => return cmd_memory(args).await,
         Command::McpServer(args) => return cmd_mcp_server(args, cli_socket).await,
+        Command::McpProxy(args) => return cmd_mcp_proxy(args, cli_socket).await,
         Command::Service(args) => return cmd_service(args),
         Command::Policy(args) => return cmd_policy(args),
         Command::Audit(args) => return cmd_audit(args),
+        Command::Ui(args) => return cmd_ui(args),
         Command::Export(args) => return cmd_export(args),
         Command::Import(args) => return cmd_import(args),
         Command::Nuke(args) => return cmd_nuke(args),
@@ -1021,9 +1187,11 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         | Command::Init { .. }
         | Command::Memory(_)
         | Command::McpServer(_)
+        | Command::McpProxy(_)
         | Command::Service(_)
         | Command::Policy(_)
         | Command::Audit(_)
+        | Command::Ui(_)
         | Command::Export(_)
         | Command::Import(_)
         | Command::Nuke(_) => {
@@ -1042,6 +1210,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         Command::Chat => cmd_chat(&socket_path).await,
         Command::Bus(args) => cmd_bus(&socket_path, args).await,
         Command::Watch(args) => cmd_watch(&socket_path, args).await,
+        Command::Reload(args) => cmd_reload(&socket_path, args).await,
         Command::Doctor(args) => cmd_doctor(&socket_path, args).await,
     }
 }
@@ -1089,6 +1258,178 @@ fn cmd_policy(args: &PolicyArgs) -> Result<()> {
             println!("{out}");
             Ok(())
         }
+        PolicyCommand::Keygen {
+            out_private,
+            out_public,
+        } => {
+            let (priv_pkcs8, pub_bytes) = crate::policy::generate_ed25519_keypair()?;
+            let priv_hex = crate::policy::bundle_to_hex(&priv_pkcs8);
+            let pub_hex = crate::policy::bundle_to_hex(&pub_bytes);
+            write_secret_file_0600(out_private, &format!("{priv_hex}\n"))?;
+            if let Some(parent) = out_public.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(out_public, format!("{pub_hex}\n"))?;
+            println!("Generated Ed25519 org policy signing keypair:");
+            println!(
+                "  Private key (0600, keep secret): {}",
+                out_private.display()
+            );
+            println!(
+                "  Public key  (distribute):        {}",
+                out_public.display()
+            );
+            Ok(())
+        }
+        PolicyCommand::Sign {
+            input,
+            key,
+            key_id,
+            out,
+        } => {
+            let raw = std::fs::read_to_string(input)
+                .with_context(|| format!("failed to read bundle JSON '{}'", input.display()))?;
+            let bundle: crate::policy::OrgPolicyBundle =
+                serde_json::from_str(&raw).with_context(|| {
+                    format!("invalid OrgPolicyBundle JSON in '{}'", input.display())
+                })?;
+            let priv_bytes = crate::policy::resolve_key_bytes(key)?;
+            let signed = crate::policy::sign_bundle_ed25519(&bundle, &priv_bytes, key_id)?;
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(out, serde_json::to_string_pretty(&signed)?)?;
+            println!(
+                "Signed org policy bundle '{}' (alg={}, key_id={}) -> {}",
+                bundle.org_id,
+                signed.algorithm,
+                signed.key_id,
+                out.display()
+            );
+            Ok(())
+        }
+        PolicyCommand::Test {
+            config,
+            text,
+            tool,
+            args: tool_args,
+            json,
+        } => {
+            let cfg = load_mcp_governance_config(config.as_deref());
+            let dlp = crate::policy::DlpScanner::new(cfg.effective_dlp_config());
+            let fw = crate::policy::ToolFirewall::new(
+                cfg.proxy.tool_firewall.clone(),
+                cfg.policy.denied_commands.clone(),
+            );
+
+            let dlp_result = text.as_deref().map(|t| {
+                let scan = dlp.scan_str(t);
+                serde_json::json!({
+                    "enabled": dlp.config().enabled,
+                    "action": dlp.config().action.as_str(),
+                    "hit_count": scan.hits.len(),
+                    "hits": scan.hits.iter().map(|h| h.kind.as_str()).collect::<Vec<_>>(),
+                    "redacted_preview": scan.redacted_text,
+                })
+            });
+
+            let fw_result = tool.as_deref().map(|tname| {
+                let call = crate::policy::ExtractedToolCall {
+                    id: "dry-run".to_string(),
+                    name: tname.to_string(),
+                    arguments: tool_args.clone(),
+                };
+                let verdict = fw.evaluate(&[call]);
+                serde_json::json!({
+                    "enabled": fw.is_enabled(),
+                    "action": verdict.action.as_str(),
+                    "blocking": verdict.is_blocking(),
+                    "summary": verdict.summary(),
+                    "hits": verdict.hits,
+                })
+            });
+
+            let report = serde_json::json!({
+                "dlp": dlp_result,
+                "tool_firewall": fw_result,
+            });
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Fylgia Policy Lab Dry-Run");
+                println!("{}", "=".repeat(32));
+                if let Some(d) = &report["dlp"].as_object() {
+                    println!(
+                        "DLP:           action={} hits={} preview={}",
+                        d["action"].as_str().unwrap_or("-"),
+                        d["hit_count"],
+                        d["redacted_preview"].as_str().unwrap_or("")
+                    );
+                }
+                if let Some(f) = &report["tool_firewall"].as_object() {
+                    println!(
+                        "ToolFirewall:  action={} blocking={} summary={}",
+                        f["action"].as_str().unwrap_or("-"),
+                        f["blocking"],
+                        f["summary"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_ui(args: &UiArgs) -> Result<()> {
+    let token = std::env::var("FYLGIA_PROXY_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            crate::proxy::default_proxy_token_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let url = match token {
+        Some(tok) => format!("http://127.0.0.1:{}/ui#token={tok}", args.port),
+        None => format!("http://127.0.0.1:{}/ui", args.port),
+    };
+    println!("Fylgia Local Flight Recorder Cockpit:");
+    println!("  {url}");
+    if args.open {
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        let _ = std::process::Command::new(opener).arg(&url).spawn();
+    }
+    Ok(())
+}
+
+async fn cmd_reload(socket_path: &str, args: &ReloadArgs) -> Result<()> {
+    let cfg_path = args
+        .config
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string());
+    match send_request(
+        socket_path,
+        &IpcRequest::ReloadConfig {
+            config_path: cfg_path,
+        },
+        None,
+    )
+    .await?
+    {
+        IpcResponse::Ok { message } => {
+            println!("{message}");
+            Ok(())
+        }
+        IpcResponse::Error { message } => bail!("{message}"),
+        other => bail!("Unexpected response: {other:?}"),
     }
 }
 
@@ -1263,6 +1604,86 @@ fn cmd_audit(args: &AuditArgs) -> Result<()> {
                     ev.cost_usd,
                     detail,
                 );
+            }
+            Ok(())
+        }
+        AuditCommand::Replay { path, config, json } => {
+            let log_path = path.clone().unwrap_or_else(default_audit_log_path);
+            let cfg = load_mcp_governance_config(config.as_deref());
+            let events = crate::audit::tail_audit_log(&log_path, 10_000)?;
+            let denied_models: Vec<String> = cfg
+                .policy
+                .denied_models
+                .iter()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .collect();
+            let allowed_providers: Option<Vec<String>> = cfg
+                .policy
+                .allowed_providers
+                .as_ref()
+                .map(|v| v.iter().map(|p| p.trim().to_ascii_lowercase()).collect());
+
+            let mut total = 0usize;
+            let mut newly_blocked = 0usize;
+            let mut already_blocked = 0usize;
+            let mut allowed = 0usize;
+            let mut newly_blocked_samples: Vec<serde_json::Value> = Vec::new();
+
+            for ev in &events {
+                total += 1;
+                let was_blocked = ev.outcome == "blocked";
+                let model_lower = ev.model.trim().to_ascii_lowercase();
+                let bare_model = model_lower
+                    .split_once('/')
+                    .map(|(_, r)| r)
+                    .unwrap_or(model_lower.as_str());
+                let model_hit = !model_lower.is_empty()
+                    && denied_models
+                        .iter()
+                        .any(|d| d == &model_lower || d == bare_model);
+                let prov_lower = ev.provider.trim().to_ascii_lowercase();
+                let prov_hit = !prov_lower.is_empty()
+                    && !prov_lower.starts_with("mcp:")
+                    && !matches!(prov_lower.as_str(), "local" | "peer_local")
+                    && allowed_providers
+                        .as_ref()
+                        .is_some_and(|al| !al.iter().any(|p| p == &prov_lower));
+
+                if was_blocked {
+                    already_blocked += 1;
+                } else if model_hit || prov_hit {
+                    newly_blocked += 1;
+                    if newly_blocked_samples.len() < 20 {
+                        newly_blocked_samples.push(serde_json::json!({
+                            "seq": ev.seq,
+                            "client_id": ev.client_id,
+                            "provider": ev.provider,
+                            "model": ev.model,
+                            "reason": if model_hit { "denied_model" } else { "disallowed_provider" },
+                        }));
+                    }
+                } else {
+                    allowed += 1;
+                }
+            }
+
+            let summary = serde_json::json!({
+                "audit_log": log_path.to_string_lossy(),
+                "total_replayed": total,
+                "already_blocked": already_blocked,
+                "newly_blocked": newly_blocked,
+                "allowed": allowed,
+                "samples": newly_blocked_samples,
+            });
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("Fylgia Audit Policy Replay ({})", log_path.display());
+                println!("  Total replayed:  {total}");
+                println!("  Already blocked: {already_blocked}");
+                println!("  Newly blocked:   {newly_blocked}");
+                println!("  Allowed:         {allowed}");
             }
             Ok(())
         }
@@ -1750,18 +2171,35 @@ async fn cmd_watch(socket_path: &str, args: &WatchArgs) -> Result<()> {
     }
 
     // Best-effort live IPC event subscription stream alongside periodic refresh.
+    // Authenticates with the daemon IPC token first so `Subscribe` is accepted.
     let sock_clone = socket_path.to_string();
     let json_mode = args.json;
     let sub_task = tokio::spawn(async move {
         if let Ok(stream) = tokio::net::UnixStream::connect(&sock_clone).await {
             let (read_half, mut write_half) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read_half).lines();
+            let loaded = load_auth_token(&sock_clone);
+            if !loaded.token.is_empty() {
+                let auth_req = IpcRequest::Authenticate {
+                    token: loaded.token,
+                };
+                if let Ok(mut auth_line) = serde_json::to_string(&auth_req) {
+                    auth_line.push('\n');
+                    if write_half.write_all(auth_line.as_bytes()).await.is_err()
+                        || write_half.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    // Consume auth acknowledgement line before subscribing.
+                    let _ = lines.next_line().await;
+                }
+            }
             let req = IpcRequest::Subscribe { events: None };
             if let Ok(mut line) = serde_json::to_string(&req) {
                 line.push('\n');
                 if write_half.write_all(line.as_bytes()).await.is_ok()
                     && write_half.flush().await.is_ok()
                 {
-                    let mut lines = tokio::io::BufReader::new(read_half).lines();
                     while let Ok(Some(raw)) = lines.next_line().await {
                         if json_mode {
                             println!("{raw}");
@@ -1776,7 +2214,7 @@ async fn cmd_watch(socket_path: &str, args: &WatchArgs) -> Result<()> {
                                     ..
                                 } => {
                                     println!(
-                                        "[APPROVAL REQUIRED] id={id} scope={scope} reason={reason}\n  -> Run: fylgia approve-spend {id} bump|cheap|local|deny"
+                                        "[APPROVAL REQUIRED] id={id} scope={scope} reason={reason}\n  -> Run: fylgia approve-spend {id} approve-once|bump|cheap|local|deny"
                                     );
                                 }
                                 other => {
@@ -2205,6 +2643,36 @@ pub fn format_spend_report(
         }
     }
 
+    if !report.by_model.is_empty() {
+        let _ = writeln!(out, "\nPer-model breakdown (today):");
+        for (model_id, summary) in &report.by_model {
+            let _ = writeln!(
+                out,
+                "  {model_id:<28} reqs={:<6} in={:<8} cached={:<8} out={:<8} cost=${:.4}",
+                summary.requests,
+                summary.input_tokens,
+                summary.cached_tokens,
+                summary.output_tokens,
+                summary.cost_usd
+            );
+        }
+    }
+
+    if !report.by_repo.is_empty() {
+        let _ = writeln!(out, "\nPer-repo breakdown (today):");
+        for (repo_id, summary) in &report.by_repo {
+            let _ = writeln!(
+                out,
+                "  {repo_id:<24} reqs={:<6} in={:<8} cached={:<8} out={:<8} cost=${:.4}",
+                summary.requests,
+                summary.input_tokens,
+                summary.cached_tokens,
+                summary.output_tokens,
+                summary.cost_usd
+            );
+        }
+    }
+
     let _ = writeln!(
         out,
         "\nEstimated frontier baseline: ${:.4}",
@@ -2264,6 +2732,7 @@ async fn cmd_approve_spend(
             }
             SpendApprovalChoice::ApproveBump { usd }
         }
+        SpendDecision::ApproveOnce => SpendApprovalChoice::ApproveOnce,
         SpendDecision::Cheap => SpendApprovalChoice::RunCheap,
         SpendDecision::Local => SpendApprovalChoice::RunLocal,
         SpendDecision::Deny => SpendApprovalChoice::Deny,
@@ -4776,37 +5245,194 @@ async fn cmd_chat(socket_path: &str) -> Result<()> {
     Ok(())
 }
 
+fn load_mcp_governance_config(explicit_cfg: Option<&Path>) -> crate::config::MycelConfig {
+    let candidate = explicit_cfg.map(PathBuf::from).or_else(|| {
+        dirs::home_dir().and_then(|h| {
+            let primary = h.join(".config/fylgia/config.toml");
+            if primary.exists() {
+                Some(primary)
+            } else {
+                let legacy = h.join(".config/mycel/config.toml");
+                legacy.exists().then_some(legacy)
+            }
+        })
+    });
+    if let Some(path) = candidate {
+        if let Ok(cfg) = crate::config::MycelConfig::load(&path.to_string_lossy(), false) {
+            return cfg;
+        }
+    }
+    crate::config::MycelConfig::default()
+}
+
 async fn cmd_mcp_server(args: &McpServerArgs, cli_socket: Option<&str>) -> Result<()> {
+    let cfg = load_mcp_governance_config(args.config.as_deref());
     let store_path = args
         .store
         .clone()
         .unwrap_or_else(MemoryService::default_store_path);
-    let memory = MemoryService::open(store_path).await?;
-    let mut gateway = McpGateway::new(memory).with_daemon_delegation(args.store.is_none());
+    let data_dir = store_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&cfg.context_path));
+    let dlp = crate::policy::DlpScanner::new(cfg.effective_dlp_config());
+    let memory = MemoryService::open_with_scanner(store_path, dlp.clone()).await?;
+    let audit_logger = crate::audit::AuditLogger::new(data_dir.join("audit.jsonl"))
+        .ok()
+        .map(std::sync::Arc::new);
+    let bus_path = data_dir.join("agent_bus.jsonl");
+    let mut bus = crate::agent_bus::AgentBus::with_persistence(&bus_path)
+        .unwrap_or_else(|_| crate::agent_bus::AgentBus::new())
+        .with_dlp_config(cfg.effective_dlp_config());
+    if let Some(ref al) = audit_logger {
+        bus = bus.with_audit_logger((**al).clone());
+    }
+    let firewall = std::sync::Arc::new(crate::policy::ToolFirewall::new(
+        cfg.proxy.tool_firewall.clone(),
+        cfg.policy.denied_commands.clone(),
+    ));
+
+    let mut gateway = McpGateway::new(memory)
+        .with_agent_bus(bus)
+        .with_governance(dlp, firewall, audit_logger, &args.agent_id)
+        .with_daemon_delegation(args.store.is_none());
     if let Some(sock) = cli_socket {
         gateway = gateway.with_socket_path(sock);
     }
+    if args.enable_exec {
+        let exec = crate::executor::CodeExecutor::new(&cfg)?;
+        gateway = gateway.with_sandbox_executor(std::sync::Arc::new(exec));
+    }
+
+    if args.federate {
+        for srv_cfg in &cfg.mcp.servers {
+            let mut server = crate::mcp::client::McpServer::new(
+                srv_cfg.name.clone(),
+                srv_cfg.command.clone(),
+                srv_cfg.args.clone(),
+                srv_cfg.env.clone(),
+                srv_cfg.requires_confirmation.clone(),
+            );
+            match server.start().await {
+                Ok(()) => {
+                    gateway = gateway.with_upstream_server(
+                        srv_cfg.name.clone(),
+                        std::sync::Arc::new(server),
+                        true,
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: failed to start federated MCP server '{}': {err}",
+                        srv_cfg.name
+                    );
+                }
+            }
+        }
+    }
+
+    gateway.run_stdio().await
+}
+
+async fn cmd_mcp_proxy(args: &McpProxyArgs, cli_socket: Option<&str>) -> Result<()> {
+    let Some((cmd, cmd_args)) = args.command.split_first() else {
+        bail!("mcp-proxy requires an upstream command after `--`");
+    };
+    let cfg = load_mcp_governance_config(args.config.as_deref());
+    let data_dir = dirs::home_dir()
+        .map(|h| h.join(".local/share/fylgia"))
+        .unwrap_or_else(|| PathBuf::from(&cfg.context_path));
+    let dlp = crate::policy::DlpScanner::new(cfg.effective_dlp_config());
+    let audit_logger = crate::audit::AuditLogger::new(data_dir.join("audit.jsonl"))
+        .ok()
+        .map(std::sync::Arc::new);
+    let bus = crate::agent_bus::AgentBus::with_persistence(data_dir.join("agent_bus.jsonl"))
+        .unwrap_or_else(|_| crate::agent_bus::AgentBus::new())
+        .with_dlp_config(cfg.effective_dlp_config());
+    let firewall = std::sync::Arc::new(crate::policy::ToolFirewall::new(
+        cfg.proxy.tool_firewall.clone(),
+        cfg.policy.denied_commands.clone(),
+    ));
+
+    let mut server = crate::mcp::client::McpServer::new(
+        args.name.clone(),
+        cmd.clone(),
+        cmd_args.to_vec(),
+        HashMap::new(),
+        Vec::new(),
+    );
+    server.start().await.with_context(|| {
+        format!(
+            "Failed to start upstream MCP server '{}' ({cmd})",
+            args.name
+        )
+    })?;
+
+    let memory =
+        MemoryService::open_with_scanner(data_dir.join("memory.jsonl"), dlp.clone()).await?;
+    let mut gateway = McpGateway::new(memory)
+        .with_agent_bus(bus)
+        .with_governance(dlp, firewall, audit_logger, &args.agent_id)
+        .with_upstream_server(args.name.clone(), std::sync::Arc::new(server), args.prefix)
+        .with_proxy_only(true)
+        .with_daemon_delegation(true);
+    if let Some(sock) = cli_socket {
+        gateway = gateway.with_socket_path(sock);
+    }
+
     gateway.run_stdio().await
 }
 
 async fn cmd_bus(socket_path: &str, args: &BusArgs) -> Result<()> {
     match &args.action {
-        BusCommand::Agents => {
+        BusCommand::Agents { discover } => {
             match send_request(socket_path, &IpcRequest::AgentList, None).await? {
                 IpcResponse::Error { message } => bail!("{message}"),
                 IpcResponse::AgentList { agents } => {
-                    if args.json {
-                        println!("{}", serde_json::to_string_pretty(&agents)?);
-                    } else if agents.is_empty() {
-                        println!("No agents registered on the live Agent Bus.");
+                    let discovered_panes = if *discover {
+                        crate::agent_bus::herdr::discover_sibling_panes_if_available().await
                     } else {
-                        for a in agents {
+                        Vec::new()
+                    };
+                    if args.json {
+                        if *discover {
                             println!(
-                                "- {} (harness={}, workspace={})",
-                                a.agent_id,
-                                a.harness,
-                                a.workspace.as_deref().unwrap_or("-")
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "agents": agents,
+                                    "herdr_panes": discovered_panes,
+                                }))?
                             );
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&agents)?);
+                        }
+                    } else {
+                        if agents.is_empty() {
+                            println!("No agents registered on the live Agent Bus.");
+                        } else {
+                            for a in agents {
+                                println!(
+                                    "- {} (harness={}, workspace={})",
+                                    a.agent_id,
+                                    a.harness,
+                                    a.workspace.as_deref().unwrap_or("-")
+                                );
+                            }
+                        }
+                        if *discover {
+                            if discovered_panes.is_empty() {
+                                println!("No sibling Herdr panes discovered (set HERDR_ENV=1 inside a Herdr workspace).");
+                            } else {
+                                println!("Discovered Herdr workspace panes:");
+                                for pane in discovered_panes {
+                                    println!(
+                                        "  - pane={} title={} cwd={}",
+                                        pane.pane_id,
+                                        pane.title,
+                                        pane.cwd.as_deref().unwrap_or("-")
+                                    );
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -4986,6 +5612,175 @@ async fn cmd_bus(socket_path: &str, args: &BusArgs) -> Result<()> {
                             );
                         }
                     }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        BusCommand::Blackboard { action } => match action {
+            BlackboardCommand::Set { key, value, author } => {
+                let parsed_val: serde_json::Value = serde_json::from_str(value)
+                    .unwrap_or_else(|_| serde_json::Value::String(value.clone()));
+                match send_request(
+                    socket_path,
+                    &IpcRequest::BlackboardSet {
+                        key: key.clone(),
+                        value: parsed_val,
+                        author_agent_id: author.clone(),
+                    },
+                    None,
+                )
+                .await?
+                {
+                    IpcResponse::Error { message } => bail!("{message}"),
+                    IpcResponse::BlackboardEntry { entry } => {
+                        if args.json {
+                            println!("{}", serde_json::to_string_pretty(&entry)?);
+                        } else if let Some(e) = entry {
+                            println!(
+                                "Set blackboard '{}' (author={}, dlp_hits={})",
+                                e.key,
+                                e.author_agent_id,
+                                e.dlp_hits.len()
+                            );
+                        }
+                        Ok(())
+                    }
+                    other => bail!("Unexpected response: {other:?}"),
+                }
+            }
+            BlackboardCommand::Get { key } => match send_request(
+                socket_path,
+                &IpcRequest::BlackboardGet { key: key.clone() },
+                None,
+            )
+            .await?
+            {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::BlackboardEntry { entry } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&entry)?);
+                    } else if let Some(e) = entry {
+                        println!("{} = {} (by {})", e.key, e.value, e.author_agent_id);
+                    } else {
+                        println!("Blackboard key '{key}' not found.");
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            },
+            BlackboardCommand::List { prefix } => match send_request(
+                socket_path,
+                &IpcRequest::BlackboardList {
+                    prefix: prefix.clone(),
+                },
+                None,
+            )
+            .await?
+            {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::BlackboardEntries { entries } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else if entries.is_empty() {
+                        println!("Blackboard is empty.");
+                    } else {
+                        for e in entries {
+                            println!("- {} = {} (by {})", e.key, e.value, e.author_agent_id);
+                        }
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            },
+            BlackboardCommand::Delete { key } => match send_request(
+                socket_path,
+                &IpcRequest::BlackboardDelete { key: key.clone() },
+                None,
+            )
+            .await?
+            {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::BlackboardDeleted { removed } => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "removed": removed, "key": key })
+                            )?
+                        );
+                    } else if removed {
+                        println!("Deleted blackboard key '{key}'.");
+                    } else {
+                        println!("Blackboard key '{key}' not found.");
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            },
+        },
+        BusCommand::Delegate {
+            from,
+            to,
+            max_cost_usd,
+            lock,
+            task,
+        } => {
+            let params = crate::agent_bus::acp::AcpDelegateParams {
+                from_agent_id: from.clone(),
+                target_agent_id: to.clone(),
+                task_prompt: task.join(" "),
+                max_cost_usd: *max_cost_usd,
+                timeout_secs: None,
+                workspace_lock_resource: lock.clone(),
+                context: serde_json::Value::Null,
+            };
+            match send_request(socket_path, &IpcRequest::AcpDelegate { params }, None).await? {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::AcpDelegated { result } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&result)?);
+                    } else {
+                        println!(
+                            "Delegated {} -> {} (id={}, status={:?})",
+                            from, to, result.delegation_id, result.status
+                        );
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        BusCommand::Delegations => {
+            match send_request(socket_path, &IpcRequest::AcpDelegations, None).await? {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::AcpDelegations { delegations } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&delegations)?);
+                    } else if delegations.is_empty() {
+                        println!("No ACP delegations recorded.");
+                    } else {
+                        for d in delegations {
+                            println!(
+                                "- {} {} -> {} [{:?}] {}",
+                                d.delegation_id,
+                                d.from_agent_id,
+                                d.target_agent_id,
+                                d.status,
+                                d.redacted_prompt
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        BusCommand::Compact => {
+            match send_request(socket_path, &IpcRequest::BusCompact, None).await? {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::Ok { message } => {
+                    println!("{message}");
                     Ok(())
                 }
                 other => bail!("Unexpected response: {other:?}"),
@@ -5233,6 +6028,17 @@ async fn execute_memory_command(args: &MemoryArgs) -> Result<String> {
                 }
             }
             Ok(out.trim_end().to_string())
+        }
+        MemoryCommand::Compact => {
+            svc.compact().await?;
+            let stats = svc.stats().await;
+            if args.json {
+                return Ok(serde_json::to_string_pretty(&stats)?);
+            }
+            Ok(format!(
+                "Compacted {} ({} live memories, {} bytes)",
+                stats.store_path, stats.total_memories, stats.store_bytes
+            ))
         }
     }
 }
@@ -6621,6 +7427,8 @@ mod tests {
             fleet_spent_today_usd: 0.25,
             fleet_spent_month_usd: 3.75,
             by_device: BTreeMap::new(),
+            by_model: BTreeMap::new(),
+            by_repo: BTreeMap::new(),
         };
 
         let rendered = format_spend_report(&report, &[]);
@@ -6753,7 +7561,13 @@ mod tests {
         let mcp = parse(&["mycel", "mcp-server"]);
         assert_eq!(
             mcp.command,
-            Some(Command::McpServer(McpServerArgs { store: None }))
+            Some(Command::McpServer(McpServerArgs {
+                store: None,
+                federate: false,
+                config: None,
+                agent_id: "mcp".to_string(),
+                enable_exec: false,
+            }))
         );
 
         let mcp_custom = parse(&["mycel", "mcp-server", "--store", "/tmp/gw.jsonl"]);
@@ -6761,6 +7575,10 @@ mod tests {
             mcp_custom.command,
             Some(Command::McpServer(McpServerArgs {
                 store: Some(PathBuf::from("/tmp/gw.jsonl")),
+                federate: false,
+                config: None,
+                agent_id: "mcp".to_string(),
+                enable_exec: false,
             }))
         );
     }
@@ -6942,6 +7760,9 @@ mod tests {
             allowed_providers: Some(vec!["anthropic".to_string()]),
             denied_models: vec!["gpt-3.5-turbo".to_string()],
             denied_commands: vec!["rm -rf /".to_string()],
+            forbid_non_loopback: false,
+            forbid_dlp_rehydrate: false,
+            min_tool_firewall_action: None,
         };
         let signed = crate::policy::sign_bundle(&bundle, &key_bytes, "key-v1").unwrap();
         std::fs::write(&bundle_path, serde_json::to_string_pretty(&signed).unwrap()).unwrap();
@@ -7805,7 +8626,7 @@ mod tests {
             parse(&["fylgia", "bus", "agents"]).command,
             Some(Command::Bus(BusArgs {
                 json: false,
-                action: BusCommand::Agents,
+                action: BusCommand::Agents { discover: false },
             }))
         );
         assert_eq!(
@@ -7886,6 +8707,7 @@ mod tests {
             .unwrap();
         let agent_bus =
             crate::agent_bus::AgentBus::with_persistence(dir.join("agent_bus.jsonl")).unwrap();
+        let acp_router = crate::agent_bus::acp::AcpRouter::new(agent_bus.clone());
         #[cfg(feature = "collective")]
         let collective_service = crate::collective::CollectiveService::new(&cfg, false)
             .await
@@ -7905,6 +8727,7 @@ mod tests {
             audit_logger,
             memory_service,
             agent_bus,
+            acp_router,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,

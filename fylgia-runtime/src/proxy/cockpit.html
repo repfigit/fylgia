@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fylgia Flight Recorder Cockpit</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #131924; --border: #243044; --text: #e6edf5;
+    --muted: #8b9bb4; --accent: #4cc9f0; --ok: #2ecc71; --warn: #f39c12;
+    --danger: #e74c3c; --chip: #1b2434;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { margin: 0; font-size: 16px; letter-spacing: 0.04em; color: var(--accent); }
+  .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11px; background: var(--chip); border: 1px solid var(--border); }
+  .pill.ok { color: var(--ok); border-color: #1f5c3a; }
+  .pill.warn { color: var(--warn); border-color: #6b4b13; }
+  .pill.danger { color: var(--danger); border-color: #6b221a; }
+  .toolbar { display: flex; gap: 8px; align-items: center; }
+  button { background: var(--chip); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 11px; font: inherit; font-size: 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #123346; border-color: var(--accent); color: var(--accent); }
+  button.ok { background: #123624; border-color: var(--ok); color: var(--ok); }
+  button.danger { background: #3b1714; border-color: var(--danger); color: var(--danger); }
+  main { padding: 18px 20px; display: grid; gap: 16px; max-width: 1440px; margin: 0 auto; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .card h2 { margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .metric { font-size: 24px; font-weight: 700; margin-bottom: 4px; }
+  .sub { font-size: 11px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1d2636; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  .approval-card { border: 1px solid var(--warn); background: #1e1810; border-radius: 6px; padding: 10px; margin-bottom: 8px; }
+  .approval-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  #authBox { max-width: 460px; margin: 60px auto; }
+  input[type="password"] { width: 100%; padding: 8px 10px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; margin: 10px 0; }
+  .hidden { display: none !important; }
+  .mono-trunc { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FYLGIA // LOCAL FLIGHT RECORDER COCKPIT</h1>
+  <div class="toolbar">
+    <span id="connPill" class="pill">connecting...</span>
+    <span id="budgetPill" class="pill">budget: -</span>
+    <button id="reloadBtn" class="primary hidden" onclick="triggerReload()">Hot-Reload Policy</button>
+  </div>
+</header>
+
+<div id="authBox" class="card hidden">
+  <h2>Local Loopback Authentication</h2>
+  <div class="sub">Enter your Fylgia proxy token (or run <code>fylgia ui</code> for a one-click tokenized launch URL).</div>
+  <input id="tokenInput" type="password" placeholder="FYLGIA_PROXY_API_KEY" />
+  <button class="primary" onclick="loginWithInput()">Unlock Cockpit</button>
+  <div id="authErr" class="sub" style="color:var(--danger);margin-top:8px;"></div>
+</div>
+
+<main id="dashboard" class="hidden">
+  <section id="approvalsSection" class="card hidden">
+    <h2>Pending Approvals (HTTP 402 / Tool Firewall Confirm)</h2>
+    <div id="approvalsList"></div>
+  </section>
+
+  <section class="grid-4">
+    <div class="card">
+      <h2>Spend Today</h2>
+      <div id="mSpendToday" class="metric">$0.0000</div>
+      <div id="mSpendTarget" class="sub">Target: -</div>
+    </div>
+    <div class="card">
+      <h2>Spend Month</h2>
+      <div id="mSpendMonth" class="metric">$0.0000</div>
+      <div id="mSpendSavings" class="sub">Savings today: $0.0000</div>
+    </div>
+    <div class="card">
+      <h2>5m Velocity / In-Flight</h2>
+      <div id="mVelocity" class="metric">$0.0000</div>
+      <div id="mInFlight" class="sub">In-flight: $0.0000</div>
+    </div>
+    <div class="card">
+      <h2>Active Agents / Locks</h2>
+      <div id="mAgents" class="metric">0 / 0</div>
+      <div id="mAuditCount" class="sub">Audit events: 0</div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <h2>Spend by Model (Today)</h2>
+      <table><thead><tr><th>Model</th><th>Reqs</th><th>Tokens (In/Out)</th><th>Cost</th></tr></thead><tbody id="tModels"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Spend by Client / Repo</h2>
+      <table><thead><tr><th>Scope</th><th>Reqs</th><th>Cached</th><th>Cost</th></tr></thead><tbody id="tScopes"></tbody></table>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <h2>SAAR Local Bandit Arms (UCB1)</h2>
+      <table><thead><tr><th>Phase:Model</th><th>Samples</th><th>Score</th><th>Avg TTFT</th></tr></thead><tbody id="tBandit"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Agent Bus &amp; Workspace Locks</h2>
+      <table><thead><tr><th>Resource / Agent</th><th>Owner / Harness</th><th>Expires / Workspace</th></tr></thead><tbody id="tBus"></tbody></table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Live Flight Recorder (Recent LLM &amp; MCP Governance Events)</h2>
+    <table>
+      <thead><tr><th>Time</th><th>Type</th><th>Client</th><th>Model</th><th>Outcome</th><th>Latency</th><th>Cost</th><th>Detail</th></tr></thead>
+      <tbody id="tAudit"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+let sse = null;
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtUsd(v) { return '$' + Number(v || 0).toFixed(4); }
+
+async function exchangeToken(tok) {
+  const res = await fetch('/api/v1/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Fylgia-Requested-With': 'cockpit' },
+    body: JSON.stringify({ token: tok })
+  });
+  return res.ok;
+}
+
+async function loginWithInput() {
+  const tok = document.getElementById('tokenInput').value.trim();
+  if (!tok) return;
+  if (await exchangeToken(tok)) {
+    document.getElementById('authErr').textContent = '';
+    startCockpit();
+  } else {
+    document.getElementById('authErr').textContent = 'Invalid proxy token.';
+  }
+}
+
+async function resolveApproval(id, action, usd) {
+  const body = usd ? { action, usd } : { action };
+  const res = await fetch('/api/v1/approvals/' + encodeURIComponent(id), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Fylgia-Requested-With': 'cockpit' },
+    body: JSON.stringify(body)
+  });
+  if (res.ok) await refreshOnce();
+}
+
+async function triggerReload() {
+  const btn = document.getElementById('reloadBtn');
+  btn.textContent = 'Reloading...';
+  const res = await fetch('/api/v1/reload', {
+    method: 'POST',
+    headers: { 'X-Fylgia-Requested-With': 'cockpit' }
+  });
+  btn.textContent = res.ok ? 'Reloaded!' : 'Reload Failed';
+  setTimeout(() => { btn.textContent = 'Hot-Reload Policy'; }, 2000);
+  if (res.ok) await refreshOnce();
+}
+
+function renderState(s) {
+  const sp = s.spend || {};
+  document.getElementById('mSpendToday').textContent = fmtUsd(sp.spent_today_usd);
+  document.getElementById('mSpendTarget').textContent =
+    'Target: ' + fmtUsd(sp.effective_target_daily_usd) + ' | Hard: ' + fmtUsd(sp.hard_ceiling_daily_usd);
+  document.getElementById('mSpendMonth').textContent = fmtUsd(sp.spent_month_usd);
+  document.getElementById('mSpendSavings').textContent = 'Est. savings today: ' + fmtUsd(sp.estimated_savings_usd);
+  document.getElementById('mVelocity').textContent = fmtUsd(sp.velocity_5m_usd);
+  document.getElementById('mInFlight').textContent = 'In-flight: ' + fmtUsd(sp.in_flight_usd);
+  const agents = s.agents || [];
+  const locks = s.locks || [];
+  document.getElementById('mAgents').textContent = agents.length + ' / ' + locks.length;
+  document.getElementById('mAuditCount').textContent = 'Recent events: ' + (s.recent_audit || []).length;
+
+  const bp = document.getElementById('budgetPill');
+  const st = sp.budget_state || 'normal';
+  bp.textContent = 'budget: ' + st;
+  bp.className = 'pill ' + (st === 'normal' ? 'ok' : (st === 'conserve' ? 'warn' : 'danger'));
+
+  const pending = s.pending_approvals || [];
+  const appSec = document.getElementById('approvalsSection');
+  const appList = document.getElementById('approvalsList');
+  if (pending.length > 0) {
+    appSec.classList.remove('hidden');
+    appList.innerHTML = pending.map(p => `
+      <div class="approval-card">
+        <div><strong>${esc(p.reason)}</strong> &mdash; scope=<code>${esc(p.scope)}</code> tier=<code>${esc(p.requested_tier)}</code> id=<code>${esc(p.id)}</code></div>
+        ${p.detail ? `<div class="sub">${esc(p.detail)}</div>` : ''}
+        <div class="approval-actions">
+          ${p.reason === 'tool_firewall_confirm' ? `<button class="ok" onclick="resolveApproval('${esc(p.id)}','approve_once')">Approve Once</button>` : ''}
+          ${p.reason !== 'tool_firewall_confirm' ? `<button class="ok" onclick="resolveApproval('${esc(p.id)}','approve_bump',5.0)">Bump +$5</button>` : ''}
+          ${p.reason !== 'tool_firewall_confirm' ? `<button class="primary" onclick="resolveApproval('${esc(p.id)}','run_cheap')">Run Cheap</button>` : ''}
+          ${p.reason !== 'tool_firewall_confirm' ? `<button class="primary" onclick="resolveApproval('${esc(p.id)}','run_local')">Run Local</button>` : ''}
+          <button class="danger" onclick="resolveApproval('${esc(p.id)}','deny')">Deny</button>
+        </div>
+      </div>`).join('');
+  } else {
+    appSec.classList.add('hidden');
+    appList.innerHTML = '';
+  }
+
+  const byModel = Object.entries(sp.by_model || {});
+  document.getElementById('tModels').innerHTML = byModel.length
+    ? byModel.map(([m, d]) => `<tr><td>${esc(m)}</td><td>${d.requests}</td><td>${d.input_tokens}/${d.output_tokens}</td><td>${fmtUsd(d.cost_usd)}</td></tr>`).join('')
+    : '<tr><td colspan="4" class="sub">No model spend recorded today</td></tr>';
+
+  const scopes = [
+    ...Object.entries(sp.by_client || {}).map(([k, v]) => ['client:' + k, v]),
+    ...Object.entries(sp.by_repo || {}).map(([k, v]) => ['repo:' + k, v])
+  ];
+  document.getElementById('tScopes').innerHTML = scopes.length
+    ? scopes.map(([k, d]) => `<tr><td>${esc(k)}</td><td>${d.requests}</td><td>${d.cached_tokens}</td><td>${fmtUsd(d.cost_usd)}</td></tr>`).join('')
+    : '<tr><td colspan="4" class="sub">No client/repo spend recorded</td></tr>';
+
+  const arms = Object.entries(s.saar_bandit || {});
+  document.getElementById('tBandit').innerHTML = arms.length
+    ? arms.map(([k, a]) => `<tr><td>${esc(k)}</td><td>${a.samples} (${a.successes} ok)</td><td>${Number(a.ewma_score).toFixed(3)}</td><td>${a.ewma_ttft_ms ? Math.round(a.ewma_ttft_ms) + 'ms' : '-'}</td></tr>`).join('')
+    : '<tr><td colspan="4" class="sub">No SAAR bandit samples yet</td></tr>';
+
+  const busRows = [
+    ...locks.map(l => `<tr><td>LOCK ${esc(l.resource)}</td><td>${esc(l.owner_agent_id)}</td><td>${esc(l.expires_at_utc)}</td></tr>`),
+    ...agents.map(a => `<tr><td>AGENT ${esc(a.agent_id)}</td><td>${esc(a.harness)}</td><td>${esc(a.workspace || '-')}</td></tr>`)
+  ];
+  document.getElementById('tBus').innerHTML = busRows.length
+    ? busRows.join('')
+    : '<tr><td colspan="3" class="sub">No active agents or workspace locks</td></tr>';
+
+  const audit = (s.recent_audit || []).slice().reverse();
+  document.getElementById('tAudit').innerHTML = audit.length
+    ? audit.map(e => `<tr>
+        <td>${esc((e.timestamp_utc || '').slice(11, 19))}</td>
+        <td>${esc(e.event_type)}</td>
+        <td>${esc(e.client_id)}</td>
+        <td>${esc(e.model)}</td>
+        <td><span class="pill ${e.outcome === 'allowed' || e.outcome === 'approved_once' ? 'ok' : (e.outcome === 'redacted' ? 'warn' : 'danger')}">${esc(e.outcome)}</span></td>
+        <td>${e.latency_ms != null ? e.latency_ms + 'ms' : '-'}</td>
+        <td>${fmtUsd(e.cost_usd)}</td>
+        <td class="mono-trunc" title="${esc(e.detail || '')}">${esc(e.detail || '')}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="8" class="sub">No audit events recorded yet</td></tr>';
+}
+
+async function refreshOnce() {
+  const res = await fetch('/api/v1/state');
+  if (res.status === 401) { showAuth(); return false; }
+  if (res.ok) { renderState(await res.json()); return true; }
+  return false;
+}
+
+function showAuth() {
+  document.getElementById('authBox').classList.remove('hidden');
+  document.getElementById('dashboard').classList.add('hidden');
+  document.getElementById('reloadBtn').classList.add('hidden');
+  document.getElementById('connPill').textContent = 'locked';
+  document.getElementById('connPill').className = 'pill warn';
+}
+
+async function startCockpit() {
+  document.getElementById('authBox').classList.add('hidden');
+  document.getElementById('dashboard').classList.remove('hidden');
+  document.getElementById('reloadBtn').classList.remove('hidden');
+  if (!(await refreshOnce())) return;
+  if (sse) sse.close();
+  sse = new EventSource('/api/v1/events');
+  sse.onopen = () => {
+    const p = document.getElementById('connPill');
+    p.textContent = 'live'; p.className = 'pill ok';
+  };
+  sse.addEventListener('snapshot', ev => {
+    try { renderState(JSON.parse(ev.data)); } catch (_) {}
+  });
+  sse.onerror = () => {
+    const p = document.getElementById('connPill');
+    p.textContent = 'reconnecting...'; p.className = 'pill warn';
+  };
+}
+
+(async function boot() {
+  if (window.location.hash && window.location.hash.startsWith('#token=')) {
+    const tok = decodeURIComponent(window.location.hash.slice(7));
+    history.replaceState(null, '', '/ui');
+    if (tok && await exchangeToken(tok)) {
+      await startCockpit();
+      return;
+    }
+  }
+  if (await refreshOnce()) {
+    await startCockpit();
+  } else {
+    showAuth();
+  }
+})();
+</script>
+</body>
+</html>

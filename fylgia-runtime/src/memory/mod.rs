@@ -354,14 +354,46 @@ impl Bm25Index {
             }
         }
 
+        // Hybrid retrieval: blend Okapi BM25 lexical scores with pure-Rust character-trigram
+        // fuzzy matching (catching typos, camelCase/snake_case splits, and partial symbols)
+        // plus a mild recency decay boost so fresher identical lessons rank ahead of stale ones.
+        let query_trigrams = char_trigrams(query);
+        let now_ms = Utc::now().timestamp_millis();
+
+        if !query_trigrams.is_empty() {
+            for (doc_id, record) in records {
+                if let Some(expected_scope) = scope_filter {
+                    if &record.scope != expected_scope {
+                        continue;
+                    }
+                }
+                let doc_text = if record.tags.is_empty() {
+                    record.content.clone()
+                } else {
+                    format!("{} {}", record.content, record.tags.join(" "))
+                };
+                let sim = trigram_overlap_score(&query_trigrams, &doc_text);
+                if sim >= 0.18 {
+                    let entry = candidate_scores.entry(doc_id.as_str()).or_insert(0.0);
+                    *entry += sim * 0.45;
+                }
+            }
+        }
+
         let mut results: Vec<MemorySearchResult> = candidate_scores
             .into_iter()
             .filter(|(_, score)| *score > 0.0)
             .filter_map(|(id, score)| {
-                records
-                    .get(id)
-                    .cloned()
-                    .map(|record| MemorySearchResult { record, score })
+                records.get(id).cloned().map(|record| {
+                    let age_days = ((now_ms.saturating_sub(record.updated_at.timestamp_millis()))
+                        .max(0) as f64)
+                        / 86_400_000.0;
+                    let recency_boost = 1.0 + 0.04 * (-age_days / 30.0).exp();
+                    MemorySearchResult {
+                        record,
+                        score: score * recency_boost,
+                    }
+                })
             })
             .collect();
 
@@ -378,6 +410,47 @@ impl Bm25Index {
     fn term_count(&self) -> usize {
         self.postings.len()
     }
+}
+
+/// Build lowercase character trigrams for pure-Rust fuzzy/hybrid search.
+fn char_trigrams(text: &str) -> HashSet<String> {
+    let chars: Vec<char> = text
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let mut out = HashSet::new();
+    if chars.len() < 3 {
+        return out;
+    }
+    for win in chars.windows(3) {
+        if win.iter().all(|c| c.is_whitespace()) {
+            continue;
+        }
+        out.insert(win.iter().collect());
+    }
+    out
+}
+
+/// Asymmetric containment + Dice overlap of query trigrams against document text.
+fn trigram_overlap_score(query_trigrams: &HashSet<String>, doc_text: &str) -> f64 {
+    if query_trigrams.is_empty() {
+        return 0.0;
+    }
+    let doc_trigrams = char_trigrams(doc_text);
+    if doc_trigrams.is_empty() {
+        return 0.0;
+    }
+    let hits = query_trigrams
+        .iter()
+        .filter(|t| doc_trigrams.contains(*t))
+        .count();
+    if hits == 0 {
+        return 0.0;
+    }
+    let containment = hits as f64 / query_trigrams.len() as f64;
+    let dice = (2.0 * hits as f64) / (query_trigrams.len() + doc_trigrams.len()) as f64;
+    0.7 * containment + 0.3 * dice
 }
 
 /// Tokenize text into lowercase alphanumeric terms.
@@ -2067,6 +2140,44 @@ mod tests {
         let all_b = handle_b.list(None, 50).await;
         assert_eq!(all_a.len(), 11, "zero entries lost on handle A");
         assert_eq!(all_b.len(), 11, "zero entries lost on handle B");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sprint2_hybrid_trigram_fuzzy_recall() {
+        let dir = std::env::temp_dir().join(format!("fylgia-s2-fuzzy-{}", Uuid::new_v4()));
+        let svc = MemoryService::open(dir.join("memory.jsonl")).await.unwrap();
+        svc.add(
+            "Always isolate untrusted code inside bubblewrap sandbox on Linux",
+            MemoryScope::Global,
+            vec!["sandbox".to_string()],
+            "test",
+        )
+        .await
+        .unwrap();
+        svc.add(
+            "SpendTracker enforces daily and monthly USD ceilings atomically",
+            MemoryScope::Project("fylgia".to_string()),
+            vec!["finops".to_string()],
+            "test",
+        )
+        .await
+        .unwrap();
+
+        // Typo query misses exact BM25 token but succeeds via hybrid trigram overlap
+        let typo_hits = svc.search("bubblwrap sandbx", None, 5).await;
+        assert!(
+            !typo_hits.is_empty() && typo_hits[0].record.content.contains("bubblewrap"),
+            "hybrid search must recover typo query, got: {typo_hits:?}"
+        );
+
+        // Partial identifier query recalls SpendTracker
+        let partial_hits = svc.search("SpendTrack", None, 5).await;
+        assert!(
+            !partial_hits.is_empty() && partial_hits[0].record.content.contains("SpendTracker"),
+            "hybrid search must recover partial symbol query, got: {partial_hits:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

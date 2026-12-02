@@ -1338,6 +1338,105 @@ async fn process_request_with_ownership(
             let locks = runtime.agent_bus.list_locks();
             IpcResponse::WorkspaceLocks { locks }
         }
+        IpcRequest::BlackboardSet {
+            key,
+            value,
+            author_agent_id,
+        } => match runtime
+            .agent_bus
+            .blackboard_set(key, value.clone(), author_agent_id)
+        {
+            Ok(entry) => IpcResponse::BlackboardEntry { entry: Some(entry) },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::BlackboardGet { key } => {
+            let entry = runtime.agent_bus.blackboard_get(key);
+            IpcResponse::BlackboardEntry { entry }
+        }
+        IpcRequest::BlackboardList { prefix } => {
+            let entries = runtime.agent_bus.blackboard_list(prefix.as_deref());
+            IpcResponse::BlackboardEntries { entries }
+        }
+        IpcRequest::BlackboardDelete { key } => match runtime.agent_bus.blackboard_delete(key) {
+            Ok(removed) => IpcResponse::BlackboardDeleted { removed },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::AcpDelegate { params } => {
+            let report = runtime.ai_router.spend_report();
+            let remaining = if report.hard_ceiling_daily_usd > 0.0 {
+                Some((report.hard_ceiling_daily_usd - report.spent_today_usd).max(0.0))
+            } else {
+                None
+            };
+            match runtime
+                .acp_router
+                .delegate_with_budget_check(params.clone(), remaining)
+            {
+                Ok(result) => IpcResponse::AcpDelegated { result },
+                Err(e) => IpcResponse::Error { message: e.message },
+            }
+        }
+        IpcRequest::AcpDelegations => {
+            let delegations = runtime.acp_router.list_delegations();
+            IpcResponse::AcpDelegations { delegations }
+        }
+        IpcRequest::MemoryCompact => match runtime.memory_service.compact().await {
+            Ok(_) => {
+                let stats = runtime.memory_service.stats().await;
+                IpcResponse::MemoryStats { stats }
+            }
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::BusCompact => match runtime.agent_bus.compact() {
+            Ok(entries) => IpcResponse::Ok {
+                message: format!("Compacted agent_bus.jsonl ({entries} live entries)"),
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::ReloadConfig { config_path } => {
+            let resolved = config_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    dirs::home_dir().and_then(|h| {
+                        let p = h.join(".config/fylgia/config.toml");
+                        if p.exists() {
+                            Some(p.to_string_lossy().to_string())
+                        } else {
+                            let leg = h.join(".config/mycel/config.toml");
+                            leg.exists().then(|| leg.to_string_lossy().to_string())
+                        }
+                    })
+                })
+                .unwrap_or_else(|| "/etc/fylgia/config.toml".to_string());
+            match crate::config::MycelConfig::load(&resolved, false) {
+                Ok(fresh) => {
+                    runtime.ai_router.reload_live_policy(&fresh);
+                    let mut ev = crate::audit::AuditEvent::new("policy_hot_reload", "allowed");
+                    ev.client_id = "ipc".to_string();
+                    ev.detail = Some(format!("reloaded {resolved}"));
+                    let _ = runtime.audit_logger.log_async(ev).await;
+                    IpcResponse::Ok {
+                        message: format!(
+                            "Hot-reloaded policy, DLP, ToolFirewall, and pricing from {resolved}"
+                        ),
+                    }
+                }
+                Err(e) => IpcResponse::Error {
+                    message: format!("Hot-reload failed (kept previous policy): {e}"),
+                },
+            }
+        }
         IpcRequest::Ping => IpcResponse::Pong,
     }
 }
@@ -1514,6 +1613,33 @@ pub enum IpcRequest {
     },
     /// List active advisory workspace locks
     WorkspaceLockList,
+    /// Write a DLP-redacted Blackboard key-value entry
+    BlackboardSet {
+        key: String,
+        value: serde_json::Value,
+        author_agent_id: String,
+    },
+    /// Fetch a Blackboard entry by key
+    BlackboardGet { key: String },
+    /// List Blackboard entries, optionally filtered by key prefix
+    BlackboardList { prefix: Option<String> },
+    /// Delete a Blackboard entry by key
+    BlackboardDelete { key: String },
+    /// Delegate a bounded subtask via ACP with SpendTracker budget check
+    AcpDelegate {
+        params: crate::agent_bus::acp::AcpDelegateParams,
+    },
+    /// List active/historical ACP delegations
+    AcpDelegations,
+    /// Compact memory.jsonl removing superseded/expired tombstones
+    MemoryCompact,
+    /// Compact agent_bus.jsonl to live state only
+    BusCompact,
+    /// Hot-reload live policy, DLP, ToolFirewall, and pricing overrides without dropping connections
+    ReloadConfig {
+        #[serde(default)]
+        config_path: Option<String>,
+    },
     /// Ping for health check (allowed without auth)
     Ping,
 }
@@ -1667,6 +1793,24 @@ pub enum IpcResponse {
     /// Active advisory workspace locks
     WorkspaceLocks {
         locks: Vec<crate::agent_bus::WorkspaceLock>,
+    },
+    /// Single Blackboard entry
+    BlackboardEntry {
+        entry: Option<crate::agent_bus::BlackboardEntry>,
+    },
+    /// List of Blackboard entries
+    BlackboardEntries {
+        entries: Vec<crate::agent_bus::BlackboardEntry>,
+    },
+    /// Blackboard delete result
+    BlackboardDeleted { removed: bool },
+    /// ACP delegation accepted
+    AcpDelegated {
+        result: crate::agent_bus::acp::AcpDelegateResult,
+    },
+    /// List of ACP delegation records
+    AcpDelegations {
+        delegations: Vec<crate::agent_bus::acp::AcpDelegationRecord>,
     },
     /// Error response
     Error { message: String },
@@ -2018,6 +2162,7 @@ mod tests {
             .unwrap()
             .with_dlp_config(config.effective_dlp_config())
             .with_audit_logger((*audit_logger).clone());
+        let acp_router = crate::agent_bus::acp::AcpRouter::new(agent_bus.clone());
         #[cfg(feature = "collective")]
         let collective_service = crate::collective::CollectiveService::new(&config, false)
             .await
@@ -2037,6 +2182,7 @@ mod tests {
             audit_logger,
             memory_service,
             agent_bus,
+            acp_router,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,

@@ -11,8 +11,9 @@ pub mod dlp;
 pub mod firewall;
 #[allow(unused_imports)]
 pub use bundle::{
-    apply_org_policy_floor, load_and_apply_org_policy, resolve_key_bytes, sign_bundle,
-    verify_bundle, ClampedField, OrgPolicyBundle, PolicyFloorReport, SignedPolicyBundle,
+    apply_org_policy_floor, generate_ed25519_keypair, load_and_apply_org_policy, resolve_key_bytes,
+    sign_bundle, sign_bundle_ed25519, to_hex as bundle_to_hex, verify_bundle, ClampedField,
+    OrgPolicyBundle, PolicyFloorReport, SignedPolicyBundle, ALG_ED25519, ALG_HMAC_SHA256,
 };
 #[allow(unused_imports)]
 pub use dlp::{
@@ -20,9 +21,9 @@ pub use dlp::{
 };
 #[allow(unused_imports)]
 pub use firewall::{
-    extract_response_tool_calls, ExtractedToolCall, SemanticLoopTracker, SemanticLoopTrip,
-    ToolFirewall, ToolFirewallAction, ToolFirewallConfig, ToolFirewallHit, ToolFirewallVerdict,
-    ToolRuleSeverity,
+    extract_response_tool_calls, tool_call_fingerprint, ExtractedToolCall, SemanticLoopTracker,
+    SemanticLoopTrip, ToolApprovalGrantStore, ToolFirewall, ToolFirewallAction, ToolFirewallConfig,
+    ToolFirewallHit, ToolFirewallVerdict, ToolRuleSeverity,
 };
 
 use std::collections::VecDeque;
@@ -307,17 +308,18 @@ impl ConfirmationStore {
     }
 }
 
-/// User decision on a pending spend approval prompt.
+/// User decision on a pending spend or tool-firewall approval prompt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SpendApprovalChoice {
     ApproveBump { usd: f64 },
+    ApproveOnce,
     RunCheap,
     RunLocal,
     Deny,
 }
 
-/// A pending spend approval awaiting user decision.
+/// A pending spend or tool-firewall approval awaiting user decision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PendingSpendApproval {
     pub id: String,
@@ -327,6 +329,15 @@ pub struct PendingSpendApproval {
     pub requested_tier: String,
     pub choices: Vec<String>,
     pub created_at_utc: String,
+    /// Optional SHA-256 fingerprint of a tool-firewall call awaiting `approve_once`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_fingerprint: Option<String>,
+    /// Optional tool name associated with a `tool_firewall_confirm` approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Optional redacted summary of the flagged tool call or spend reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +389,31 @@ impl SpendApprovalStore {
         requested_tier: &str,
         choices: Vec<String>,
     ) -> PendingSpendApproval {
+        self.insert_with_context(
+            scope,
+            reason,
+            estimated_usd,
+            requested_tier,
+            choices,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_with_context(
+        &self,
+        scope: &str,
+        reason: &str,
+        estimated_usd: f64,
+        requested_tier: &str,
+        choices: Vec<String>,
+        tool_fingerprint: Option<String>,
+        tool_name: Option<String>,
+        detail: Option<String>,
+    ) -> PendingSpendApproval {
         let mut inner = self.inner.lock().await;
         let now = Instant::now();
         inner
@@ -396,6 +432,9 @@ impl SpendApprovalStore {
             requested_tier: requested_tier.to_string(),
             choices,
             created_at_utc: chrono::Utc::now().to_rfc3339(),
+            tool_fingerprint,
+            tool_name,
+            detail,
         };
         inner.entries.push_back(SpendApprovalEntry {
             approval: approval.clone(),

@@ -170,11 +170,15 @@ pub struct AiRouter {
     local_gpu_queue: LocalGpuQueue,
     spend_tracker: SpendTracker,
     spend_approvals: crate::policy::SpendApprovalStore,
+    tool_approval_grants: crate::policy::ToolApprovalGrantStore,
     event_bus: Option<tokio::sync::broadcast::Sender<crate::events::SystemEvent>>,
     last_pacing: Arc<std::sync::Mutex<Option<spend::BudgetPacingState>>>,
     provider_registry: Arc<providers::ProviderRegistry>,
     active_cloud: Arc<RwLock<Option<(String, String)>>>,
     live_cloud_override: Arc<RwLock<LiveCloudOverride>>,
+    live_dlp_override: Arc<std::sync::RwLock<Option<crate::policy::dlp::DlpConfig>>>,
+    live_denied_models_override: Arc<std::sync::RwLock<Option<Vec<String>>>>,
+    live_tool_firewall: Arc<std::sync::RwLock<Arc<crate::policy::ToolFirewall>>>,
     saar_router: saar::SaarRouter,
     peer_lease_registry: Arc<
         std::sync::RwLock<
@@ -326,11 +330,20 @@ impl AiRouter {
             local_gpu_queue: LocalGpuQueue::new(config.router.local_max_concurrent),
             spend_tracker,
             spend_approvals: crate::policy::SpendApprovalStore::new(),
+            tool_approval_grants: crate::policy::ToolApprovalGrantStore::new(),
             event_bus: None,
             last_pacing: Arc::new(std::sync::Mutex::new(None)),
             provider_registry,
             active_cloud,
             live_cloud_override,
+            live_dlp_override: Arc::new(std::sync::RwLock::new(None)),
+            live_denied_models_override: Arc::new(std::sync::RwLock::new(None)),
+            live_tool_firewall: Arc::new(std::sync::RwLock::new(Arc::new(
+                crate::policy::ToolFirewall::new(
+                    config.proxy.tool_firewall.clone(),
+                    config.policy.denied_commands.clone(),
+                ),
+            ))),
             saar_router: saar::SaarRouter::load(Self::saar_bandit_path(config)),
             peer_lease_registry: Arc::new(std::sync::RwLock::new(None)),
             upstream_gateway,
@@ -423,11 +436,20 @@ impl AiRouter {
             local_gpu_queue: LocalGpuQueue::new(config.router.local_max_concurrent),
             spend_tracker,
             spend_approvals: crate::policy::SpendApprovalStore::new(),
+            tool_approval_grants: crate::policy::ToolApprovalGrantStore::new(),
             event_bus: None,
             last_pacing: Arc::new(std::sync::Mutex::new(None)),
             provider_registry,
             active_cloud,
             live_cloud_override,
+            live_dlp_override: Arc::new(std::sync::RwLock::new(None)),
+            live_denied_models_override: Arc::new(std::sync::RwLock::new(None)),
+            live_tool_firewall: Arc::new(std::sync::RwLock::new(Arc::new(
+                crate::policy::ToolFirewall::new(
+                    config.proxy.tool_firewall.clone(),
+                    config.policy.denied_commands.clone(),
+                ),
+            ))),
             saar_router: saar::SaarRouter::load(Self::saar_bandit_path(config)),
             peer_lease_registry: Arc::new(std::sync::RwLock::new(None)),
             upstream_gateway,
@@ -531,7 +553,18 @@ impl AiRouter {
         &self.spend_approvals
     }
 
-    /// Resolve a pending spend approval and apply any session bump grant.
+    /// Access the single-use `ToolFirewallAction::Confirm` approval grant store.
+    pub fn tool_approval_grants(&self) -> &crate::policy::ToolApprovalGrantStore {
+        &self.tool_approval_grants
+    }
+
+    /// Snapshot tracked SAAR bandit arms for observability / Cockpit API.
+    pub fn saar_bandit_snapshot(&self) -> std::collections::BTreeMap<String, saar::BanditArmStats> {
+        self.saar_router.bandit_snapshot()
+    }
+
+    /// Resolve a pending spend or tool-firewall approval and apply any bump, single-use
+    /// tool grant, or temporary tier override (`RunCheap` / `RunLocal`).
     pub async fn approve_spend(
         &self,
         id: &str,
@@ -544,12 +577,38 @@ impl AiRouter {
         crate::policy::ConfirmationLookupError,
     > {
         let (pending, applied) = self.spend_approvals.resolve(id, choice).await?;
-        if let crate::policy::SpendApprovalChoice::ApproveBump { usd } = applied {
-            self.spend_tracker.grant_bump(
-                &pending.scope,
-                usd,
-                std::time::Duration::from_secs(3600),
-            );
+        match &applied {
+            crate::policy::SpendApprovalChoice::ApproveBump { usd } => {
+                self.spend_tracker.grant_bump(
+                    &pending.scope,
+                    *usd,
+                    std::time::Duration::from_secs(3600),
+                );
+            }
+            crate::policy::SpendApprovalChoice::ApproveOnce => {
+                if let Some(ref fp) = pending.tool_fingerprint {
+                    self.tool_approval_grants.grant_once(
+                        &pending.scope,
+                        fp,
+                        std::time::Duration::from_secs(600),
+                    );
+                }
+            }
+            crate::policy::SpendApprovalChoice::RunCheap => {
+                self.spend_tracker.grant_tier_override(
+                    &pending.scope,
+                    spend::ModelTier::Cheap,
+                    std::time::Duration::from_secs(900),
+                );
+            }
+            crate::policy::SpendApprovalChoice::RunLocal => {
+                self.spend_tracker.grant_tier_override(
+                    &pending.scope,
+                    spend::ModelTier::Local,
+                    std::time::Duration::from_secs(900),
+                );
+            }
+            crate::policy::SpendApprovalChoice::Deny => {}
         }
         Ok((pending, applied))
     }
@@ -567,18 +626,50 @@ impl AiRouter {
         }
     }
 
+    /// Shared hot-reloadable `ToolFirewall` slot shared between `AiRouter` and `ProxyServer`.
+    pub fn live_tool_firewall_slot(
+        &self,
+    ) -> Arc<std::sync::RwLock<Arc<crate::policy::ToolFirewall>>> {
+        Arc::clone(&self.live_tool_firewall)
+    }
+
+    /// Atomically hot-reload live governance policy (ToolFirewall, DLP, denied_models,
+    /// `[pricing.models]`, and monthly/per-client spend ceilings) without dropping active connections.
+    pub fn reload_live_policy(&self, cfg: &MycelConfig) {
+        if let Ok(mut guard) = self.live_dlp_override.write() {
+            *guard = Some(cfg.effective_dlp_config());
+        }
+        if let Ok(mut guard) = self.live_denied_models_override.write() {
+            *guard = Some(cfg.policy.denied_models.clone());
+        }
+        if let Ok(mut guard) = self.live_tool_firewall.write() {
+            *guard = Arc::new(crate::policy::ToolFirewall::new(
+                cfg.proxy.tool_firewall.clone(),
+                cfg.policy.denied_commands.clone(),
+            ));
+        }
+        spend::set_pricing_overrides(&cfg.pricing);
+        Self::configure_spend_tracker(&self.spend_tracker, cfg);
+    }
+
     /// Returns `true` if `model` (either `provider/model` or bare `model`) is denied by
     /// `[policy] denied_models`.
     fn is_model_denied(&self, model: &str) -> bool {
         let trimmed = model.trim();
-        if trimmed.is_empty() || self.config.policy.denied_models.is_empty() {
+        let denied_list: Vec<String> = self
+            .live_denied_models_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.config.policy.denied_models.clone());
+        if trimmed.is_empty() || denied_list.is_empty() {
             return false;
         }
         let bare = trimmed
             .split_once('/')
             .map(|(_, rest)| rest.trim())
             .unwrap_or(trimmed);
-        self.config.policy.denied_models.iter().any(|denied| {
+        denied_list.iter().any(|denied| {
             let d = denied.trim();
             if d.is_empty() {
                 return false;
@@ -638,8 +729,13 @@ impl AiRouter {
         );
     }
 
-    /// Resolve the effective DLP policy configuration for this router.
+    /// Resolve the effective DLP policy configuration for this router (honoring live hot-reloads).
     pub fn effective_dlp_config(&self) -> crate::policy::dlp::DlpConfig {
+        if let Ok(guard) = self.live_dlp_override.read() {
+            if let Some(ref ov) = *guard {
+                return ov.clone();
+            }
+        }
         self.config.effective_dlp_config()
     }
 
@@ -2332,6 +2428,27 @@ Reply (1-2 sentences max):"#,
         let mut selected_tier = saar_decision.tier;
         let mut downshifted = saar_decision.downshifted;
         let mut locked_provider_model = saar_decision.pinned_provider_model.clone();
+
+        // Honor any active user-approved temporary tier override (`RunCheap` / `RunLocal`)
+        // when the request is not explicitly pinned to a specific model/tier.
+        if !has_explicit_pin {
+            if let Some(override_tier) = self.spend_tracker.active_tier_override(&req.client_name) {
+                match override_tier {
+                    ModelTier::Local if self.is_local_available() => {
+                        selected_tier = ModelTier::Local;
+                        downshifted = true;
+                        locked_provider_model = None;
+                    }
+                    ModelTier::Cheap if has_cloud => {
+                        selected_tier = ModelTier::Cheap;
+                        downshifted = true;
+                        locked_provider_model = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let saar_tags = SaarOutcomeTags {
             phase: saar_decision.phase.as_str(),
             continuity_lock: saar_decision.lock_reason.as_str(),
@@ -2533,14 +2650,16 @@ Reply (1-2 sentences max):"#,
                 max_comp,
                 &limits,
             ) {
-                Ok(res) => res,
+                Ok(res) => res.with_repo(req.repo.clone()),
                 Err(block) => {
                     return self
                         .handle_spend_block(&req.client_name, selected_tier, block, unattended)
                         .await;
                 }
             };
-            return self
+            let client_name_for_saar = req.client_name.clone();
+            let protocol_for_saar = req.protocol;
+            let outcome = self
                 .execute_upstream_gateway_proxy_request(
                     gw,
                     req,
@@ -2552,8 +2671,20 @@ Reply (1-2 sentences max):"#,
                     reservation,
                     &limits,
                     saar_tags,
+                    saar_decision.clone(),
                 )
                 .await;
+            self.record_saar_proxy_outcome(
+                &client_name_for_saar,
+                protocol_for_saar,
+                &saar_decision,
+                selected_tier,
+                "gateway",
+                &gw_model,
+                est_prompt as usize,
+                &outcome,
+            );
+            return outcome;
         }
 
         // 3b. Direct cloud providers: honor locked session provider/model when valid,
@@ -2627,7 +2758,7 @@ Reply (1-2 sentences max):"#,
                 max_comp,
                 &limits,
             ) {
-                Ok(res) => res,
+                Ok(res) => res.with_repo(req.repo.clone()),
                 Err(block) => {
                     if idx > 0 {
                         if let Some(prev) = last_failure {
@@ -3699,15 +3830,14 @@ Provide a concise final response based on these tool results."#,
         reservation: spend::SpendReservation,
         limits: &spend::SpendLimits,
         saar_tags: SaarOutcomeTags,
+        saar_decision: saar::SaarDecision,
     ) -> crate::proxy::ProxyExecutionOutcome {
-        let mut payload = req.raw_payload.clone();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "model".to_string(),
-                serde_json::Value::String(model.to_string()),
-            );
-        }
-        let body = match serde_json::to_vec(&payload) {
+        let body = match crate::proxy::protocol::prepare_passthrough_body(
+            req.protocol,
+            &req.raw_payload,
+            model,
+            req.stream,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 reservation.cancel();
@@ -3718,7 +3848,9 @@ Provide a concise final response based on these tool results."#,
             }
         };
 
-        let resp = match gw.forward_bytes(req.protocol, body, None).await {
+        let extra_headers =
+            (!req.passthrough_headers.is_empty()).then_some(&req.passthrough_headers);
+        let resp = match gw.forward_bytes(req.protocol, body, extra_headers).await {
             Ok(r) => r,
             Err(e) => {
                 reservation.cancel();
@@ -3746,6 +3878,62 @@ Provide a concise final response based on these tool results."#,
                     format!("Upstream gateway returned HTTP {status}")
                 } else {
                     err_body
+                },
+            };
+        }
+
+        if req.stream {
+            let gw_api = match req.protocol {
+                crate::proxy::ProxyProtocol::OpenAiChat => {
+                    providers::ProviderApi::OpenAiCompletions
+                }
+                crate::proxy::ProxyProtocol::OpenAiResponses => {
+                    providers::ProviderApi::OpenAiResponses
+                }
+                crate::proxy::ProxyProtocol::AnthropicMessages => {
+                    providers::ProviderApi::AnthropicMessages
+                }
+            };
+            let pacing = self.spend_tracker.pacing_state(limits);
+            let spend_today_usd = self.spend_tracker.report(limits).spent_today_usd;
+            let saar_recorder = SaarStreamRecorder::new(
+                self.saar_router.clone(),
+                req.client_name.clone(),
+                req.protocol,
+                saar_decision,
+                tier,
+                "gateway".to_string(),
+                model.to_string(),
+                est_prompt as usize,
+            );
+            let stream_ct = if content_type.to_ascii_lowercase().contains("event-stream") {
+                content_type
+            } else {
+                "text/event-stream; charset=utf-8".to_string()
+            };
+            let sse_stream = RawSseProxyStream::new(
+                resp.bytes_stream(),
+                ProxySseMode::Passthrough(gw_api),
+                reservation,
+                self.spend_tracker.clone(),
+                self.event_bus.clone(),
+                limits.clone(),
+                Arc::clone(&self.last_pacing),
+                saar_recorder,
+            );
+            return crate::proxy::ProxyExecutionOutcome::Stream {
+                content_type: stream_ct,
+                stream: Box::pin(sse_stream),
+                meta: crate::proxy::ProxyMetadata {
+                    tier: tier.as_str().to_string(),
+                    model: model.to_string(),
+                    budget_state: pacing.as_str().to_string(),
+                    spend_today_usd,
+                    downshifted,
+                    dlp_hits,
+                    phase: saar_tags.phase.to_string(),
+                    continuity_lock: saar_tags.continuity_lock.to_string(),
+                    escalated: saar_tags.escalated,
                 },
             };
         }
@@ -4079,6 +4267,8 @@ struct SaarStreamRecorder {
     provider: String,
     model: String,
     est_input_tokens: usize,
+    started_at: std::time::Instant,
+    first_chunk_at: Option<std::time::Instant>,
     captured_response_id: Option<String>,
     recorded: bool,
 }
@@ -4104,12 +4294,17 @@ impl SaarStreamRecorder {
             provider,
             model,
             est_input_tokens,
+            started_at: std::time::Instant::now(),
+            first_chunk_at: None,
             captured_response_id: None,
             recorded: false,
         }
     }
 
     fn observe_emitted_chunk(&mut self, chunk: &[u8]) {
+        if self.first_chunk_at.is_none() && !chunk.is_empty() {
+            self.first_chunk_at = Some(std::time::Instant::now());
+        }
         if self.protocol != crate::proxy::ProxyProtocol::OpenAiResponses
             || self.captured_response_id.is_some()
         {
@@ -4142,7 +4337,12 @@ impl SaarStreamRecorder {
             return;
         }
         self.recorded = true;
-        self.saar_router.record_outcome(
+        let latency_ms = self.started_at.elapsed().as_millis() as u64;
+        let ttft_ms = self
+            .first_chunk_at
+            .map(|t| t.saturating_duration_since(self.started_at).as_millis() as u64)
+            .unwrap_or(latency_ms);
+        self.saar_router.record_outcome_with_telemetry(
             &self.client_name,
             &self.decision,
             self.tier,
@@ -4152,6 +4352,11 @@ impl SaarStreamRecorder {
             self.captured_response_id.as_deref(),
             false,
             cost_usd,
+            Some(saar::BanditTelemetry {
+                ttft_ms: Some(ttft_ms),
+                latency_ms: Some(latency_ms),
+                tokens_per_sec: None,
+            }),
         );
     }
 
@@ -4160,7 +4365,8 @@ impl SaarStreamRecorder {
             return;
         }
         self.recorded = true;
-        self.saar_router.record_outcome(
+        let latency_ms = self.started_at.elapsed().as_millis() as u64;
+        self.saar_router.record_outcome_with_telemetry(
             &self.client_name,
             &self.decision,
             self.tier,
@@ -4170,6 +4376,11 @@ impl SaarStreamRecorder {
             None,
             true,
             0.0,
+            Some(saar::BanditTelemetry {
+                ttft_ms: None,
+                latency_ms: Some(latency_ms),
+                tokens_per_sec: None,
+            }),
         );
     }
 }

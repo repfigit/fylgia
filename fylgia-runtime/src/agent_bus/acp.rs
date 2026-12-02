@@ -491,6 +491,26 @@ impl AcpRouter {
             .cloned()
     }
 
+    /// Delegate a subtask while enforcing an optional remaining spend budget ceiling.
+    pub fn delegate_with_budget_check(
+        &self,
+        params: AcpDelegateParams,
+        remaining_budget_usd: Option<f64>,
+    ) -> Result<AcpDelegateResult, AcpError> {
+        if let (Some(req_budget), Some(rem)) = (params.max_cost_usd, remaining_budget_usd) {
+            if req_budget.is_finite() && rem.is_finite() && req_budget > rem.max(0.0) {
+                return Err(AcpError::new(
+                    INVALID_PARAMS,
+                    format!(
+                        "requested delegation budget ${req_budget:.4} exceeds remaining daily spend headroom ${:.4}",
+                        rem.max(0.0)
+                    ),
+                ));
+            }
+        }
+        self.delegate(params)
+    }
+
     pub fn list_delegations(&self) -> Vec<AcpDelegationRecord> {
         let mut records: Vec<AcpDelegationRecord> = self
             .delegations
