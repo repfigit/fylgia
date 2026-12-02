@@ -1,6 +1,6 @@
 [package]
 name = "fylgia-runtime"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 default-run = "fylgia"
 description = "Fylgia — AI agent governance, memory, and cost-routing sidecar"
