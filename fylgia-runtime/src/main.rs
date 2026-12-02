@@ -241,6 +241,27 @@ async fn main() -> Result<()> {
         std::path::PathBuf::from(&config.context_path).join("audit.jsonl"),
     )?);
 
+    // Canonical local-first memory service (0600 JSONL + BM25 + flock) and Cross-Agent Bus.
+    let memory_path = std::env::var("FYLGIA_MEMORY_PATH")
+        .ok()
+        .or_else(|| std::env::var("MYCEL_MEMORY_PATH").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(&config.context_path).join("memory.jsonl"));
+    let memory_service = memory::MemoryService::open_for_device(
+        memory_path,
+        policy::DlpScanner::new(config.effective_dlp_config()),
+        sync_service.device_id(),
+    )
+    .await?;
+
+    let agent_bus_path = std::path::PathBuf::from(&config.context_path).join("agent_bus.jsonl");
+    let agent_bus = agent_bus::AgentBus::with_persistence(&agent_bus_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open AgentBus persistence: {e}"))?
+        .with_dlp_config(config.effective_dlp_config())
+        .with_audit_logger((*audit_logger).clone());
+
     // Let the sync service apply DefineCommand events from the mesh into the
     // registry, so commands follow the user across their devices.
     sync_service
@@ -270,6 +291,8 @@ async fn main() -> Result<()> {
         selfdev,
         command_registry,
         audit_logger,
+        memory_service,
+        agent_bus,
         #[cfg(feature = "collective")]
         collective_service,
         event_bus,
@@ -400,6 +423,8 @@ pub struct MycelRuntime {
     pub selfdev: selfdev::SelfDevService,
     pub command_registry: commands::CommandRegistry,
     pub audit_logger: std::sync::Arc<audit::AuditLogger>,
+    pub memory_service: memory::MemoryService,
+    pub agent_bus: agent_bus::AgentBus,
     #[cfg(feature = "collective")]
     pub collective_service: collective::CollectiveService,
     pub event_bus: tokio::sync::broadcast::Sender<events::SystemEvent>,
@@ -1691,6 +1716,16 @@ mod tests {
         let command_registry = commands::CommandRegistry::load(dir.join("commands.json")).await;
         let audit_logger =
             std::sync::Arc::new(audit::AuditLogger::new(dir.join("audit.jsonl")).unwrap());
+        let memory_service = memory::MemoryService::open_with_scanner(
+            dir.join("memory.jsonl"),
+            policy::DlpScanner::new(config.effective_dlp_config()),
+        )
+        .await
+        .unwrap();
+        let agent_bus = agent_bus::AgentBus::with_persistence(dir.join("agent_bus.jsonl"))
+            .unwrap()
+            .with_dlp_config(config.effective_dlp_config())
+            .with_audit_logger((*audit_logger).clone());
         #[cfg(feature = "collective")]
         let collective_service = collective::CollectiveService::new(&config, false)
             .await
@@ -1709,6 +1744,8 @@ mod tests {
             selfdev,
             command_registry,
             audit_logger,
+            memory_service,
+            agent_bus,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,

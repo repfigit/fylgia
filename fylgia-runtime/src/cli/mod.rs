@@ -171,6 +171,8 @@ pub enum Command {
     Chat,
     /// Local memory store commands
     Memory(MemoryArgs),
+    /// Cross-harness Agent Bus & advisory workspace lock commands
+    Bus(BusArgs),
     /// Run the local MCP JSON-RPC 2.0 stdio gateway
     McpServer(McpServerArgs),
     /// Manage native OS service installation (systemd, runit, launchd, Windows)
@@ -427,6 +429,27 @@ pub enum MemoryCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Update an existing memory entry (re-running DLP redaction)
+    Update {
+        /// Memory UUID
+        id: String,
+        /// Updated content text
+        #[arg(long)]
+        content: Option<String>,
+        /// Updated scope ('global', 'workspace:<name>', 'project:<name>')
+        #[arg(long)]
+        scope: Option<String>,
+        /// Updated tags (comma-separated or repeated)
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+    },
+    /// Toggle a memory's sovereign sync policy ('device_local' or 'synced')
+    SyncPolicy {
+        /// Memory UUID
+        id: String,
+        /// Target policy ('local'/'device_local' or 'synced')
+        policy: String,
+    },
     /// Delete a memory entry by UUID
     Forget {
         /// Memory UUID
@@ -434,6 +457,80 @@ pub enum MemoryCommand {
     },
     /// Show memory store statistics
     Stats,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct BusArgs {
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub action: BusCommand,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BusCommand {
+    /// List active agents registered on the live Agent Bus
+    Agents,
+    /// Register an agent on the Agent Bus
+    Register {
+        /// Agent ID
+        agent_id: String,
+        /// Harness label (e.g. claude-code, codex, pi, cli)
+        #[arg(long, default_value = "cli")]
+        harness: String,
+        /// Optional workspace path
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Send a DLP-redacted direct or broadcast message
+    Send {
+        /// Sender agent ID
+        #[arg(long, default_value = "cli")]
+        from: String,
+        /// Optional target agent ID (omit to broadcast)
+        #[arg(long)]
+        to: Option<String>,
+        /// Optional topic
+        #[arg(long)]
+        topic: Option<String>,
+        /// Message body
+        #[arg(required = true, num_args = 1..)]
+        message: Vec<String>,
+    },
+    /// Read (or peek) an agent's inbox
+    Inbox {
+        /// Agent ID
+        agent_id: String,
+        /// Maximum messages to fetch
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Peek without draining inbox
+        #[arg(long)]
+        peek: bool,
+    },
+    /// Acquire or renew an advisory workspace lock
+    Lock {
+        /// Resource or file path
+        resource: String,
+        /// Owner agent ID
+        #[arg(long, default_value = "cli")]
+        owner: String,
+        /// TTL in seconds [default: 120]
+        #[arg(long, default_value_t = 120)]
+        ttl: u64,
+    },
+    /// Release an advisory workspace lock
+    Unlock {
+        /// Resource or file path
+        resource: String,
+        /// Owner agent ID
+        #[arg(long, default_value = "cli")]
+        owner: String,
+    },
+    /// List active advisory workspace locks
+    Locks,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -870,7 +967,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
             return Ok(());
         }
         Command::Memory(args) => return cmd_memory(args).await,
-        Command::McpServer(args) => return cmd_mcp_server(args).await,
+        Command::McpServer(args) => return cmd_mcp_server(args, cli_socket).await,
         Command::Service(args) => return cmd_service(args),
         Command::Policy(args) => return cmd_policy(args),
         Command::Audit(args) => return cmd_audit(args),
@@ -907,6 +1004,7 @@ pub async fn run_client(command: &Command, cli_socket: Option<&str>) -> Result<(
         Command::Collective { action } => cmd_collective(&socket_path, action).await,
         Command::Run { prompt } => cmd_run(&socket_path, prompt).await,
         Command::Chat => cmd_chat(&socket_path).await,
+        Command::Bus(args) => cmd_bus(&socket_path, args).await,
     }
 }
 
@@ -4093,14 +4191,222 @@ async fn cmd_chat(socket_path: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_mcp_server(args: &McpServerArgs) -> Result<()> {
+async fn cmd_mcp_server(args: &McpServerArgs, cli_socket: Option<&str>) -> Result<()> {
     let store_path = args
         .store
         .clone()
         .unwrap_or_else(MemoryService::default_store_path);
     let memory = MemoryService::open(store_path).await?;
-    let gateway = McpGateway::new(memory);
+    let mut gateway = McpGateway::new(memory).with_daemon_delegation(args.store.is_none());
+    if let Some(sock) = cli_socket {
+        gateway = gateway.with_socket_path(sock);
+    }
     gateway.run_stdio().await
+}
+
+async fn cmd_bus(socket_path: &str, args: &BusArgs) -> Result<()> {
+    match &args.action {
+        BusCommand::Agents => {
+            match send_request(socket_path, &IpcRequest::AgentList, None).await? {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::AgentList { agents } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&agents)?);
+                    } else if agents.is_empty() {
+                        println!("No agents registered on the live Agent Bus.");
+                    } else {
+                        for a in agents {
+                            println!(
+                                "- {} (harness={}, workspace={})",
+                                a.agent_id,
+                                a.harness,
+                                a.workspace.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        BusCommand::Register {
+            agent_id,
+            harness,
+            workspace,
+        } => {
+            let mut reg = crate::agent_bus::AgentRegistration::new(agent_id, harness);
+            reg.workspace = workspace.clone();
+            match send_request(
+                socket_path,
+                &IpcRequest::AgentRegister { registration: reg },
+                None,
+            )
+            .await?
+            {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::AgentRegistered { registration } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&registration)?);
+                    } else {
+                        println!(
+                            "Registered agent '{}' (harness={})",
+                            registration.agent_id, registration.harness
+                        );
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        BusCommand::Send {
+            from,
+            to,
+            topic,
+            message,
+        } => {
+            let msg = crate::agent_bus::AgentMessage {
+                message_id: String::new(),
+                from_agent_id: from.clone(),
+                to_agent_id: to.clone(),
+                topic: topic.clone(),
+                content: message.join(" "),
+                metadata: serde_json::Value::Null,
+                created_at_utc: String::new(),
+                dlp_redacted: false,
+            };
+            match send_request(socket_path, &IpcRequest::AgentSend { message: msg }, None).await? {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::AgentMessageSent { receipt } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&receipt)?);
+                    } else {
+                        println!(
+                            "Sent message {} to [{}] (dlp_hits={})",
+                            receipt.message_id,
+                            receipt.delivered_to.join(", "),
+                            receipt.dlp_hits.len()
+                        );
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+        BusCommand::Inbox {
+            agent_id,
+            limit,
+            peek,
+        } => match send_request(
+            socket_path,
+            &IpcRequest::AgentReadInbox {
+                agent_id: agent_id.clone(),
+                limit: *limit,
+                peek: *peek,
+            },
+            None,
+        )
+        .await?
+        {
+            IpcResponse::Error { message } => bail!("{message}"),
+            IpcResponse::AgentInbox { messages } => {
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&messages)?);
+                } else if messages.is_empty() {
+                    println!("Inbox for '{agent_id}' is empty.");
+                } else {
+                    for m in messages {
+                        println!(
+                            "[{}] from={} topic={}: {}",
+                            m.created_at_utc,
+                            m.from_agent_id,
+                            m.topic.as_deref().unwrap_or("-"),
+                            m.content
+                        );
+                    }
+                }
+                Ok(())
+            }
+            other => bail!("Unexpected response: {other:?}"),
+        },
+        BusCommand::Lock {
+            resource,
+            owner,
+            ttl,
+        } => match send_request(
+            socket_path,
+            &IpcRequest::WorkspaceLockAcquire {
+                resource: resource.clone(),
+                owner_agent_id: owner.clone(),
+                ttl_secs: *ttl,
+            },
+            None,
+        )
+        .await?
+        {
+            IpcResponse::Error { message } => bail!("{message}"),
+            IpcResponse::WorkspaceLock { lock } => {
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&lock)?);
+                } else {
+                    println!(
+                        "Locked '{}' for '{}' until {}",
+                        lock.resource, lock.owner_agent_id, lock.expires_at_utc
+                    );
+                }
+                Ok(())
+            }
+            other => bail!("Unexpected response: {other:?}"),
+        },
+        BusCommand::Unlock { resource, owner } => match send_request(
+            socket_path,
+            &IpcRequest::WorkspaceLockRelease {
+                resource: resource.clone(),
+                owner_agent_id: owner.clone(),
+            },
+            None,
+        )
+        .await?
+        {
+            IpcResponse::Error { message } => bail!("{message}"),
+            IpcResponse::WorkspaceLockReleased { released } => {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &serde_json::json!({ "released": released, "resource": resource })
+                        )?
+                    );
+                } else if released {
+                    println!("Released lock on '{resource}'");
+                } else {
+                    println!("No active lock on '{resource}'");
+                }
+                Ok(())
+            }
+            other => bail!("Unexpected response: {other:?}"),
+        },
+        BusCommand::Locks => {
+            match send_request(socket_path, &IpcRequest::WorkspaceLockList, None).await? {
+                IpcResponse::Error { message } => bail!("{message}"),
+                IpcResponse::WorkspaceLocks { locks } => {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&locks)?);
+                    } else if locks.is_empty() {
+                        println!("No active workspace locks.");
+                    } else {
+                        for l in locks {
+                            println!(
+                                "- {} owner={} expires={}",
+                                l.resource, l.owner_agent_id, l.expires_at_utc
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                other => bail!("Unexpected response: {other:?}"),
+            }
+        }
+    }
 }
 
 async fn cmd_memory(args: &MemoryArgs) -> Result<()> {
@@ -4260,6 +4566,53 @@ async fn execute_memory_command(args: &MemoryArgs) -> Result<String> {
                 );
             }
             Ok(out.trim_end().to_string())
+        }
+        MemoryCommand::Update {
+            id,
+            content,
+            scope,
+            tags,
+        } => {
+            let parsed_scope = scope.as_deref().map(MemoryScope::parse).transpose()?;
+            let updated = svc
+                .update(id, content.as_deref(), parsed_scope, tags.clone(), None)
+                .await?;
+            if args.json {
+                let payload = serde_json::json!({
+                    "updated": updated.is_some(),
+                    "memory": updated,
+                });
+                return Ok(serde_json::to_string_pretty(&payload)?);
+            }
+            match updated {
+                Some(rec) => Ok(format!(
+                    "Updated memory {} [{}]: {}",
+                    rec.id, rec.scope, rec.content
+                )),
+                None => Ok(format!("Memory not found: {id}")),
+            }
+        }
+        MemoryCommand::SyncPolicy { id, policy } => {
+            let sync_policy = match policy.trim().to_ascii_lowercase().as_str() {
+                "synced" | "sync" => crate::memory::SyncPolicy::Synced,
+                "local" | "device_local" | "device-local" => crate::memory::SyncPolicy::DeviceLocal,
+                other => bail!("Invalid sync policy '{other}': expected 'synced' or 'local'"),
+            };
+            let updated = svc.set_sync_policy(id, sync_policy).await?;
+            if args.json {
+                let payload = serde_json::json!({
+                    "updated": updated.is_some(),
+                    "memory": updated,
+                });
+                return Ok(serde_json::to_string_pretty(&payload)?);
+            }
+            match updated {
+                Some(rec) => Ok(format!(
+                    "Set memory {} sync_policy={:?}",
+                    rec.id, rec.sync_policy
+                )),
+                None => Ok(format!("Memory not found: {id}")),
+            }
         }
         MemoryCommand::Forget { id } => {
             let deleted = svc.forget(id).await?;
@@ -6733,5 +7086,149 @@ mod tests {
         assert!(!cfg_dir.join("proxy.token").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sprint3_memory_and_bus_cli_parsing() {
+        let mem_update = parse(&[
+            "fylgia",
+            "memory",
+            "update",
+            "rec-123",
+            "--content",
+            "updated note",
+            "--scope",
+            "project:fylgia",
+            "--tags",
+            "a,b",
+        ]);
+        assert_eq!(
+            mem_update.command,
+            Some(Command::Memory(MemoryArgs {
+                json: false,
+                store: None,
+                action: MemoryCommand::Update {
+                    id: "rec-123".to_string(),
+                    content: Some("updated note".to_string()),
+                    scope: Some("project:fylgia".to_string()),
+                    tags: Some(vec!["a".to_string(), "b".to_string()]),
+                },
+            }))
+        );
+
+        let mem_policy = parse(&["fylgia", "memory", "sync-policy", "rec-123", "synced"]);
+        assert_eq!(
+            mem_policy.command,
+            Some(Command::Memory(MemoryArgs {
+                json: false,
+                store: None,
+                action: MemoryCommand::SyncPolicy {
+                    id: "rec-123".to_string(),
+                    policy: "synced".to_string(),
+                },
+            }))
+        );
+
+        let bus_reg = parse(&[
+            "fylgia",
+            "bus",
+            "--json",
+            "register",
+            "agent-1",
+            "--harness",
+            "codex",
+            "--workspace",
+            "/tmp/repo",
+        ]);
+        assert_eq!(
+            bus_reg.command,
+            Some(Command::Bus(BusArgs {
+                json: true,
+                action: BusCommand::Register {
+                    agent_id: "agent-1".to_string(),
+                    harness: "codex".to_string(),
+                    workspace: Some("/tmp/repo".to_string()),
+                },
+            }))
+        );
+
+        let bus_send = parse(&[
+            "fylgia", "bus", "send", "--from", "a", "--to", "b", "--topic", "sync", "hello",
+            "world",
+        ]);
+        assert_eq!(
+            bus_send.command,
+            Some(Command::Bus(BusArgs {
+                json: false,
+                action: BusCommand::Send {
+                    from: "a".to_string(),
+                    to: Some("b".to_string()),
+                    topic: Some("sync".to_string()),
+                    message: vec!["hello".to_string(), "world".to_string()],
+                },
+            }))
+        );
+
+        let bus_inbox = parse(&["fylgia", "bus", "inbox", "b", "--peek", "--limit", "5"]);
+        assert_eq!(
+            bus_inbox.command,
+            Some(Command::Bus(BusArgs {
+                json: false,
+                action: BusCommand::Inbox {
+                    agent_id: "b".to_string(),
+                    limit: 5,
+                    peek: true,
+                },
+            }))
+        );
+
+        let bus_lock = parse(&[
+            "fylgia",
+            "bus",
+            "lock",
+            "src/lib.rs",
+            "--owner",
+            "a",
+            "--ttl",
+            "60",
+        ]);
+        assert_eq!(
+            bus_lock.command,
+            Some(Command::Bus(BusArgs {
+                json: false,
+                action: BusCommand::Lock {
+                    resource: "src/lib.rs".to_string(),
+                    owner: "a".to_string(),
+                    ttl: 60,
+                },
+            }))
+        );
+
+        let bus_unlock = parse(&["fylgia", "bus", "unlock", "src/lib.rs", "--owner", "a"]);
+        assert_eq!(
+            bus_unlock.command,
+            Some(Command::Bus(BusArgs {
+                json: false,
+                action: BusCommand::Unlock {
+                    resource: "src/lib.rs".to_string(),
+                    owner: "a".to_string(),
+                },
+            }))
+        );
+
+        assert_eq!(
+            parse(&["fylgia", "bus", "agents"]).command,
+            Some(Command::Bus(BusArgs {
+                json: false,
+                action: BusCommand::Agents,
+            }))
+        );
+        assert_eq!(
+            parse(&["fylgia", "bus", "locks"]).command,
+            Some(Command::Bus(BusArgs {
+                json: false,
+                action: BusCommand::Locks,
+            }))
+        );
     }
 }

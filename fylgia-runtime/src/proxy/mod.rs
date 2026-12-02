@@ -1912,6 +1912,23 @@ async fn handle_proxy_endpoint(
                                     vec!["approve_once".to_string(), "deny".to_string()],
                                 )
                                 .await;
+                            let notif = crate::agent_bus::herdr::HerdrApprovalNotification {
+                                approval_id: pending.id.clone(),
+                                title: "Fylgia tool-call firewall confirmation required"
+                                    .to_string(),
+                                summary: format!(
+                                    "Client '{}' triggered tool firewall: {}",
+                                    client.client_id,
+                                    verdict.summary()
+                                ),
+                                client_id: Some(client.client_id.clone()),
+                                estimated_cost_usd: None,
+                            };
+                            tokio::spawn(async move {
+                                let _ =
+                                    crate::agent_bus::herdr::notify_approval_if_available(&notif)
+                                        .await;
+                            });
                             Some(pending.id)
                         };
                         let mut ev = AuditEvent::new("tool_firewall_confirm", "blocked");

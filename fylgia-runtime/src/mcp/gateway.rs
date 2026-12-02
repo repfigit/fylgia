@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::agent_bus::{AgentBus, AgentMessage, AgentRegistration};
 use crate::ai::providers::ProviderRegistry;
 use crate::config::MycelConfig;
 use crate::executor::resolve_backend;
@@ -27,7 +28,7 @@ use crate::mcp::protocol::{
     JsonRpcResponse, ListToolsResult, McpTool, RequestId, ServerCapabilities, ServerInfo,
     ToolContent, ToolsCapability,
 };
-use crate::memory::{MemoryScope, MemoryService};
+use crate::memory::{MemoryScope, MemoryService, SyncPolicy};
 use crate::proxy::{discovery_path_for_socket, DiscoveryManifest};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -55,13 +56,16 @@ struct IncomingJsonRpc {
     params: Option<Value>,
 }
 
-/// Local MCP JSON-RPC 2.0 gateway exposing explicit `MemoryService` and
+/// Local MCP JSON-RPC 2.0 gateway exposing explicit `MemoryService`, live
+/// Cross-Harness `AgentBus` + advisory `WorkspaceLock` coordination, and
 /// read-only Fylgia introspection tools.
 #[derive(Clone)]
 pub struct McpGateway {
     memory: MemoryService,
+    agent_bus: AgentBus,
     initialized: Arc<AtomicBool>,
     introspection: McpIntrospectionConfig,
+    delegate_to_daemon: bool,
 }
 
 impl McpGateway {
@@ -69,8 +73,10 @@ impl McpGateway {
     pub fn new(memory: MemoryService) -> Self {
         Self {
             memory,
+            agent_bus: AgentBus::new(),
             initialized: Arc::new(AtomicBool::new(false)),
             introspection: McpIntrospectionConfig::default(),
+            delegate_to_daemon: false,
         }
     }
 
@@ -80,17 +86,27 @@ impl McpGateway {
         memory: MemoryService,
         introspection: McpIntrospectionConfig,
     ) -> Self {
+        let delegate = introspection.socket_path.is_some();
         Self {
             memory,
+            agent_bus: AgentBus::new(),
             initialized: Arc::new(AtomicBool::new(false)),
             introspection,
+            delegate_to_daemon: delegate,
         }
     }
 
-    /// Override the IPC socket path used by `mycel_*` introspection tools.
-    #[allow(dead_code)]
+    /// Enable delegating memory & AgentBus calls to the running `fylgia serve` daemon
+    /// over Unix IPC (with automatic local fallback when the daemon is stopped).
+    pub fn with_daemon_delegation(mut self, enabled: bool) -> Self {
+        self.delegate_to_daemon = enabled;
+        self
+    }
+
+    /// Override the IPC socket path used by introspection, memory, and AgentBus tools.
     pub fn with_socket_path(mut self, socket_path: impl Into<String>) -> Self {
         self.introspection.socket_path = Some(socket_path.into());
+        self.delegate_to_daemon = true;
         self
     }
 
@@ -287,8 +303,17 @@ impl McpGateway {
             "memory_add" => self.tool_memory_add(&call.arguments).await,
             "memory_get" => self.tool_memory_get(&call.arguments).await,
             "memory_list" => self.tool_memory_list(&call.arguments).await,
+            "memory_update" => self.tool_memory_update(&call.arguments).await,
+            "memory_set_sync_policy" => self.tool_memory_set_sync_policy(&call.arguments).await,
             "memory_forget" => self.tool_memory_forget(&call.arguments).await,
             "memory_stats" => self.tool_memory_stats().await,
+            "agent_register" => self.tool_agent_register(&call.arguments).await,
+            "agent_list" => self.tool_agent_list().await,
+            "agent_send" => self.tool_agent_send(&call.arguments).await,
+            "agent_read" => self.tool_agent_read(&call.arguments).await,
+            "workspace_lock" => self.tool_workspace_lock(&call.arguments).await,
+            "workspace_unlock" => self.tool_workspace_unlock(&call.arguments).await,
+            "workspace_locks" => self.tool_workspace_locks().await,
             "fylgia_status" | "mycel_status" => self.tool_fylgia_status().await,
             "fylgia_spend_report" | "mycel_spend_report" => self.tool_fylgia_spend_report().await,
             "fylgia_list_models" | "mycel_list_models" => self.tool_fylgia_list_models().await,
@@ -323,6 +348,29 @@ impl McpGateway {
         }
     }
 
+    async fn try_daemon_ipc(
+        &self,
+        req: &IpcRequest,
+    ) -> Option<std::result::Result<IpcResponse, String>> {
+        if !self.delegate_to_daemon {
+            return None;
+        }
+        let socket_path = self.resolve_socket_path();
+        if !std::path::Path::new(&socket_path).exists() {
+            return None;
+        }
+        match tokio::time::timeout(
+            IPC_PROBE_TIMEOUT,
+            crate::cli::send_request(&socket_path, req, None),
+        )
+        .await
+        {
+            Ok(Ok(IpcResponse::Error { message })) => Some(Err(message)),
+            Ok(Ok(resp)) => Some(Ok(resp)),
+            Ok(Err(_)) | Err(_) => None, // Daemon unreachable -> fall back to local flock store
+        }
+    }
+
     async fn tool_memory_search(
         &self,
         args: &HashMap<String, Value>,
@@ -331,7 +379,21 @@ impl McpGateway {
         let scope = optional_scope(args, "scope")?;
         let limit = optional_limit(args, "limit", DEFAULT_SEARCH_LIMIT)?;
 
-        let hits = self.memory.search(&query, scope.as_ref(), limit).await;
+        let hits = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::MemorySearch {
+                query: query.clone(),
+                scope: scope.clone(),
+                limit,
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemorySearchResults { results } => results,
+                _ => self.memory.search(&query, scope.as_ref(), limit).await,
+            }
+        } else {
+            self.memory.search(&query, scope.as_ref(), limit).await
+        };
         let payload = json!({
             "query": query,
             "scope": scope.as_ref().map(MemoryScope::as_label),
@@ -350,12 +412,33 @@ impl McpGateway {
         let tags = optional_string_vec(args, "tags")?;
         let source_client =
             optional_str(args, "source_client")?.unwrap_or_else(|| "mcp".to_string());
+        let sync_policy =
+            optional_sync_policy(args, "sync_policy")?.unwrap_or(SyncPolicy::DeviceLocal);
 
-        let record = self
-            .memory
-            .add(&content, scope, tags, &source_client)
+        let record = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::MemoryAdd {
+                content: content.clone(),
+                scope: scope.clone(),
+                tags: tags.clone(),
+                source_client: source_client.clone(),
+                sync_policy,
+            })
             .await
-            .map_err(|e| ToolArgError::Execution(e.to_string()))?;
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemoryRecord { record: Some(rec) } => rec,
+                _ => self
+                    .memory
+                    .add_with_policy(&content, scope, tags, &source_client, sync_policy)
+                    .await
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.memory
+                .add_with_policy(&content, scope, tags, &source_client, sync_policy)
+                .await
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
 
         json_text_result(&record)
     }
@@ -365,7 +448,18 @@ impl McpGateway {
         args: &HashMap<String, Value>,
     ) -> std::result::Result<CallToolResult, ToolArgError> {
         let id = required_non_empty_str(args, "id")?;
-        match self.memory.get(&id).await {
+        let found = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::MemoryGet { id: id.clone() })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemoryRecord { record } => record,
+                _ => self.memory.get(&id).await,
+            }
+        } else {
+            self.memory.get(&id).await
+        };
+        match found {
             Some(record) => json_text_result(&json!({ "found": true, "memory": record })),
             None => json_text_result(&json!({ "found": false, "id": id })),
         }
@@ -378,7 +472,20 @@ impl McpGateway {
         let scope = optional_scope(args, "scope")?;
         let limit = optional_limit(args, "limit", DEFAULT_LIST_LIMIT)?;
 
-        let memories = self.memory.list(scope.as_ref(), limit).await;
+        let memories = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::MemoryList {
+                scope: scope.clone(),
+                limit,
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemoryRecords { records } => records,
+                _ => self.memory.list(scope.as_ref(), limit).await,
+            }
+        } else {
+            self.memory.list(scope.as_ref(), limit).await
+        };
         let payload = json!({
             "scope": scope.as_ref().map(MemoryScope::as_label),
             "count": memories.len(),
@@ -387,22 +494,337 @@ impl McpGateway {
         json_text_result(&payload)
     }
 
+    async fn tool_memory_update(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let id = required_non_empty_str(args, "id")?;
+        let content = optional_str(args, "content")?;
+        let scope = optional_scope(args, "scope")?;
+        let tags = if args.contains_key("tags") {
+            Some(optional_string_vec(args, "tags")?)
+        } else {
+            None
+        };
+        let source_client = optional_str(args, "source_client")?;
+
+        let updated = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::MemoryUpdate {
+                id: id.clone(),
+                content: content.clone(),
+                scope: scope.clone(),
+                tags: tags.clone(),
+                source_client: source_client.clone(),
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemoryRecord { record } => record,
+                _ => self
+                    .memory
+                    .update(
+                        &id,
+                        content.as_deref(),
+                        scope,
+                        tags,
+                        source_client.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.memory
+                .update(
+                    &id,
+                    content.as_deref(),
+                    scope,
+                    tags,
+                    source_client.as_deref(),
+                )
+                .await
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+
+        match updated {
+            Some(record) => json_text_result(&json!({ "updated": true, "memory": record })),
+            None => json_text_result(&json!({ "updated": false, "id": id })),
+        }
+    }
+
+    async fn tool_memory_set_sync_policy(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let id = required_non_empty_str(args, "id")?;
+        let sync_policy = optional_sync_policy(args, "sync_policy")?
+            .ok_or_else(|| ToolArgError::InvalidParams("Missing required 'sync_policy'".into()))?;
+
+        let updated = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::MemorySetSyncPolicy {
+                id: id.clone(),
+                sync_policy,
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemoryRecord { record } => record,
+                _ => self
+                    .memory
+                    .set_sync_policy(&id, sync_policy)
+                    .await
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.memory
+                .set_sync_policy(&id, sync_policy)
+                .await
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+
+        match updated {
+            Some(record) => json_text_result(&json!({ "updated": true, "memory": record })),
+            None => json_text_result(&json!({ "updated": false, "id": id })),
+        }
+    }
+
     async fn tool_memory_forget(
         &self,
         args: &HashMap<String, Value>,
     ) -> std::result::Result<CallToolResult, ToolArgError> {
         let id = required_non_empty_str(args, "id")?;
-        let deleted = self
-            .memory
-            .forget(&id)
+        let deleted = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::MemoryForget { id: id.clone() })
             .await
-            .map_err(|e| ToolArgError::Execution(e.to_string()))?;
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemoryForgotten { removed } => removed,
+                _ => self
+                    .memory
+                    .forget(&id)
+                    .await
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.memory
+                .forget(&id)
+                .await
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
         json_text_result(&json!({ "deleted": deleted, "id": id }))
     }
 
     async fn tool_memory_stats(&self) -> std::result::Result<CallToolResult, ToolArgError> {
-        let stats = self.memory.stats().await;
+        let stats = if let Some(res) = self.try_daemon_ipc(&IpcRequest::MemoryStats).await {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::MemoryStats { stats } => stats,
+                _ => self.memory.stats().await,
+            }
+        } else {
+            self.memory.stats().await
+        };
         json_text_result(&stats)
+    }
+
+    async fn tool_agent_register(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let agent_id = required_non_empty_str(args, "agent_id")?;
+        let harness = optional_str(args, "harness")?.unwrap_or_else(|| "mcp".to_string());
+        let mut reg = AgentRegistration::new(agent_id, harness);
+        if let Some(name) = optional_str(args, "name")? {
+            reg.name = name;
+        }
+        reg.workspace = optional_str(args, "workspace")?;
+        reg.capabilities = optional_string_vec(args, "capabilities")?;
+
+        let saved = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::AgentRegister {
+                registration: reg.clone(),
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::AgentRegistered { registration } => registration,
+                _ => self
+                    .agent_bus
+                    .register(reg)
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.agent_bus
+                .register(reg)
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+        json_text_result(&saved)
+    }
+
+    async fn tool_agent_list(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+        let agents = if let Some(res) = self.try_daemon_ipc(&IpcRequest::AgentList).await {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::AgentList { agents } => agents,
+                _ => self.agent_bus.list_agents(),
+            }
+        } else {
+            self.agent_bus.list_agents()
+        };
+        json_text_result(&json!({ "count": agents.len(), "agents": agents }))
+    }
+
+    async fn tool_agent_send(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let from_agent_id = required_non_empty_str(args, "from_agent_id")?;
+        let content = required_non_empty_str(args, "content")?;
+        let to_agent_id = optional_str(args, "to_agent_id")?;
+        let topic = optional_str(args, "topic")?;
+        let metadata = args.get("metadata").cloned().unwrap_or(Value::Null);
+
+        let message = AgentMessage {
+            message_id: String::new(),
+            from_agent_id,
+            to_agent_id,
+            topic,
+            content,
+            metadata,
+            created_at_utc: String::new(),
+            dlp_redacted: false,
+        };
+
+        let receipt = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::AgentSend {
+                message: message.clone(),
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::AgentMessageSent { receipt } => receipt,
+                _ => self
+                    .agent_bus
+                    .send(message)
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.agent_bus
+                .send(message)
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+        json_text_result(&receipt)
+    }
+
+    async fn tool_agent_read(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let agent_id = required_non_empty_str(args, "agent_id")?;
+        let limit = optional_limit(args, "limit", 20)?;
+        let peek = args.get("peek").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        let messages = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::AgentReadInbox {
+                agent_id: agent_id.clone(),
+                limit,
+                peek,
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::AgentInbox { messages } => messages,
+                _ => {
+                    if peek {
+                        self.agent_bus.peek_inbox(&agent_id, limit)
+                    } else {
+                        self.agent_bus
+                            .read_inbox(&agent_id, limit)
+                            .map_err(|e| ToolArgError::Execution(e.to_string()))?
+                    }
+                }
+            }
+        } else if peek {
+            self.agent_bus.peek_inbox(&agent_id, limit)
+        } else {
+            self.agent_bus
+                .read_inbox(&agent_id, limit)
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+        json_text_result(&json!({ "count": messages.len(), "messages": messages }))
+    }
+
+    async fn tool_workspace_lock(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let resource = required_non_empty_str(args, "resource")?;
+        let owner_agent_id = required_non_empty_str(args, "owner_agent_id")?;
+        let ttl_secs = args
+            .get("ttl_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120)
+            .clamp(5, 3600);
+
+        let lock = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::WorkspaceLockAcquire {
+                resource: resource.clone(),
+                owner_agent_id: owner_agent_id.clone(),
+                ttl_secs,
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::WorkspaceLock { lock } => lock,
+                _ => self
+                    .agent_bus
+                    .acquire_lock(&resource, &owner_agent_id, ttl_secs)
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.agent_bus
+                .acquire_lock(&resource, &owner_agent_id, ttl_secs)
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+        json_text_result(&lock)
+    }
+
+    async fn tool_workspace_unlock(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> std::result::Result<CallToolResult, ToolArgError> {
+        let resource = required_non_empty_str(args, "resource")?;
+        let owner_agent_id = required_non_empty_str(args, "owner_agent_id")?;
+
+        let released = if let Some(res) = self
+            .try_daemon_ipc(&IpcRequest::WorkspaceLockRelease {
+                resource: resource.clone(),
+                owner_agent_id: owner_agent_id.clone(),
+            })
+            .await
+        {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::WorkspaceLockReleased { released } => released,
+                _ => self
+                    .agent_bus
+                    .release_lock(&resource, &owner_agent_id)
+                    .map_err(|e| ToolArgError::Execution(e.to_string()))?,
+            }
+        } else {
+            self.agent_bus
+                .release_lock(&resource, &owner_agent_id)
+                .map_err(|e| ToolArgError::Execution(e.to_string()))?
+        };
+        json_text_result(&json!({ "released": released, "resource": resource }))
+    }
+
+    async fn tool_workspace_locks(&self) -> std::result::Result<CallToolResult, ToolArgError> {
+        let locks = if let Some(res) = self.try_daemon_ipc(&IpcRequest::WorkspaceLockList).await {
+            match res.map_err(ToolArgError::Execution)? {
+                IpcResponse::WorkspaceLocks { locks } => locks,
+                _ => self.agent_bus.list_locks(),
+            }
+        } else {
+            self.agent_bus.list_locks()
+        };
+        json_text_result(&json!({ "count": locks.len(), "locks": locks }))
     }
 
     fn resolve_socket_path(&self) -> String {
@@ -1092,6 +1514,37 @@ pub fn memory_tool_definitions() -> Vec<McpTool> {
             }),
         },
         McpTool {
+            name: "memory_update".to_string(),
+            description: "Update an existing memory record's content, scope, or tags (re-running DLP redaction).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Memory UUID to update" },
+                    "content": { "type": "string", "description": "Updated memory text" },
+                    "scope": { "type": "string", "description": "Updated scope: 'global', 'workspace:<name>', or 'project:<name>'" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "source_client": { "type": "string" }
+                },
+                "required": ["id"]
+            }),
+        },
+        McpTool {
+            name: "memory_set_sync_policy".to_string(),
+            description: "Toggle a memory record's sovereign sync policy between 'device_local' (default, never synced) and 'synced' (replicated across trusted personal devices).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Memory UUID" },
+                    "sync_policy": {
+                        "type": "string",
+                        "enum": ["device_local", "synced"],
+                        "description": "Target sync policy"
+                    }
+                },
+                "required": ["id", "sync_policy"]
+            }),
+        },
+        McpTool {
             name: "memory_forget".to_string(),
             description: "Delete a memory record by its UUID.".to_string(),
             input_schema: json!({
@@ -1107,13 +1560,113 @@ pub fn memory_tool_definitions() -> Vec<McpTool> {
         },
         McpTool {
             name: "memory_stats".to_string(),
-            description: "Return aggregate statistics for the local Mycel memory store.".to_string(),
+            description: "Return aggregate statistics for the local Fylgia memory store.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {}
             }),
         },
     ]
+}
+
+/// Return the Cross-Harness Agent Bus and Advisory Workspace Lock tool schemas.
+pub fn agent_bus_tool_definitions() -> Vec<McpTool> {
+    vec![
+        McpTool {
+            name: "agent_register".to_string(),
+            description: "Register this coding harness/agent on the live Fylgia Agent Bus for cross-agent coordination.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Unique agent identifier" },
+                    "harness": { "type": "string", "description": "Harness name (e.g. claude-code, codex, pi)" },
+                    "name": { "type": "string", "description": "Human-readable display name" },
+                    "workspace": { "type": "string", "description": "Active workspace path" },
+                    "capabilities": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["agent_id"]
+            }),
+        },
+        McpTool {
+            name: "agent_list".to_string(),
+            description: "List all active coding agents registered on the Fylgia Agent Bus.".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        McpTool {
+            name: "agent_send".to_string(),
+            description: "Send a DLP-redacted direct or broadcast message to sibling agents on the Fylgia Agent Bus.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "from_agent_id": { "type": "string", "description": "Sender agent ID" },
+                    "to_agent_id": { "type": "string", "description": "Optional recipient agent ID (omit to broadcast)" },
+                    "topic": { "type": "string", "description": "Optional topic label" },
+                    "content": { "type": "string", "description": "Message text (automatically DLP-scrubbed)" },
+                    "metadata": { "type": "object", "description": "Optional JSON metadata" }
+                },
+                "required": ["from_agent_id", "content"]
+            }),
+        },
+        McpTool {
+            name: "agent_read".to_string(),
+            description: "Read (or peek) pending inbox messages for an agent on the Fylgia Agent Bus.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Agent ID whose inbox to read" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                    "peek": { "type": "boolean", "default": false, "description": "If true, do not drain messages" }
+                },
+                "required": ["agent_id"]
+            }),
+        },
+        McpTool {
+            name: "workspace_lock".to_string(),
+            description: "Acquire or renew an advisory TTL lock on a file or workspace resource to prevent conflicting edits across sibling coding agents.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "resource": { "type": "string", "description": "File path or resource key to lock" },
+                    "owner_agent_id": { "type": "string", "description": "Requesting agent ID" },
+                    "ttl_secs": { "type": "integer", "minimum": 5, "maximum": 3600, "default": 120 }
+                },
+                "required": ["resource", "owner_agent_id"]
+            }),
+        },
+        McpTool {
+            name: "workspace_unlock".to_string(),
+            description: "Release an advisory workspace lock owned by an agent.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "resource": { "type": "string", "description": "Locked resource key" },
+                    "owner_agent_id": { "type": "string", "description": "Owning agent ID" }
+                },
+                "required": ["resource", "owner_agent_id"]
+            }),
+        },
+        McpTool {
+            name: "workspace_locks".to_string(),
+            description: "List all active advisory workspace locks on this host.".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+    ]
+}
+
+fn optional_sync_policy(
+    args: &HashMap<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<SyncPolicy>, ToolArgError> {
+    let Some(raw) = optional_str(args, key)? else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "device_local" | "local" | "device-local" => Ok(Some(SyncPolicy::DeviceLocal)),
+        "synced" | "sync" => Ok(Some(SyncPolicy::Synced)),
+        other => Err(ToolArgError::InvalidParams(format!(
+            "Invalid '{key}' value '{other}': expected 'device_local' or 'synced'"
+        ))),
+    }
 }
 
 /// Return the read-only Fylgia introspection tool schemas exposed by [`McpGateway`].
@@ -1158,9 +1711,10 @@ pub fn introspection_tool_definitions() -> Vec<McpTool> {
     ]
 }
 
-/// Return all MCP tool schemas (memory tools + read-only Mycel introspection tools).
+/// Return all MCP tool schemas (memory tools + AgentBus tools + read-only Fylgia introspection tools).
 pub fn all_tool_definitions() -> Vec<McpTool> {
     let mut tools = memory_tool_definitions();
+    tools.extend(agent_bus_tool_definitions());
     tools.extend(introspection_tool_definitions());
     tools
 }
@@ -1256,8 +1810,17 @@ mod tests {
                 "memory_add",
                 "memory_get",
                 "memory_list",
+                "memory_update",
+                "memory_set_sync_policy",
                 "memory_forget",
                 "memory_stats",
+                "agent_register",
+                "agent_list",
+                "agent_send",
+                "agent_read",
+                "workspace_lock",
+                "workspace_unlock",
+                "workspace_locks",
                 "fylgia_status",
                 "fylgia_spend_report",
                 "fylgia_list_models",
@@ -1683,6 +2246,16 @@ backend = "bwrap"
         let command_registry =
             crate::commands::CommandRegistry::load(dir.join("commands.json")).await;
         let audit_logger = Arc::new(crate::audit::AuditLogger::in_memory());
+        let memory_service = MemoryService::open_with_scanner(
+            dir.join("memory.jsonl"),
+            crate::policy::DlpScanner::new(cfg.effective_dlp_config()),
+        )
+        .await
+        .unwrap();
+        let agent_bus = crate::agent_bus::AgentBus::with_persistence(dir.join("agent_bus.jsonl"))
+            .unwrap()
+            .with_dlp_config(cfg.effective_dlp_config())
+            .with_audit_logger((*audit_logger).clone());
         #[cfg(feature = "collective")]
         let collective_service = crate::collective::CollectiveService::new(&cfg, false)
             .await
@@ -1701,6 +2274,8 @@ backend = "bwrap"
             selfdev,
             command_registry,
             audit_logger,
+            memory_service,
+            agent_bus,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,
@@ -1741,6 +2316,292 @@ backend = "bwrap"
         assert_eq!(spend["daily"]["soft_target_usd"], 12.0);
         assert_eq!(spend["daily"]["hard_ceiling_usd"], 40.0);
         assert_eq!(spend["daily"]["budget_state"], "normal");
+
+        ipc_task.abort();
+        drop(ipc_server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sprint3_two_mcp_gateways_shared_daemon_memory_bus_and_locks() {
+        let dir = std::env::temp_dir().join(format!("mycel-mcp-sprint3-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = MycelConfig {
+            context_path: dir.to_string_lossy().to_string(),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+            llama_cpp_url: "http://127.0.0.1:9".to_string(),
+            local_model: "qwen3:14b".to_string(),
+            ipc_socket_path: dir.join("runtime.sock").to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        cfg.mcp.enabled = false;
+        cfg.sandbox.mode = crate::config::SandboxMode::Host;
+        cfg.dlp.enabled = true;
+
+        let context_manager = crate::context::ContextManager::new(&cfg).await.unwrap();
+        let ai_router = crate::ai::AiRouter::cloud_only(&cfg).await.unwrap();
+        let executor = crate::executor::CodeExecutor::new(&cfg).unwrap();
+        let policy_evaluator = crate::policy::PolicyEvaluator::with_defaults();
+        let confirmations = crate::policy::ConfirmationStore::new();
+        let ui_factory = crate::ui::UiFactory::new(&cfg).unwrap();
+        let (event_bus, _) = tokio::sync::broadcast::channel(16);
+        let mcp_manager = crate::mcp::McpManager::new(&cfg.mcp, ".", event_bus.clone())
+            .await
+            .unwrap();
+        let sync_service = crate::sync::SyncService::new(&cfg, None, event_bus.clone())
+            .await
+            .unwrap();
+        let selfdev =
+            crate::selfdev::SelfDevService::new(cfg.selfdev.clone(), dir.join("selfdev.json"))
+                .await;
+        let command_registry =
+            crate::commands::CommandRegistry::load(dir.join("commands.json")).await;
+        let audit_logger = Arc::new(crate::audit::AuditLogger::in_memory());
+        let memory_service = MemoryService::open_with_scanner(
+            dir.join("daemon-memory.jsonl"),
+            crate::policy::DlpScanner::new(cfg.effective_dlp_config()),
+        )
+        .await
+        .unwrap();
+        let agent_bus = crate::agent_bus::AgentBus::with_persistence(dir.join("agent_bus.jsonl"))
+            .unwrap()
+            .with_dlp_config(cfg.effective_dlp_config())
+            .with_audit_logger((*audit_logger).clone());
+        #[cfg(feature = "collective")]
+        let collective_service = crate::collective::CollectiveService::new(&cfg, false)
+            .await
+            .unwrap();
+
+        let runtime = crate::MycelRuntime {
+            config: cfg.clone(),
+            context_manager,
+            ai_router,
+            executor,
+            policy_evaluator,
+            confirmations,
+            ui_factory,
+            sync_service,
+            mcp_manager,
+            selfdev,
+            command_registry,
+            audit_logger,
+            memory_service,
+            agent_bus,
+            #[cfg(feature = "collective")]
+            collective_service,
+            event_bus,
+        };
+
+        let ipc_server = Arc::new(crate::ipc::IpcServer::new(&runtime).await.unwrap());
+        let ipc_task = {
+            let s = Arc::clone(&ipc_server);
+            tokio::spawn(async move {
+                let _ = s.run().await;
+            })
+        };
+        tokio::task::yield_now().await;
+
+        // Two completely separate McpGateway instances with distinct fallback files;
+        // both delegate to the single live daemon IPC socket.
+        let fallback_a = MemoryService::open(dir.join("fallback-a.jsonl"))
+            .await
+            .unwrap();
+        let fallback_b = MemoryService::open(dir.join("fallback-b.jsonl"))
+            .await
+            .unwrap();
+        let gw_a = McpGateway::new(fallback_a).with_socket_path(&cfg.ipc_socket_path);
+        let gw_b = McpGateway::new(fallback_b).with_socket_path(&cfg.ipc_socket_path);
+
+        async fn call_tool_args(
+            gateway: &McpGateway,
+            id: u64,
+            name: &str,
+            args: Value,
+        ) -> (bool, Value) {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            });
+            let line = gateway.handle_line(&req.to_string()).await.unwrap();
+            let resp: JsonRpcResponse = serde_json::from_str(&line).unwrap();
+            assert!(
+                resp.error.is_none(),
+                "unexpected jsonrpc error: {:?}",
+                resp.error
+            );
+            let res: CallToolResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+            let text = match res.content.first() {
+                Some(ToolContent::Text { text }) => text.clone(),
+                _ => String::new(),
+            };
+            let val = serde_json::from_str(&text).unwrap_or(Value::String(text));
+            (res.is_error, val)
+        }
+
+        // 1. Gateway A adds a memory -> Gateway B searches, updates, and toggles sync_policy -> Gateway A reads it back.
+        let (err, added) = call_tool_args(
+            &gw_a,
+            1,
+            "memory_add",
+            json!({
+                "content": "Sprint 3 daemon-owned shared memory record",
+                "scope": "project:fylgia",
+                "tags": ["sprint3"],
+                "source_client": "claude-code"
+            }),
+        )
+        .await;
+        assert!(!err, "memory_add failed: {added}");
+        let mem_id = added["id"].as_str().unwrap().to_string();
+        assert_eq!(added["sync_policy"], "device-local");
+
+        let (err, searched) = call_tool_args(
+            &gw_b,
+            2,
+            "memory_search",
+            json!({ "query": "daemon-owned shared memory" }),
+        )
+        .await;
+        assert!(!err, "memory_search failed: {searched}");
+        assert_eq!(searched["count"], 1);
+        assert_eq!(searched["results"][0]["record"]["id"], mem_id);
+
+        let (err, updated) = call_tool_args(
+            &gw_b,
+            3,
+            "memory_update",
+            json!({
+                "id": mem_id,
+                "content": "Updated by gateway B through daemon IPC",
+                "tags": ["sprint3", "updated"]
+            }),
+        )
+        .await;
+        assert!(!err, "memory_update failed: {updated}");
+        assert_eq!(updated["updated"], true);
+
+        let (err, synced) = call_tool_args(
+            &gw_b,
+            4,
+            "memory_set_sync_policy",
+            json!({ "id": mem_id, "sync_policy": "synced" }),
+        )
+        .await;
+        assert!(!err, "memory_set_sync_policy failed: {synced}");
+        assert_eq!(synced["memory"]["sync_policy"], "synced");
+
+        let (err, fetched) = call_tool_args(&gw_a, 5, "memory_get", json!({ "id": mem_id })).await;
+        assert!(!err, "memory_get failed: {fetched}");
+        assert_eq!(
+            fetched["memory"]["content"],
+            "Updated by gateway B through daemon IPC"
+        );
+        assert_eq!(fetched["memory"]["sync_policy"], "synced");
+
+        // 2. Agent Bus registration, DLP-redacted messaging, and workspace lock handoff across gateways.
+        let (err, reg_a) = call_tool_args(
+            &gw_a,
+            6,
+            "agent_register",
+            json!({ "agent_id": "agent-alpha", "harness": "claude-code" }),
+        )
+        .await;
+        assert!(!err, "agent_register alpha failed: {reg_a}");
+        let (err, reg_b) = call_tool_args(
+            &gw_b,
+            7,
+            "agent_register",
+            json!({ "agent_id": "agent-beta", "harness": "codex" }),
+        )
+        .await;
+        assert!(!err, "agent_register beta failed: {reg_b}");
+
+        let (err, listed) = call_tool_args(&gw_a, 8, "agent_list", json!({})).await;
+        assert!(!err);
+        assert_eq!(listed["count"], 2);
+
+        let raw_secret = "sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWx";
+        let (err, sent) = call_tool_args(
+            &gw_a,
+            9,
+            "agent_send",
+            json!({
+                "from_agent_id": "agent-alpha",
+                "to_agent_id": "agent-beta",
+                "topic": "handoff",
+                "content": format!("Check auth with key {raw_secret}")
+            }),
+        )
+        .await;
+        assert!(!err, "agent_send failed: {sent}");
+        assert!(
+            !sent["dlp_hits"].as_array().unwrap().is_empty(),
+            "expected DLP hits on raw secret: {sent}"
+        );
+        assert_eq!(sent["delivered_to"], json!(["agent-beta"]));
+
+        let (err, inbox) = call_tool_args(
+            &gw_b,
+            10,
+            "agent_read",
+            json!({ "agent_id": "agent-beta", "limit": 10 }),
+        )
+        .await;
+        assert!(!err, "agent_read failed: {inbox}");
+        assert_eq!(inbox["count"], 1);
+        let msg_body = inbox["messages"][0]["content"].as_str().unwrap();
+        assert!(!msg_body.contains(raw_secret), "raw secret leaked on bus!");
+        assert!(msg_body.contains("<<MYCEL_SEC_"));
+
+        // 3. Workspace lock contention & handoff
+        let (err, lock_a) = call_tool_args(
+            &gw_a,
+            11,
+            "workspace_lock",
+            json!({ "resource": "src/main.rs", "owner_agent_id": "agent-alpha", "ttl_secs": 60 }),
+        )
+        .await;
+        assert!(!err, "workspace_lock alpha failed: {lock_a}");
+        assert_eq!(lock_a["owner_agent_id"], "agent-alpha");
+
+        let (contended, lock_b_err) = call_tool_args(
+            &gw_b,
+            12,
+            "workspace_lock",
+            json!({ "resource": "src/main.rs", "owner_agent_id": "agent-beta", "ttl_secs": 60 }),
+        )
+        .await;
+        assert!(
+            contended,
+            "second agent must see lock contention: {lock_b_err}"
+        );
+
+        let (err, locks_list) = call_tool_args(&gw_b, 13, "workspace_locks", json!({})).await;
+        assert!(!err);
+        assert_eq!(locks_list["count"], 1);
+
+        let (err, unlocked) = call_tool_args(
+            &gw_a,
+            14,
+            "workspace_unlock",
+            json!({ "resource": "src/main.rs", "owner_agent_id": "agent-alpha" }),
+        )
+        .await;
+        assert!(!err);
+        assert_eq!(unlocked["released"], true);
+
+        let (err, lock_b_ok) = call_tool_args(
+            &gw_b,
+            15,
+            "workspace_lock",
+            json!({ "resource": "src/main.rs", "owner_agent_id": "agent-beta", "ttl_secs": 60 }),
+        )
+        .await;
+        assert!(!err, "agent-beta should acquire after unlock: {lock_b_ok}");
+        assert_eq!(lock_b_ok["owner_agent_id"], "agent-beta");
 
         ipc_task.abort();
         drop(ipc_server);

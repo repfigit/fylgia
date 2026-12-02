@@ -401,6 +401,80 @@ pub fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified_ns: u128,
+    ino: u64,
+}
+
+fn read_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some(FileFingerprint {
+        len: meta.len(),
+        modified_ns,
+        ino,
+    })
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("memory.jsonl");
+    path.with_file_name(format!(".{file_name}.lock"))
+}
+
+struct StoreFileLock {
+    _file: File,
+}
+
+impl StoreFileLock {
+    fn acquire_exclusive(store_path: &Path) -> Result<Self> {
+        let lock_path = lock_path_for(store_path);
+        let file = open_append_0600(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{flock, FlockArg};
+            use std::os::fd::AsRawFd;
+            flock(file.as_raw_fd(), FlockArg::LockExclusive).with_context(|| {
+                format!(
+                    "Failed to acquire exclusive flock on {}",
+                    lock_path.display()
+                )
+            })?;
+        }
+        Ok(Self { _file: file })
+    }
+
+    fn acquire_shared(store_path: &Path) -> Result<Self> {
+        let lock_path = lock_path_for(store_path);
+        let file = open_append_0600(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{flock, FlockArg};
+            use std::os::fd::AsRawFd;
+            flock(file.as_raw_fd(), FlockArg::LockShared).with_context(|| {
+                format!("Failed to acquire shared flock on {}", lock_path.display())
+            })?;
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 #[derive(Debug)]
 struct MemoryStoreState {
     path: PathBuf,
@@ -410,6 +484,7 @@ struct MemoryStoreState {
     tombstones: HashMap<String, StoredTombstone>,
     index: Bm25Index,
     journal_entries: usize,
+    file_fingerprint: Option<FileFingerprint>,
 }
 
 impl MemoryStoreState {
@@ -560,6 +635,44 @@ impl MemoryService {
             .await
     }
 
+    /// Reload in-memory index from disk whenever another process modified or compacted `memory.jsonl`.
+    async fn refresh_if_stale(&self) {
+        let (path, prev_fp, device_id) = {
+            let state = self.state.read().await;
+            (
+                state.path.clone(),
+                state.file_fingerprint,
+                state.local_device_id.clone(),
+            )
+        };
+        let cur_fp = read_file_fingerprint(&path);
+        if cur_fp == prev_fp {
+            return;
+        }
+        let mut state = self.state.write().await;
+        if read_file_fingerprint(&state.path) == state.file_fingerprint {
+            return;
+        }
+        let reload_path = state.path.clone();
+        if let Ok(Ok(fresh)) = tokio::task::spawn_blocking(move || {
+            let _guard = StoreFileLock::acquire_shared(&reload_path)?;
+            load_store(&reload_path, device_id)
+        })
+        .await
+        {
+            *state = fresh;
+        }
+    }
+
+    fn reload_locked_if_changed(state: &mut MemoryStoreState) -> Result<()> {
+        let cur_fp = read_file_fingerprint(&state.path);
+        if cur_fp != state.file_fingerprint {
+            let fresh = load_store(&state.path, state.local_device_id.clone())?;
+            *state = fresh;
+        }
+        Ok(())
+    }
+
     /// Scan `content`, `tags`, and `source_client` via DLP, persist a new [`MemoryRecord`]
     /// with an explicit [`SyncPolicy`], and index it in memory.
     pub async fn add_with_policy(
@@ -580,6 +693,11 @@ impl MemoryService {
 
         let now = Utc::now();
         let mut state = self.state.write().await;
+        let path = state.path.clone();
+        let _file_lock =
+            tokio::task::spawn_blocking(move || StoreFileLock::acquire_exclusive(&path)).await??;
+        Self::reload_locked_if_changed(&mut state)?;
+
         let hlc_ms = state.next_hlc_ms();
         let origin_device_id = state.local_device_id.clone();
 
@@ -612,12 +730,12 @@ impl MemoryService {
         state.index.insert(&record);
         state.records.insert(record.id.clone(), record.clone());
         state.journal_entries += 1;
+        state.file_fingerprint = read_file_fingerprint(&state.path);
 
         Ok(record)
     }
 
     /// Update an existing memory record, re-running DLP scanning on any modified text/tags.
-    #[allow(dead_code)]
     pub async fn update(
         &self,
         id: &str,
@@ -627,6 +745,11 @@ impl MemoryService {
         source_client: Option<&str>,
     ) -> Result<Option<MemoryRecord>> {
         let mut state = self.state.write().await;
+        let path = state.path.clone();
+        let _file_lock =
+            tokio::task::spawn_blocking(move || StoreFileLock::acquire_exclusive(&path)).await??;
+        Self::reload_locked_if_changed(&mut state)?;
+
         let Some(existing) = state.records.get(id).cloned() else {
             return Ok(None);
         };
@@ -671,18 +794,23 @@ impl MemoryService {
         state.index.insert(&updated);
         state.records.insert(updated.id.clone(), updated.clone());
         state.journal_entries += 1;
+        state.file_fingerprint = read_file_fingerprint(&state.path);
 
         Ok(Some(updated))
     }
 
     /// Update the [`SyncPolicy`] of an existing memory record (`DeviceLocal` <-> `Synced`).
-    #[allow(dead_code)]
     pub async fn set_sync_policy(
         &self,
         id: &str,
         sync_policy: SyncPolicy,
     ) -> Result<Option<MemoryRecord>> {
         let mut state = self.state.write().await;
+        let path = state.path.clone();
+        let _file_lock =
+            tokio::task::spawn_blocking(move || StoreFileLock::acquire_exclusive(&path)).await??;
+        Self::reload_locked_if_changed(&mut state)?;
+
         let Some(mut record) = state.records.get(id).cloned() else {
             return Ok(None);
         };
@@ -700,6 +828,7 @@ impl MemoryService {
         state.index.insert(&record);
         state.records.insert(record.id.clone(), record.clone());
         state.journal_entries += 1;
+        state.file_fingerprint = read_file_fingerprint(&state.path);
         Ok(Some(record))
     }
 
@@ -710,6 +839,7 @@ impl MemoryService {
         scope_filter: Option<&MemoryScope>,
         limit: usize,
     ) -> Vec<MemorySearchResult> {
+        self.refresh_if_stale().await;
         let state = self.state.read().await;
         state
             .index
@@ -718,6 +848,7 @@ impl MemoryService {
 
     /// Fetch a single memory record by ID.
     pub async fn get(&self, id: &str) -> Option<MemoryRecord> {
+        self.refresh_if_stale().await;
         let state = self.state.read().await;
         state.records.get(id).cloned()
     }
@@ -731,6 +862,7 @@ impl MemoryService {
         if limit == 0 {
             return Vec::new();
         }
+        self.refresh_if_stale().await;
         let state = self.state.read().await;
         let mut items: Vec<MemoryRecord> = state
             .records
@@ -752,6 +884,11 @@ impl MemoryService {
     /// [`TOMBSTONE_GC_DAYS`] days).
     pub async fn forget(&self, id: &str) -> Result<bool> {
         let mut state = self.state.write().await;
+        let path = state.path.clone();
+        let _file_lock =
+            tokio::task::spawn_blocking(move || StoreFileLock::acquire_exclusive(&path)).await??;
+        Self::reload_locked_if_changed(&mut state)?;
+
         let Some(existing) = state.records.get(id).cloned() else {
             return Ok(false);
         };
@@ -798,22 +935,29 @@ impl MemoryService {
         if dead_entries >= COMPACT_MIN_DEAD_ENTRIES && dead_entries > live_entries {
             compact_locked(&mut state).await?;
         }
+        state.file_fingerprint = read_file_fingerprint(&state.path);
 
         Ok(true)
     }
 
     /// Compact the JSONL journal to active records and non-expired `Synced` tombstones
     /// (within [`TOMBSTONE_GC_DAYS`]), preserving `0600` permissions.
-    #[allow(dead_code)]
     pub async fn compact(&self) -> Result<()> {
         let mut state = self.state.write().await;
-        compact_locked(&mut state).await
+        let path = state.path.clone();
+        let _file_lock =
+            tokio::task::spawn_blocking(move || StoreFileLock::acquire_exclusive(&path)).await??;
+        Self::reload_locked_if_changed(&mut state)?;
+        compact_locked(&mut state).await?;
+        state.file_fingerprint = read_file_fingerprint(&state.path);
+        Ok(())
     }
 
     /// Build a compact anti-entropy digest covering `SyncPolicy::Synced` records and
     /// tombstones only (`DeviceLocal` entries are never included).
     #[allow(dead_code)]
     pub async fn build_sync_digest(&self) -> MemorySyncDigest {
+        self.refresh_if_stale().await;
         let state = self.state.read().await;
         let mut versions = BTreeMap::new();
 
@@ -847,6 +991,7 @@ impl MemoryService {
     /// `DeviceLocal` entries are strictly excluded.
     #[allow(dead_code)]
     pub async fn diff_for_peer(&self, peer_digest: &MemorySyncDigest) -> MemorySyncDelta {
+        self.refresh_if_stale().await;
         let state = self.state.read().await;
         let mut upserts = Vec::new();
         let mut tombstones = Vec::new();
@@ -936,6 +1081,11 @@ impl MemoryService {
         }
 
         let mut state = self.state.write().await;
+        let lock_path = state.path.clone();
+        let _file_lock =
+            tokio::task::spawn_blocking(move || StoreFileLock::acquire_exclusive(&lock_path))
+                .await??;
+        Self::reload_locked_if_changed(&mut state)?;
         let mut journal_to_append: Vec<JournalEntry> = Vec::new();
 
         // Collect winning mutations first; apply tombstones and upserts under total LWW order.
@@ -1023,6 +1173,7 @@ impl MemoryService {
             tokio::task::spawn_blocking(move || append_entries(&path, &journal_to_append))
                 .await??;
             state.journal_entries += count;
+            state.file_fingerprint = read_file_fingerprint(&state.path);
         }
 
         Ok(stats)
@@ -1030,6 +1181,7 @@ impl MemoryService {
 
     /// Return aggregate statistics for the memory store.
     pub async fn stats(&self) -> MemoryStats {
+        self.refresh_if_stale().await;
         let state = self.state.read().await;
         let mut by_scope: BTreeMap<String, usize> = BTreeMap::new();
         let mut unique_tags = HashSet::new();
@@ -1263,6 +1415,7 @@ fn load_store(path: &Path, local_device_id: String) -> Result<MemoryStoreState> 
         index.insert(record);
     }
 
+    let file_fingerprint = read_file_fingerprint(path);
     Ok(MemoryStoreState {
         path: path.to_path_buf(),
         local_device_id,
@@ -1271,6 +1424,7 @@ fn load_store(path: &Path, local_device_id: String) -> Result<MemoryStoreState> 
         tombstones,
         index,
         journal_entries,
+        file_fingerprint,
     })
 }
 
@@ -1821,6 +1975,98 @@ mod tests {
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains(raw_openai));
         assert!(!on_disk.contains(raw_github));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_sprint3_concurrent_handles_live_reload_and_safe_compaction() {
+        let (dir, path) = temp_store_path("sprint3-concurrent-handles");
+        let handle_a = MemoryService::open_for_device(&path, DlpScanner::default(), "dev-a")
+            .await
+            .unwrap();
+        let handle_b = MemoryService::open_for_device(&path, DlpScanner::default(), "dev-b")
+            .await
+            .unwrap();
+
+        // 1. Handle A writes; Handle B immediately sees it without reopening.
+        let rec = handle_a
+            .add(
+                "Cross-process architecture note: use flock for JSONL safety",
+                MemoryScope::Global,
+                vec!["sprint3".to_string()],
+                "agent-a",
+            )
+            .await
+            .unwrap();
+
+        let fetched_by_b = handle_b
+            .get(&rec.id)
+            .await
+            .expect("handle B must reload and see handle A's write immediately");
+        assert_eq!(fetched_by_b.content, rec.content);
+        assert_eq!(fetched_by_b.sync_policy, SyncPolicy::DeviceLocal);
+
+        let hits = handle_b.search("flock JSONL safety", None, 5).await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.id, rec.id);
+
+        // 2. Handle B updates content & flips sync policy to Synced; Handle A sees both immediately.
+        handle_b
+            .update(
+                &rec.id,
+                Some("Updated architecture note: flock + atomic compaction"),
+                None,
+                Some(vec!["sprint3".to_string(), "verified".to_string()]),
+                Some("agent-b"),
+            )
+            .await
+            .unwrap()
+            .expect("update must succeed");
+        handle_b
+            .set_sync_policy(&rec.id, SyncPolicy::Synced)
+            .await
+            .unwrap()
+            .expect("sync policy toggle must succeed");
+
+        let refreshed_a = handle_a.get(&rec.id).await.unwrap();
+        assert_eq!(
+            refreshed_a.content,
+            "Updated architecture note: flock + atomic compaction"
+        );
+        assert_eq!(refreshed_a.sync_policy, SyncPolicy::Synced);
+        assert!(refreshed_a.tags.contains(&"verified".to_string()));
+
+        // 3. Concurrent compaction on Handle A + 10 concurrent appends on Handle B => zero lost entries.
+        let compact_handle = handle_a.clone();
+        let append_handle = handle_b.clone();
+        let compactor = tokio::spawn(async move {
+            for _ in 0..5 {
+                compact_handle.compact().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let appender = tokio::spawn(async move {
+            for idx in 0..10 {
+                append_handle
+                    .add(
+                        &format!("Concurrent record #{idx} during live compaction"),
+                        MemoryScope::Project("fylgia".to_string()),
+                        vec!["concurrent".to_string()],
+                        "agent-b",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        compactor.await.unwrap();
+        appender.await.unwrap();
+
+        let all_a = handle_a.list(None, 50).await;
+        let all_b = handle_b.list(None, 50).await;
+        assert_eq!(all_a.len(), 11, "zero entries lost on handle A");
+        assert_eq!(all_b.len(), 11, "zero entries lost on handle B");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

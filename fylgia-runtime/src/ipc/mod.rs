@@ -1192,6 +1192,152 @@ async fn process_request_with_ownership(
                 },
             }
         }
+        IpcRequest::MemoryAdd {
+            content,
+            scope,
+            tags,
+            source_client,
+            sync_policy,
+        } => match runtime
+            .memory_service
+            .add_with_policy(
+                content,
+                scope.clone(),
+                tags.clone(),
+                source_client,
+                *sync_policy,
+            )
+            .await
+        {
+            Ok(record) => IpcResponse::MemoryRecord {
+                record: Some(record),
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::MemorySearch {
+            query,
+            scope,
+            limit,
+        } => {
+            let results = runtime
+                .memory_service
+                .search(query, scope.as_ref(), *limit)
+                .await;
+            IpcResponse::MemorySearchResults { results }
+        }
+        IpcRequest::MemoryGet { id } => {
+            let record = runtime.memory_service.get(id).await;
+            IpcResponse::MemoryRecord { record }
+        }
+        IpcRequest::MemoryList { scope, limit } => {
+            let records = runtime.memory_service.list(scope.as_ref(), *limit).await;
+            IpcResponse::MemoryRecords { records }
+        }
+        IpcRequest::MemoryUpdate {
+            id,
+            content,
+            scope,
+            tags,
+            source_client,
+        } => match runtime
+            .memory_service
+            .update(
+                id,
+                content.as_deref(),
+                scope.clone(),
+                tags.clone(),
+                source_client.as_deref(),
+            )
+            .await
+        {
+            Ok(record) => IpcResponse::MemoryRecord { record },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::MemorySetSyncPolicy { id, sync_policy } => match runtime
+            .memory_service
+            .set_sync_policy(id, *sync_policy)
+            .await
+        {
+            Ok(record) => IpcResponse::MemoryRecord { record },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::MemoryForget { id } => match runtime.memory_service.forget(id).await {
+            Ok(removed) => IpcResponse::MemoryForgotten { removed },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::MemoryStats => {
+            let stats = runtime.memory_service.stats().await;
+            IpcResponse::MemoryStats { stats }
+        }
+        IpcRequest::AgentRegister { registration } => {
+            match runtime.agent_bus.register(registration.clone()) {
+                Ok(registration) => IpcResponse::AgentRegistered { registration },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::AgentList => {
+            let agents = runtime.agent_bus.list_agents();
+            IpcResponse::AgentList { agents }
+        }
+        IpcRequest::AgentSend { message } => match runtime.agent_bus.send(message.clone()) {
+            Ok(receipt) => IpcResponse::AgentMessageSent { receipt },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::AgentReadInbox {
+            agent_id,
+            limit,
+            peek,
+        } => {
+            if *peek {
+                let messages = runtime.agent_bus.peek_inbox(agent_id, *limit);
+                IpcResponse::AgentInbox { messages }
+            } else {
+                match runtime.agent_bus.read_inbox(agent_id, *limit) {
+                    Ok(messages) => IpcResponse::AgentInbox { messages },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+        }
+        IpcRequest::WorkspaceLockAcquire {
+            resource,
+            owner_agent_id,
+            ttl_secs,
+        } => match runtime
+            .agent_bus
+            .acquire_lock(resource, owner_agent_id, *ttl_secs)
+        {
+            Ok(lock) => IpcResponse::WorkspaceLock { lock },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::WorkspaceLockRelease {
+            resource,
+            owner_agent_id,
+        } => match runtime.agent_bus.release_lock(resource, owner_agent_id) {
+            Ok(released) => IpcResponse::WorkspaceLockReleased { released },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::WorkspaceLockList => {
+            let locks = runtime.agent_bus.list_locks();
+            IpcResponse::WorkspaceLocks { locks }
+        }
         IpcRequest::Ping => IpcResponse::Pong,
     }
 }
@@ -1291,6 +1437,83 @@ pub enum IpcRequest {
         id: String,
         choice: crate::policy::SpendApprovalChoice,
     },
+    /// Add a memory record to the daemon's canonical MemoryService
+    MemoryAdd {
+        content: String,
+        scope: crate::memory::MemoryScope,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        source_client: String,
+        #[serde(default)]
+        sync_policy: crate::memory::SyncPolicy,
+    },
+    /// Search memories via BM25
+    MemorySearch {
+        query: String,
+        #[serde(default)]
+        scope: Option<crate::memory::MemoryScope>,
+        limit: usize,
+    },
+    /// Fetch a single memory record by ID
+    MemoryGet { id: String },
+    /// List recent memory records
+    MemoryList {
+        #[serde(default)]
+        scope: Option<crate::memory::MemoryScope>,
+        limit: usize,
+    },
+    /// Update an existing memory record
+    MemoryUpdate {
+        id: String,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        scope: Option<crate::memory::MemoryScope>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+        #[serde(default)]
+        source_client: Option<String>,
+    },
+    /// Change a memory record's SyncPolicy (`DeviceLocal` vs `Synced`)
+    MemorySetSyncPolicy {
+        id: String,
+        sync_policy: crate::memory::SyncPolicy,
+    },
+    /// Forget/delete a memory record by ID
+    MemoryForget { id: String },
+    /// Query aggregate memory store statistics
+    MemoryStats,
+    /// Register an agent on the daemon's live AgentBus
+    AgentRegister {
+        registration: crate::agent_bus::AgentRegistration,
+    },
+    /// List registered agents on the AgentBus
+    AgentList,
+    /// Send a direct or broadcast DLP-scrubbed message over the AgentBus
+    AgentSend {
+        message: crate::agent_bus::AgentMessage,
+    },
+    /// Read (or peek) pending inbox messages for an agent
+    AgentReadInbox {
+        agent_id: String,
+        limit: usize,
+        #[serde(default)]
+        peek: bool,
+    },
+    /// Acquire or renew a TTL advisory workspace lock
+    WorkspaceLockAcquire {
+        resource: String,
+        owner_agent_id: String,
+        ttl_secs: u64,
+    },
+    /// Release an advisory workspace lock
+    WorkspaceLockRelease {
+        resource: String,
+        owner_agent_id: String,
+    },
+    /// List active advisory workspace locks
+    WorkspaceLockList,
     /// Ping for health check (allowed without auth)
     Ping,
 }
@@ -1402,6 +1625,48 @@ pub enum IpcResponse {
     #[cfg(feature = "collective")]
     PatternShared {
         pattern: crate::collective::patterns::CollectivePatternRecord,
+    },
+    /// Single memory record (or `None` when not found)
+    MemoryRecord {
+        record: Option<crate::memory::MemoryRecord>,
+    },
+    /// Ranked BM25 memory search results
+    MemorySearchResults {
+        results: Vec<crate::memory::MemorySearchResult>,
+    },
+    /// Listed memory records
+    MemoryRecords {
+        records: Vec<crate::memory::MemoryRecord>,
+    },
+    /// Memory forget outcome
+    MemoryForgotten { removed: bool },
+    /// Aggregate memory statistics
+    MemoryStats { stats: crate::memory::MemoryStats },
+    /// AgentBus registration confirmation
+    AgentRegistered {
+        registration: crate::agent_bus::AgentRegistration,
+    },
+    /// Registered AgentBus participants
+    AgentList {
+        agents: Vec<crate::agent_bus::AgentRegistration>,
+    },
+    /// AgentBus message send receipt
+    AgentMessageSent {
+        receipt: crate::agent_bus::SendReceipt,
+    },
+    /// AgentBus inbox messages
+    AgentInbox {
+        messages: Vec<crate::agent_bus::AgentMessage>,
+    },
+    /// Acquired advisory workspace lock
+    WorkspaceLock {
+        lock: crate::agent_bus::WorkspaceLock,
+    },
+    /// Advisory workspace lock release outcome
+    WorkspaceLockReleased { released: bool },
+    /// Active advisory workspace locks
+    WorkspaceLocks {
+        locks: Vec<crate::agent_bus::WorkspaceLock>,
     },
     /// Error response
     Error { message: String },
@@ -1744,6 +2009,16 @@ mod tests {
         let command_registry =
             crate::commands::CommandRegistry::load(dir.join("commands.json")).await;
         let audit_logger = std::sync::Arc::new(crate::audit::AuditLogger::in_memory());
+        let memory_service = crate::memory::MemoryService::open_with_scanner(
+            dir.join("memory.jsonl"),
+            crate::policy::DlpScanner::new(config.effective_dlp_config()),
+        )
+        .await
+        .unwrap();
+        let agent_bus = crate::agent_bus::AgentBus::with_persistence(dir.join("agent_bus.jsonl"))
+            .unwrap()
+            .with_dlp_config(config.effective_dlp_config())
+            .with_audit_logger((*audit_logger).clone());
         #[cfg(feature = "collective")]
         let collective_service = crate::collective::CollectiveService::new(&config, false)
             .await
@@ -1762,6 +2037,8 @@ mod tests {
             selfdev,
             command_registry,
             audit_logger,
+            memory_service,
+            agent_bus,
             #[cfg(feature = "collective")]
             collective_service,
             event_bus,

@@ -2663,6 +2663,21 @@ Reply (1-2 sentences max):"#,
             });
         }
 
+        // Non-blocking native Herdr workspace notification when `HERDR_ENV=1`.
+        let herdr_notif = crate::agent_bus::herdr::HerdrApprovalNotification {
+            approval_id: approval.id.clone(),
+            title: format!("Fylgia spend approval required ({reason})"),
+            summary: format!(
+                "Client '{}' paused (~${:.4}). Run `fylgia approve-spend {} bump --usd 5.0`.",
+                approval.scope, estimated_usd, approval.id
+            ),
+            client_id: Some(approval.scope.clone()),
+            estimated_cost_usd: Some(estimated_usd),
+        };
+        tokio::spawn(async move {
+            let _ = crate::agent_bus::herdr::notify_approval_if_available(&herdr_notif).await;
+        });
+
         ProxyExecutionOutcome::PaymentRequired {
             error_type: reason.to_string(),
             message: format!("Spend governance blocked request: {:?}", block),

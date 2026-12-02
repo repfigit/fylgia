@@ -44,8 +44,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Error handling
 anyhow = "1.0"
 
-# Sandboxing (Linux namespaces)
-nix = { version = "0.27", features = ["process", "sched", "mount", "signal", "user"] }
+# Sandboxing (Linux namespaces) and advisory file locking
+nix = { version = "0.27", features = ["fs", "process", "sched", "mount", "signal", "user"] }
 
 # UUID generation
 uuid = { version = "1.6", features = ["v4"] }
